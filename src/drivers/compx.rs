@@ -47,7 +47,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 46] = [
+const PRODUCTS: [Product; 49] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
@@ -108,6 +108,13 @@ const PRODUCTS: [Product; 46] = [
     p(0x3554, 0xF54B, "GravaStar Mercury X", "mercuryx-f54b", false),
     // ATK X1 Ultimate 2.0+ (#752): ATK HUB's device table, as extracted in OpenMouse mouse-protocol.
     p(0x373B, 0x1286, "ATK X1 Ultimate", "atk1286", false),
+    // VXE MAD R: "MAD 1K Dongle" 104D, "MAD 8K DONGLE" 1040 (#544) and the USB cable 103F ("MAD R")
+    // are one mouse, so they share a group. Cable and 1K dongle checked on hardware; the 8K dongle
+    // exposes the same FF02:0002 17/17 collection (#544) and is listed with the cable by
+    // github.com/dkbednarczyk/madr (Apache-2.0, madr-lib/src/device.rs and battery.rs).
+    p(0x373B, 0x104D, "VXE MAD R", "madr", false),
+    p(0x373B, 0x1040, "VXE MAD R", "madr", false),
+    p(0x373B, 0x103F, "VXE MAD R", "madr", true),
     // Not confirmed per id: receivers reported with the same collections (FF02:0002 17/17 plus
     // FF03..FF05). Only the read-only commands 03 and 04 are sent and only a checksummed reply
     // counts; a receiver that does not answer is left out.
@@ -432,5 +439,42 @@ mod tests {
         assert!(ctx.out[0].charging);
         assert_eq!(ctx.out[0].hw, Some((receiver.vid, receiver.pid)));
         assert!(ctx.is_claimed(cable.vid, cable.pid));
+    }
+
+    #[test]
+    fn madr_cable_and_dongles_are_one_mouse() {
+        let find = |pid| PRODUCTS.iter().find(|p| p.vid == 0x373B && p.pid == pid).unwrap();
+        let (dongle_1k, dongle_8k, cable) = (find(0x104D), find(0x1040), find(0x103F));
+        assert!(!dongle_1k.cable && !dongle_8k.cable && cable.cable);
+        assert_eq!(key(dongle_1k), "compx:madr");
+        assert_eq!(key(dongle_8k), key(dongle_1k));
+        assert_eq!(key(cable), key(dongle_1k));
+        assert!([dongle_1k, dongle_8k, cable].iter().all(|p| p.name == "VXE MAD R"));
+
+        // Charging on the cable with the 1K dongle also plugged in: one entry, charging.
+        let mut ctx = PollContext::default();
+        let dongle = DeviceStatus { key: key(dongle_1k), name: dongle_1k.name.into(), percent: 80, via: "2.4 GHz receiver".into(), ..Default::default() };
+        add_or_merge(&mut ctx, dongle, dongle_1k, dongle_1k.vid, dongle_1k.pid);
+        let wired = DeviceStatus { key: key(cable), name: cable.name.into(), percent: 80, charging: true, via: "USB cable".into(), ..Default::default() };
+        add_or_merge(&mut ctx, wired, cable, cable.vid, cable.pid);
+        assert_eq!(ctx.out.len(), 1);
+        assert!(ctx.out[0].charging);
+        assert!(ctx.is_claimed(0x373B, 0x104D) && ctx.is_claimed(0x373B, 0x103F));
+    }
+
+    #[test]
+    fn madr_captured_replies() {
+        // Recorded on a VXE MAD R, interface 1, FF02:0002, over the USB cable 373B:103F and the
+        // 1K dongle 373B:104D. Both answer cmd 03 with the same frame while the mouse is linked.
+        let linked = [0x08, 0x03, 0, 0, 0, 0x01, 0x01, 0xA5, 0x7C, 0x2D, 0, 0, 0, 0, 0, 0, 0xFA];
+        let cable = [0x08, 0x04, 0, 0, 0, 0x02, 0x5F, 0x01, 0x10, 0x7A, 0, 0, 0, 0, 0, 0, 0x5D];
+        let dongle = [0x08, 0x04, 0, 0, 0, 0x02, 0x64, 0x00, 0x10, 0x5D, 0, 0, 0, 0, 0, 0, 0x76];
+        assert_eq!(parse_status(&linked), Some(true));
+        assert_eq!(parse_power(&cable), Some((95, true, 4218)));
+        assert_eq!(parse_power(&dongle), Some((100, false, 4189)));
+        // The dongle with the mouse switched off, or with the mouse moved to the cable: not linked,
+        // and cmd 04 gets no reply.
+        let unlinked = [0x08, 0x03, 0, 0, 0, 0x01, 0x00, 0xA5, 0x7C, 0x2D, 0, 0, 0, 0, 0, 0, 0xFB];
+        assert_eq!(parse_status(&unlinked), Some(false));
     }
 }
