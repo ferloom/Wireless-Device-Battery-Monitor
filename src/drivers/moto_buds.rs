@@ -20,14 +20,10 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
-use windows::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, SOCKADDR_BTH};
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Networking::WinSock::{
-    SEND_RECV_FLAGS, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET, SOL_SOCKET, WSADATA, WSAStartup, closesocket, connect, recv, send,
-    setsockopt, socket,
-};
 use windows::core::{GUID, Ref};
 
+use super::rfcomm;
 use super::sdi::{DevSet, IS_CONNECTED};
 use crate::ble;
 use crate::device::{Buds, DeviceKind, DeviceStatus, PollContext};
@@ -123,49 +119,17 @@ fn spp_frames(mut stream: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// A Winsock socket, closed on drop.
-struct Socket(SOCKET);
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        unsafe { closesocket(self.0) };
-    }
-}
-
-/// An RFCOMM connection to the service `service` of the device at `addr`.
-fn spp_connect(addr: u64, service: u128) -> Option<Socket> {
-    static STARTED: OnceLock<bool> = OnceLock::new();
-    if !*STARTED.get_or_init(|| unsafe { WSAStartup(0x0202, &mut WSADATA::default()) } == 0) {
-        return None;
-    }
-    let s = Socket(unsafe { socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32) }.ok()?);
-    let timeout = SPP_TIMEOUT_MS.to_le_bytes();
-    unsafe {
-        setsockopt(s.0, SOL_SOCKET, SO_RCVTIMEO, Some(&timeout));
-        setsockopt(s.0, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout));
-    }
-    // Port 0: Windows looks the channel up in the device's service records by this id.
-    let to = SOCKADDR_BTH { addressFamily: AF_BTH, btAddr: addr, serviceClassId: GUID::from_u128(service), port: 0 };
-    let connected = unsafe { connect(s.0, (&raw const to).cast(), size_of::<SOCKADDR_BTH>() as i32) } == 0;
-    connected.then_some(s)
-}
-
 /// The battery over the classic serial service. The buds also send other frames after a
 /// connection, so reading goes on until the battery one or the time is up.
 fn ask_spp(addr: u64) -> Option<Battery> {
-    let s = SERVICES.iter().find_map(|&(service, ..)| spp_connect(addr, service))?;
+    let s = SERVICES.iter().find_map(|&(service, ..)| rfcomm::Socket::connect(addr, service, SPP_TIMEOUT_MS, None))?;
     let request = spp_wrap(&frame(OP_BATTERY, SEQ.fetch_add(1, Ordering::Relaxed), &[]));
-    if unsafe { send(s.0, &request, SEND_RECV_FLAGS(0)) } != request.len() as i32 {
-        return None;
-    }
+    s.write(&request)?;
     let (mut got, mut chunk) = (Vec::new(), [0u8; 512]);
     let end = Instant::now() + Duration::from_millis(SPP_TIMEOUT_MS as u64);
     while Instant::now() < end {
-        let n = unsafe { recv(s.0, &mut chunk, SEND_RECV_FLAGS(0)) };
-        if n <= 0 {
-            break; // closed or timed out
-        }
-        got.extend_from_slice(&chunk[..n as usize]);
+        let n = s.read(&mut chunk)?;
+        got.extend_from_slice(&chunk[..n]);
         if let Some(b) = battery_reply(&spp_frames(&got)) {
             return Some(b);
         }

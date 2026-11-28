@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CR_SUCCESS, DN_HAS_PROBLEM};
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName, DEVPKEY_DeviceContainer_Category};
 
-use super::{baseus, moto_buds};
+use super::{baseus, moto_buds, sony_wh1000xm5};
 use super::sdi::{BT_BATTERY, CLASS_OF_DEVICE, DevSet, IS_CONNECTED, container_of_interface};
 use crate::ble;
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
@@ -136,6 +136,7 @@ pub fn poll(ctx: &mut PollContext) {
     let mut container_le: BTreeMap<String, u64> = BTreeMap::new();
     let mut battery: BTreeMap<String, Found> = BTreeMap::new();
     let mut speakers: BTreeSet<String> = BTreeSet::new();
+    let mut sony_headsets = BTreeMap::new();
     // Earbuds already read over their own service (moto_buds.rs, baseus.rs), whatever Windows
     // calls them.
     let mut moto: BTreeSet<String> = BTreeSet::new();
@@ -161,6 +162,9 @@ pub fn poll(ctx: &mut PollContext) {
             }
             container_name.insert(cid.clone(), name.clone());
             if let Some(a) = bt_address(inst) {
+                if inst.starts_with("BTHENUM\\DEV_") && sony_wh1000xm5::matches(&name) && n.boolean(&IS_CONNECTED) == Some(true) {
+                    sony_headsets.insert(cid.clone(), a);
+                }
                 let keys = [moto_buds::key(a), baseus::key(a)];
                 if ctx.out.iter().any(|o| keys.contains(&o.key)) {
                     moto.insert(cid.clone());
@@ -241,7 +245,7 @@ pub fn poll(ctx: &mut PollContext) {
 
     let (mut watching, mut waited) = (false, false);
     // A speaker without a battery property still gets an entry (with an unknown level).
-    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).collect();
+    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).chain(sony_headsets.keys()).collect();
     for cid in cids {
         if reported.contains(cid) {
             continue;
@@ -261,7 +265,17 @@ pub fn poll(ctx: &mut PollContext) {
         }
         s.via = "Bluetooth".into();
         s.percent = found.map(|f| f.pct as i32).unwrap_or(-1);
-        s.kind = container_cod.get(cid).map(|&c| kind_from_class_of_device(c)).unwrap_or_default();
+        let sony_fallback = s.percent < 0 && sony_headsets.contains_key(cid);
+        if sony_fallback {
+            let Some((percent, charging)) = sony_wh1000xm5::read(sony_headsets[cid]) else { continue };
+            s.percent = i32::from(percent);
+            s.charging = charging;
+        }
+        s.kind = if sony_fallback {
+            DeviceKind::Headset
+        } else {
+            container_cod.get(cid).map(|&c| kind_from_class_of_device(c)).unwrap_or_default()
+        };
         if s.kind == DeviceKind::Other
             && let Some(cat) = container_cat.get(cid)
         {
@@ -278,7 +292,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         if speakers.contains(cid) {
             s.kind = DeviceKind::Speaker; // a portable box is not a headset, even with CoD audio
-        } else if s.kind == DeviceKind::Headset
+        } else if !sony_fallback && s.kind == DeviceKind::Headset
             && let Some(&addr) = container_addr.get(cid)
         {
             let mut just_started = false;
