@@ -3,7 +3,7 @@
 use super::*;
 use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 
-const COUNT: usize = 4;
+const COUNT: usize = 8;
 const FIRST_ID: u32 = 0xBC00_0010;
 
 #[derive(Default)]
@@ -95,7 +95,9 @@ mod tests {
         assert_eq!(needed_slots(81, 40), 3);
         assert_eq!(needed_slots(147, 40), 4);
         assert_eq!(needed_slots(39, 40), 1);
-        assert_eq!(needed_slots(180, 40), 4);
+        assert_eq!(needed_slots(180, 40), 5);
+        assert_eq!(needed_slots(206, 40), 6);
+        assert_eq!(needed_slots(321, 40), 8);
         assert_eq!(needed_slots(80, 32), 3);
     }
 }
