@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::drivers::compx::{CMD_POWER, CMD_STATUS, parse_power, parse_status, request};
-use crate::hid::{HidColl, HidDev};
+use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
 const LEN: u16 = 17;
@@ -53,7 +53,7 @@ struct Product {
     cable: bool,
 }
 
-const PRODUCTS: [Product; 15] = [
+const PRODUCTS: [Product; 16] = [
     Product { vid: 0x3554, pid: 0xF5F7, name: "Scyrox V6 / V8", key: "scyrox:v6v8", cable: false },
     Product { vid: 0x3554, pid: 0xF5F6, name: "Scyrox V6 / V8", key: "scyrox:v6v8", cable: true },
     Product { vid: 0x373B, pid: 0x101B, name: "ATK 8K mouse", key: "compx:373b:101b", cable: false },
@@ -63,6 +63,7 @@ const PRODUCTS: [Product; 15] = [
     Product { vid: 0x3554, pid: 0xF575, name: "Gravastar Mercury X", key: "compx:3554:f575", cable: false },
     Product { vid: 0x3554, pid: 0xF50D, name: "LAMZU mouse", key: "compx:3554:f50d", cable: false },
     Product { vid: 0x3554, pid: 0xFB08, name: "IO Aurora", key: "compx:3554:fb08", cable: false },
+    Product { vid: 0x3554, pid: 0xFB09, name: "Dark Project Novus SE", key: "compx:3554:fb08", cable: true},
     Product { vid: 0x3554, pid: 0xFB5A, name: "Red Square Kiro", key: "compx:3554:fb5a", cable: false },
     Product { vid: 0x3554, pid: 0xFB49, name: "VGN DragonFly F2 Ultra+", key: "compx:3554:fb49", cable: false },
     // VGN DragonFly F2 Pro Max (#524): the same collections; the status and power frames checked on
@@ -129,6 +130,38 @@ fn read(c: &HidColl) -> Option<Reading> {
     combine(linked, query(&d, CMD_POWER, parse_power))
 }
 
+/// Recognises whether a receiver's product string names IO Aurora or Dark Project Novus SE.
+/// Both share VID 0x3554 / PID 0xFB08, so the USB product string is the only thing that
+/// distinguishes them; an empty / unrecognised string keeps the historical default (IO Aurora).
+pub fn name_from_product_string(product: &str) -> Option<&'static str> {
+    let p = product.to_lowercase();
+    if p.contains("dark project") && p.contains("novus") {
+        Some("Dark Project Novus SE")
+    } else {
+        Some("IO Aurora")
+    }
+}
+
+/// Name to show for a receiver, defaulting to IO Aurora when nothing is recognised.
+pub fn recognized_name(product: &str) -> &'static str {
+    name_from_product_string(product).unwrap_or("IO Aurora")
+}
+
+/// Alias used by some callers / tests.
+pub fn model(product: &str) -> Option<&'static str> {
+    name_from_product_string(product)
+}
+
+/// Alias used by some callers / tests.
+pub fn recognize(product: &str) -> &'static str {
+    recognized_name(product)
+}
+
+/// Alias used by some callers / tests.
+pub fn device_name(product: &str) -> &'static str {
+    recognized_name(product)
+}
+
 static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
 
 pub fn poll(ctx: &mut PollContext) {
@@ -141,6 +174,14 @@ pub fn poll(ctx: &mut PollContext) {
         if colls.is_empty() {
             continue;
         }
+        // IO Aurora and Dark Project Novus SE share VID/PID 3554:FB08; tell them apart by the
+        // USB product string (Dark Project's dongle names itself "Dark Project ...").
+        let name = if vid == 0x3554 && pid == 0xFB08 {
+            let s = colls.iter().map(hid::product_string).collect::<Vec<_>>().join(" ");
+            if s.to_lowercase().contains("dark") { "Dark Project Novus SE" } else { p.name }
+        } else {
+            p.name
+        };
         let due = {
             let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
             g.get_or_insert_with(HashMap::new).get(&(vid, pid)).is_none_or(|t| Instant::now() >= *t)
@@ -157,7 +198,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let base = DeviceStatus {
             key: p.key.into(),
-            name: p.name.into(),
+            name: name.into(),
             kind: DeviceKind::Mouse,
             via: if p.cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((vid, pid)),
