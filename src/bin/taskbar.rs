@@ -2071,7 +2071,9 @@ impl App {
             let w = t.extent.clamp((32.0 * t.s).round() as i32, (160.0 * t.s).round() as i32);
             self.render_column(v, &pieces, items, w, t.s, drag_here);
         } else {
-            self.render_row(v, &pieces, items, t.extent, t.s, t.shift_y, drag_here);
+            // Explorer already supplies space on either side of a centered notification-area strip.
+            let padding = if self.use_tray_space && strip == self.strip { 4.0 } else { 8.0 };
+            self.render_row(v, &pieces, items, t.extent, t.s, t.shift_y, drag_here, padding);
         }
         v.scale = t.s;
         v.vertical = t.vertical;
@@ -2080,13 +2082,13 @@ impl App {
 
     /// Horizontal taskbar: the devices side by side, `bar_h` high.
     #[allow(clippy::too_many_arguments)]
-    fn render_row(&mut self, v: &mut View, pieces: &[Piece], items: &[Item], bar_h: i32, s: f32, shift_y: f32, drag_here: bool) {
+    fn render_row(&mut self, v: &mut View, pieces: &[Piece], items: &[Item], bar_h: i32, s: f32, shift_y: f32, drag_here: bool, padding: f32) {
         let px = |x: f32| (x * s).round() as i32;
         let light = self.light;
         let h = bar_h.clamp(px(24.0), px(64.0));
         // The padding comes and goes with the first item and the last one.
         let fmax = items.iter().map(|it| it.f).fold(0.0, f32::max);
-        let pad = px(8.0) as f32 * fmax;
+        let pad = px(padding) as f32 * fmax;
         let dev_gap = px(14.0) as f32;
         // Lay out: each item at its full width, taking only its share of it (the ones after it
         // follow at once), so a device appearing makes room before it pops in.
