@@ -135,31 +135,11 @@ fn read(c: &HidColl) -> Option<Reading> {
 /// distinguishes them; an empty / unrecognised string keeps the historical default (IO Aurora).
 pub fn name_from_product_string(product: &str) -> Option<&'static str> {
     let p = product.to_lowercase();
-    if p.contains("dark project") && p.contains("novus") {
+    if p.contains("dark project") && p.contains("novus se") {
         Some("Dark Project Novus SE")
     } else {
         Some("IO Aurora")
     }
-}
-
-/// Name to show for a receiver, defaulting to IO Aurora when nothing is recognised.
-pub fn recognized_name(product: &str) -> &'static str {
-    name_from_product_string(product).unwrap_or("IO Aurora")
-}
-
-/// Alias used by some callers / tests.
-pub fn model(product: &str) -> Option<&'static str> {
-    name_from_product_string(product)
-}
-
-/// Alias used by some callers / tests.
-pub fn recognize(product: &str) -> &'static str {
-    recognized_name(product)
-}
-
-/// Alias used by some callers / tests.
-pub fn device_name(product: &str) -> &'static str {
-    recognized_name(product)
 }
 
 static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
@@ -177,8 +157,8 @@ pub fn poll(ctx: &mut PollContext) {
         // IO Aurora and Dark Project Novus SE share VID/PID 3554:FB08; tell them apart by the
         // USB product string (Dark Project's dongle names itself "Dark Project ...").
         let name = if vid == 0x3554 && pid == 0xFB08 {
-            let s = colls.iter().map(hid::product_string).collect::<Vec<_>>().join(" ");
-            if s.to_lowercase().contains("dark") { "Dark Project Novus SE" } else { p.name }
+            let product = colls.iter().map(hid::product_string).collect::<Vec<_>>().join(" ");
+            name_from_product_string(&product).unwrap_or(p.name)
         } else {
             p.name
         };
