@@ -60,14 +60,39 @@ pub fn parse_charging(r: &[u8]) -> Option<bool> {
 }
 
 fn query<T>(d: &HidDev, cmd: u8, parse: fn(&[u8]) -> Option<T>) -> Option<T> {
+    let req = request(cmd);
     d.flush();
-    if !d.write(&request(cmd)) {
+    if d.write(&req) {
+        let end = Deadline::in_ms(WAIT_MS);
+        while !end.passed() {
+            if let Some(v) = d.read(end.left_ms()).and_then(|r| parse(&r)) {
+                return Some(v);
+            }
+        }
         return None;
     }
+    // Some Cloud III Wireless dongles refuse interrupt OUT WriteFile ("Incorrect function") and
+    // expect HidD_SetOutputReport or a feature report instead (HyperHeadset / HaloBattery).
     let end = Deadline::in_ms(WAIT_MS);
-    while !end.passed() {
-        if let Some(v) = d.read(end.left_ms()).and_then(|r| parse(&r)) {
+    if d.coll().out_len() >= LEN
+        && let Some(first) = d.set_output_and_read(&req, WAIT_MS as u32)
+    {
+        if let Some(v) = parse(&first) {
             return Some(v);
+        }
+        while !end.passed() {
+            if let Some(v) = d.read(end.left_ms()).and_then(|r| parse(&r)) {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    if d.coll().feat_len() >= LEN && d.set_feature(&req) {
+        let end = Deadline::in_ms(WAIT_MS);
+        while !end.passed() {
+            if let Some(v) = d.read(end.left_ms()).and_then(|r| parse(&r)) {
+                return Some(v);
+            }
         }
     }
     None
@@ -84,7 +109,9 @@ pub fn poll(ctx: &mut PollContext) {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.iface == 3 && c.page() == 0xFF13 && c.usage() == 0x0001 && c.in_len() >= LEN && c.out_len() >= LEN);
+        let colls = ctx.find(VID, pid, |c| {
+            (c.iface == 3 || c.iface == -1) && c.page() == 0xFF13 && c.usage() == 0x0001 && c.in_len() >= LEN && (c.out_len() >= LEN || c.feat_len() >= LEN)
+        });
         if colls.is_empty() {
             continue;
         }

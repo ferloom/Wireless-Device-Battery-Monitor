@@ -266,8 +266,8 @@ const CROWDED_CONFIRM_TICKS: u32 = 3;
 const ROOM_SAID_TICKS: u32 = 30;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMSUSPEND: usize = 0x0004;
-/// Battery refresh intervals offered in the menu, in minutes.
-const INTERVALS: [(u32, &str); 5] = [(1, n_("1 minute")), (5, n_("5 minutes")), (10, n_("10 minutes")), (30, n_("30 minutes")), (60, n_("1 hour"))];
+/// Battery refresh intervals offered in the menu, in seconds.
+const INTERVALS: [(u32, &str); 6] = [(10, n_("10 seconds")), (60, n_("1 minute")), (300, n_("5 minutes")), (600, n_("10 minutes")), (1800, n_("30 minutes")), (3600, n_("1 hour"))];
 /// 30..34: menu ids 10 / 11 belong to ID_ICONS_MODE / ID_VERSIONS (issue #171).
 const ID_INTERVAL_BASE: usize = 30;
 const ID_ON_CHANGE: usize = 20;
@@ -1877,6 +1877,8 @@ fn split_mask(m: &Mask, at: i32, rows: bool) -> (Mask, Mask) {
 struct Fonts {
     scale: f32,
     icons: HFONT,
+    compact_icons: HFONT,
+    compact_text: HFONT,
     bolt: HFONT,
     text: HFONT,
     badge: HFONT,
@@ -1893,6 +1895,8 @@ impl Fonts {
         Fonts {
             scale: s,
             icons: make_font(px(16.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
+            compact_icons: make_font(px(18.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
+            compact_text: make_font(px(12.0), 500, "Segoe UI Variable Text", "Segoe UI", px(11.0)),
             bolt: make_font(px(11.0), 400, "Segoe Fluent Icons", "Segoe MDL2 Assets", 0),
             text: make_font(px(13.0), 400, "Segoe UI Variable Text", "Segoe UI", px(12.0)),
             badge: make_font(px(9.0), 600, "Segoe UI Variable Text", "Segoe UI", px(8.0)),
@@ -1907,7 +1911,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.icons, self.bolt, self.text, self.badge, self.badge_icon, self.card_icon, self.card_name, self.card_big, self.card_small] {
+        for f in [self.icons, self.compact_icons, self.compact_text, self.bolt, self.text, self.badge, self.badge_icon, self.card_icon, self.card_name, self.card_big, self.card_small] {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(f.0));
             }
@@ -2208,8 +2212,12 @@ impl App {
     }
 
     /// The fonts of the strip (icons, bolt, text, connection icon) for DPI scale `s`.
-    fn strip_fonts(&mut self, s: f32) -> (HFONT, HFONT, HFONT, HFONT) {
-        let all = |f: &Fonts| (f.icons, f.bolt, f.text, f.badge_icon);
+    fn strip_fonts(&mut self, s: f32, compact: bool) -> (HFONT, HFONT, HFONT, HFONT) {
+        let all = |f: &Fonts| if compact {
+            (f.compact_icons, f.bolt, f.compact_text, f.badge_icon)
+        } else {
+            (f.icons, f.bolt, f.text, f.badge_icon)
+        };
         if s == self.scale() {
             self.ensure_fonts();
             return self.fonts.as_ref().map(all).unwrap_or_default();
@@ -2265,7 +2273,7 @@ impl App {
         // Same colours, fonts and spacing as the original C++ widget.
         let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
         let red = ui::low_color(light);
-        let (icons, bolt, text, badge_icon_font) = self.strip_fonts(s);
+        let (icons, bolt, text, badge_icon_font) = self.strip_fonts(s, self.compact && !vertical);
         // The drops are drawn for a short while after the menu toggle even when they are being
         // turned off, so they fade out instead of vanishing in one frame. A fade never scales or
         // blurs the tiny mark (which made it disappear in earlier builds).
@@ -2437,7 +2445,7 @@ impl App {
                 }
             }
             if let Some(c) = bolt_color {
-                pieces.push(Piece::new(Some(i), mask("\u{E945}", bolt, light), c, alpha, if badge_fade > 0.0 { px(2.0) } else { 0 }));
+                pieces.push(Piece::new(Some(i), bolt_mask(px(12.0)), c, alpha, if badge_fade > 0.0 { px(2.0) } else { 0 }));
             }
         }
         pieces
@@ -2530,7 +2538,6 @@ impl App {
         // Lay out: each item at its full width, taking only its share of it (the ones after it
         // follow at once), so a device appearing makes room before it pops in.
         let n = items.len();
-        let compact = self.compact && pieces.iter().all(|p| p.m.h * 2 + px(1.0) <= h);
         let mut xs = vec![0i32; pieces.len()];
         let mut ys = vec![None; pieces.len()];
         let mut ranges: Vec<(i32, i32)> = vec![(0, 0); n];
@@ -2550,20 +2557,14 @@ impl App {
                 cx += pieces[k].m.w + if pieces.get(k + 1).is_some_and(|q| q.dev == Some(i)) { pieces[k].gap_after } else { 0 };
                 k += 1;
             }
-            if compact && k > first + 1 {
-                let icon = &pieces[first];
-                let row_start = icon.m.w + icon.gap_after;
-                let row_w = cx - row_start;
-                // Compact layout puts the small pieces under the icon: keep a connection mark
-                // clear of the ring there too.
-                let gap = if self.ring { px(10.0) } else { px(1.0) };
-                let y = (h - icon_h - gap - row_h) / 2;
-                cx = icon.m.w.max(row_w);
-                xs[first] = start + (cx - icon.m.w) / 2;
-                ys[first] = Some(y + (icon_h - icon.m.h) / 2);
-                for j in first + 1..k {
-                    xs[j] += (cx - row_w) / 2 - row_start;
-                    ys[j] = Some(y + icon_h + gap + (row_h - pieces[j].m.h) / 2);
+            if self.compact && k > first + 1 {
+                let sizes: Vec<_> = pieces[first..k].iter().map(|p| (p.m.w, p.m.h, p.gap_after)).collect();
+                if let Some((width, positions)) = compact_layout(&sizes, h, px(4.0), px(2.0), Some((icon_h, row_h))) {
+                    cx = width;
+                    for (j, (x, y)) in positions.into_iter().enumerate() {
+                        xs[first + j] = start + x;
+                        ys[first + j] = Some(y);
+                    }
                 }
             }
             ranges[i] = (start, start + cx);
@@ -5523,22 +5524,32 @@ impl App {
         // reuses the device list (and still notices added / removed HID devices).
         let rescan = !self.scanned || self.devchange || self.forget;
         self.scanned = true;
-        dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} min)", self.devchange, refresh_minutes()));
+        dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} s)", self.devchange, refresh_seconds()));
         ui::poll_async(self.main, WM_POLL_DONE, rescan);
     }
 
-    /// Quick read of headset dongles and of receivers whose device is off or asleep (switching a
-    /// headset on / off or waking
-    /// a mouse is not a device change for Windows).
+    /// Hardware whose state can change without a Windows device notification.
+    fn quick_hardware(&self) -> HashSet<(u16, u16)> {
+        let mut ids = self.offline_hw.clone();
+        ids.extend(self.devices.values().filter_map(|t| {
+            let s = &t.status;
+            let hw = s.hw?;
+            (s.asleep
+                || matches!(s.kind, DeviceKind::Headset | DeviceKind::Earbuds)
+                || batteryhub::drivers::mchose_modern::is_receiver(hw.0, hw.1))
+                .then_some(hw)
+        }));
+        ids
+    }
+
+    /// Quick read of headsets, sleeping devices and MCHOSE receiver charging states.
     fn start_quick(&mut self) {
         if self.polling || !refresh_on_change() {
             return;
         }
-        let mut ids: HashSet<(u16, u16)> = self.offline_hw.clone();
-        ids.extend(self.devices.values().filter(|t| t.status.asleep).filter_map(|t| t.status.hw));
-        // Headsets on a 2.4 GHz dongle are switched off and on all the time, and the dongle stays
-        // plugged in, so Windows reports nothing: check them too (one short status report each).
-        ids.extend(self.devices.values().filter(|t| matches!(t.status.kind, DeviceKind::Headset | DeviceKind::Earbuds)).filter_map(|t| t.status.hw));
+        // MCHOSE mice keep using their receiver on a charging dock. Ask for status here too,
+        // instead of waiting for the full battery refresh interval (one minute by default).
+        let ids = self.quick_hardware();
         // AirPods only broadcast their state: listen for a moment so a bud taken out of the case
         // (or put back) shows within seconds.
         let airpods = self.devices.keys().any(|k| k.starts_with("airpods:"));
@@ -6433,10 +6444,13 @@ impl App {
 impl App {
     /// Re-reads the taskbar theme and TaskbarOffset (start-up and WM_SETTINGCHANGE only).
     fn refresh_settings(&mut self) {
+        settings::migrate_custom_icons(SETTINGS_KEY);
         settings::forget_obsolete_merges(SETTINGS_KEY);
         self.light = ui::taskbar_is_light();
         self.offset = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffset").unwrap_or(0);
-        let side = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft").unwrap_or(0);
+        let side = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft")
+            .or_else(|| batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarPinLeft"))
+            .unwrap_or(0);
         self.side = side.min(SIDE_FREE);
         self.align_left = side != SIDE_RIGHT;
         self.after_icons = side == SIDE_ICONS;
@@ -6679,8 +6693,24 @@ fn set_language(code: &str) {
     });
 }
 
+fn resolve_refresh_seconds(seconds: Option<u32>, minutes: Option<u32>) -> u32 {
+    let valid = |v: &u32| INTERVALS.iter().any(|(interval, _)| interval == v);
+    seconds.filter(valid)
+        .or_else(|| minutes.and_then(|m| m.checked_mul(60)).filter(valid))
+        .unwrap_or(60)
+}
+
+fn refresh_seconds() -> u32 {
+    resolve_refresh_seconds(
+        batteryhub::util::reg_get_dword(SETTINGS_KEY, "RefreshSeconds"),
+        batteryhub::util::reg_get_dword(SETTINGS_KEY, "RefreshMinutes"),
+    )
+}
+
+/// History gap rules still use whole minutes; the 10-second interval has the same
+/// minimum gap allowance as a one-minute refresh.
 fn refresh_minutes() -> u32 {
-    batteryhub::util::reg_get_dword(SETTINGS_KEY, "RefreshMinutes").filter(|m| INTERVALS.iter().any(|(v, _)| v == m)).unwrap_or(1)
+    refresh_seconds().div_ceil(60)
 }
 
 /// Refresh when a device connects or disconnects (default on). Read from the registry once and
@@ -7328,9 +7358,9 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ui::MenuIcons::check_or_icon(settings_menu);
                 // How often the battery levels are read, and whether a device change triggers a read.
                 if let Ok(sub) = CreatePopupMenu() {
-                    let current = refresh_minutes();
-                    for (j, (m, label)) in INTERVALS.iter().enumerate() {
-                        let check = if *m == current { MF_CHECKED } else { MF_UNCHECKED };
+                    let current = refresh_seconds();
+                    for (j, (seconds, label)) in INTERVALS.iter().enumerate() {
+                        let check = if *seconds == current { MF_CHECKED } else { MF_UNCHECKED };
                         let _ = AppendMenuW(sub, MF_STRING | check, ID_INTERVAL_BASE + j, &windows::core::HSTRING::from(tr(label)));
                     }
                     let n = GetMenuItemCount(Some(settings_menu));
@@ -7692,9 +7722,12 @@ unsafe fn show_menu(from: Option<HWND>) {
                     ON_CHANGE.store(on as u8, std::sync::atomic::Ordering::Relaxed);
                 }
                 id if (ID_INTERVAL_BASE..ID_INTERVAL_BASE + INTERVALS.len()).contains(&id) => {
-                    let minutes = INTERVALS[id - ID_INTERVAL_BASE].0;
-                    save_dword("RefreshMinutes", minutes);
-                    SetTimer(Some(main), TIMER_POLL, minutes * 60_000, None);
+                    let seconds = INTERVALS[id - ID_INTERVAL_BASE].0;
+                    save_dword("RefreshSeconds", seconds);
+                    if seconds >= 60 {
+                        save_dword("RefreshMinutes", seconds / 60);
+                    }
+                    SetTimer(Some(main), TIMER_POLL, seconds * 1000, None);
                 }
                 id if id >= settings::MERGE_ID_BASE => {
                     if let Some((dev, target)) = settings::decode_merge_id(id)
@@ -8212,6 +8245,27 @@ fn foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
 fn avoid_widgets(bar: HWND, left: i32, w: i32, gap: i32) -> i32 {
     let others = foreign_widgets(bar);
     shift_left_of(left, w, gap, &others)
+}
+
+/// Centre the icon over the whole level row, with an explicit gap and outer padding.
+/// Fall back to a horizontal row when the two rows cannot fit without clipping.
+fn compact_layout(pieces: &[(i32, i32, i32)], h: i32, gap: i32, pad: i32, lines: Option<(i32, i32)>) -> Option<(i32, Vec<(i32, i32)>)> {
+    if pieces.len() < 2 { return None; }
+    let (icon_w, icon_h, _) = pieces[0];
+    let local_row_h = pieces[1..].iter().map(|p| p.1).max()?;
+    let (line_icon_h, row_h) = lines.unwrap_or((icon_h, local_row_h));
+    let total_h = line_icon_h + gap + row_h;
+    if total_h > h - 2 * pad { return None; }
+    let row_w: i32 = pieces[1..].iter().enumerate().map(|(i, p)| p.0 + if i + 2 < pieces.len() { p.2 } else { 0 }).sum();
+    let width = icon_w.max(row_w);
+    let top = (h - total_h) / 2;
+    let mut positions = vec![((width - icon_w) / 2, top + (line_icon_h - icon_h) / 2)];
+    let mut x = (width - row_w) / 2;
+    for &(w, ph, after) in &pieces[1..] {
+        positions.push((x, top + line_icon_h + gap + (row_h - ph) / 2));
+        x += w + after;
+    }
+    Some((width, positions))
 }
 
 /// Compact widget, from the pieces (device, height): the tallest icon (a device's first piece)
@@ -9022,7 +9076,7 @@ fn main() {
             batteryhub::sysmon::init(main, WM_SYS_DONE);
             a.sync_sensor_thread();
         });
-        SetTimer(Some(main), TIMER_POLL, refresh_minutes() * 60_000, None);
+        SetTimer(Some(main), TIMER_POLL, refresh_seconds() * 1000, None);
         SetTimer(Some(main), TIMER_PLACE, 1000, None);
         // Copies hide over full-screen windows at once, not only at the next placement tick.
         let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
@@ -9381,14 +9435,14 @@ mod tests {
             assert!(top > 0 && top < 128); // a closed, faint ring
             assert!(p[0].second.is_none()); // with nothing filled
             assert_eq!(p[0].color, rgb(255, 255, 255));
-            let (_, _, text, _) = app.strip_fonts(1.0);
+            let (_, _, text, _) = app.strip_fonts(1.0, false);
             let q = mask("?", text, false);
             assert!(q.a.iter().any(|&a| a > 0));
             assert_eq!(p[1].m.a, q.a);
         }
         // A coarse level is shown instead of the "?".
         let p = pieces_of(&mut app, DeviceStatus { level_text: "Low".into(), ..speaker(-1) });
-        let (_, _, text, _) = app.strip_fonts(1.0);
+        let (_, _, text, _) = app.strip_fonts(1.0, false);
         assert_eq!(p[1].m.a, mask("Low", text, false).a);
         // The connection mark follows, as it follows a known level's ring.
         app.connection_icons = true;
@@ -9413,9 +9467,107 @@ mod tests {
         let mut app = App::default();
         let p = pieces_of(&mut app, speaker(-1));
         assert_eq!(p.len(), 2);
-        let (icons, _, text, _) = app.strip_fonts(1.0);
+        let (icons, _, text, _) = app.strip_fonts(1.0, false);
         assert_eq!(p[0].m.a, device_icon(&speaker(-1), icons, false).a);
         assert_eq!(p[1].m.a, mask("?", text, false).a);
+    }
+
+    #[test]
+    fn compact_devices_keep_the_shared_level_baseline() {
+        let short = [(12, 12, 4), (25, 9, 0)];
+        let tall = [(20, 20, 4), (25, 9, 2), (12, 13, 0)];
+        let (_, a) = compact_layout(&short, 48, 4, 2, Some((20, 13))).unwrap();
+        let (_, b) = compact_layout(&tall, 48, 4, 2, Some((20, 13))).unwrap();
+        assert_eq!(a[1].1, b[1].1);
+        assert_eq!(a[0].1 + 6, b[0].1 + 10);
+    }
+
+    #[test]
+    fn compact_rows_have_space_and_fit_each_dpi() {
+        let mut app = App { compact: true, ..Default::default() };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let px = |v: f32| (v * scale).round() as i32;
+            for charging in [false, true] {
+                let mouse = DeviceStatus { key: "compact-preview".into(), kind: DeviceKind::Mouse, percent: 73, charging, ..Default::default() };
+                let items = [Item { key: mouse.key.clone(), dev: Some(mouse), vis: Some(0), f: 1.0, p: 1.0 }];
+                let pieces = app.pieces(&items, scale, false);
+                let sizes: Vec<_> = pieces.iter().map(|p| (p.m.w, p.m.h, p.gap_after)).collect();
+                let (width, positions) = compact_layout(&sizes, px(48.0), px(4.0), px(2.0), None).unwrap();
+                let (ix, iy) = positions[0];
+                assert!((2 * ix + sizes[0].0 - width).abs() <= 1);
+                for (j, &(x, y)) in positions.iter().enumerate() {
+                    assert!(x >= 0 && x + sizes[j].0 <= width);
+                    assert!(y >= px(2.0) && y + sizes[j].1 <= px(46.0));
+                    if j > 0 { assert!(y >= iy + sizes[0].1 + px(4.0)); }
+                }
+                // Optional actual GDI-rendered preview for visual checks of the compact widget.
+                if let Some(dir) = std::env::var_os("BH_COMPACT_PREVIEW_DIR") {
+                    let mut cv = Canvas { w: px(80.0), h: px(48.0), px: vec![0xFF1B1F27; (px(80.0) * px(48.0)) as usize] };
+                    for (p, &(x, y)) in pieces.iter().zip(&positions) {
+                        cv.draw(&p.m, x + (cv.w - width) / 2, y, p.color, p.alpha);
+                    }
+                    let mut out = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+                    for color in cv.px { out.extend_from_slice(&[(color >> 16) as u8, (color >> 8) as u8, color as u8]); }
+                    let path = std::path::PathBuf::from(dir).join(format!("compact-{}-{}.ppm", px(100.0), charging));
+                    std::fs::write(path, out).unwrap();
+                }
+            }
+        }
+        // Real combined height determines the fit, including large custom icons and rings.
+        assert!(compact_layout(&[(28, 28, 4), (25, 10, 0)], 48, 4, 2, None).is_some());
+        assert!(compact_layout(&[(28, 28, 4), (25, 10, 0)], 32, 4, 2, None).is_none());
+    }
+
+    #[test]
+    fn refresh_intervals_keep_old_settings_and_restore_ten_seconds() {
+        assert_eq!(resolve_refresh_seconds(None, None), 60);
+        for minutes in [1, 5, 10, 30, 60] {
+            assert_eq!(resolve_refresh_seconds(None, Some(minutes)), minutes * 60);
+        }
+        assert_eq!(resolve_refresh_seconds(Some(10), Some(5)), 10);
+        assert_eq!(resolve_refresh_seconds(Some(300), Some(1)), 300);
+        assert_eq!(resolve_refresh_seconds(Some(0), Some(5)), 300);
+        assert_eq!(resolve_refresh_seconds(Some(11), Some(u32::MAX)), 60);
+        assert_eq!(INTERVALS[0], (10, "10 seconds"));
+    }
+
+    #[test]
+    fn normal_widget_draws_solid_charging_mark() {
+        let mut app = App::default();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mouse = DeviceStatus { key: "charging-mouse".into(), kind: DeviceKind::Mouse, percent: 73, charging: true, ..Default::default() };
+            let items = [Item { key: mouse.key.clone(), dev: Some(mouse), vis: Some(0), f: 1.0, p: 1.0 }];
+            let p = app.pieces(&items, scale, false);
+            let mark = p.last().unwrap();
+            let expected = bolt_mask((12.0 * scale).round() as i32);
+            assert_eq!(mark.m.a, expected.a);
+            assert_eq!((mark.m.w, mark.m.h), (expected.w, expected.h));
+            assert!(mark.m.a.iter().any(|&a| a == 255));
+            assert_eq!(mark.color, ui::charging_color(app.light));
+        }
+    }
+
+    #[test]
+    fn quick_reads_watch_mchose_dock_charging_without_polling_every_mouse() {
+        let mut app = App::default();
+        let mut add = |key: &str, kind, hw, asleep| {
+            app.devices.insert(key.into(), Tracked {
+                status: DeviceStatus { key: key.into(), kind, hw, asleep, percent: 72, ..Default::default() },
+                seen: Instant::now(), reported: String::new(),
+            });
+        };
+        add("a7", DeviceKind::Mouse, Some((0x3837, 0x1018)), false);
+        add("other", DeviceKind::Mouse, Some((0x1234, 0x5678)), false);
+        add("same-pid-other-vendor", DeviceKind::Mouse, Some((0x1234, 0x1018)), false);
+        add("headset", DeviceKind::Headset, Some((0x0951, 0x173F)), false);
+        add("sleeping", DeviceKind::Mouse, Some((0x1234, 0x0001)), true);
+        add("bluetooth", DeviceKind::Mouse, None, false);
+        app.offline_hw.insert((0x1234, 0x0002));
+        let expected: HashSet<_> = [(0x3837, 0x1018), (0x0951, 0x173F), (0x1234, 0x0001), (0x1234, 0x0002)].into();
+        assert_eq!(app.quick_hardware(), expected);
+        // Plugging in and unplugging changes the same receiver's status, not its eligibility.
+        app.devices.get_mut("a7").unwrap().status.charging = true;
+        assert_eq!(app.quick_hardware(), expected);
     }
 
     #[test]

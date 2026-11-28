@@ -4,6 +4,7 @@
 @decimal = ,
 
 1 hour = 1 ora
+10 seconds = 10 secondi
 1 minute = 1 minuto
 10 minutes = 10 minuti
 2.4 GHz dongle = Dongle 2,4 GHz

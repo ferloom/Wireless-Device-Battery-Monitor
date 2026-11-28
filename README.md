@@ -105,7 +105,7 @@ Your warning levels, device names, options and battery history are kept either w
 - **Charging at a glance:** green ⚡ while charging, blue ⚡ at 100%, red percentage at or below the device's warning level (earbuds: each bud on its own).
 - **Per-device warning level:** 50 / 40 / 30 / 20 / 15 / 10 / 5%.
 - **Reacts at once** when a receiver, cable or Bluetooth device connects or disconnects, and within ~10 s when a headset on a 2.4 GHz dongle is switched on or off.
-- **Refresh interval** of 1 / 5 / 10 / 30 minutes or 1 hour.
+- **Refresh interval** of 10 seconds, 1 / 5 / 10 / 30 minutes or 1 hour.
 - **More monitors:** show the widget on all monitors, the main one only, or only one other monitor; on every taskbar it sits right next to that taskbar's clock and appears at the same moment.
 - **Notification-area icons instead** (optional): one icon per device that Windows itself places, so it can be dragged between other tray icons and never overlaps other taskbar widgets.
 - **Next to other taskbar widgets:** when another program places its own widget in the taskbar (network or CPU meters...), BatteryHub sits left of it instead of on top of it.
@@ -159,7 +159,7 @@ Left click does nothing (on purpose: the strip stays out of the way). **Right cl
 | *Widget* ▸ *Ring style* | **Off** by default. Each device as its icon inside a ring filled clockwise to its level: green on power, red when low, otherwise in the icon's colour; the level is spread over the arc left after the top gap opens (87% fills 87% of the visible ring, never the whole thing), and the top arc opens with rounded ends and a green bolt moves into the gap, with unplugging playing the same one-second animation backwards; a custom icon sits in the middle of the ring |
 | *Widget* ▸ *Show connection icons* | **Off** by default. A single small grey icon right after the percentage: Wi-Fi with a bolt for LIGHTSPEED, Wi-Fi for Wi-Fi / 2.4 GHz, the Bluetooth logo for BT, USB or HID glyphs for cable / HID. It fades in on enable and fades out on disable, in both cases |
 | *Widget* ▸ *Charging animation* | **Off** by default. A green light passes over every charging device |
-| *Settings* ▸ *Refresh battery every* ▸ | **1 minute** / 5 / 10 / 30 minutes / 1 hour |
+| *Settings* ▸ *Refresh battery every* ▸ | 10 seconds / **1 minute** / 5 / 10 / 30 minutes / 1 hour |
 | *Settings* ▸ *Refresh when a device connects or disconnects* | **On** by default; see below |
 | *Settings* ▸ *Language* ▸ | **Windows language (...)** (the default, with the language it resolves to in brackets: the Windows *display* language, or English when BatteryHub has no translation for it), or one of the languages listed. The region and format setting (date, number format) does not count: with an English Windows and Polish formats, BatteryHub is in English until you pick *Polski*. *Create your own language...* and *Open the languages folder*: see [Your own language](#translations-create-your-own-language) |
 | *Settings* ▸ *Automatically start with Windows* | Adds or removes BatteryHub's autostart entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryHub Taskbar`) |
@@ -180,6 +180,7 @@ The hover card and the menu follow the taskbar theme (dark or light); the *Reque
 | USB receiver / cable plugged in or removed | ~1–3 s (Windows device notifications; every read also checks whether the set of HID devices changed) |
 | Bluetooth device (AirPods, headphones, controllers) connects or disconnects | a few seconds (connections are checked every 3 s); AirPods only while connected to this PC |
 | Headset on a 2.4 GHz dongle switched on or off | ~10 s (headset dongles are checked every 10 s) |
+| MCHOSE newer mouse (including A7 V3 Ultra+) placed on or removed from a charging dock | ~10 s (supported receivers are checked every 10 s) |
 | Mouse / keyboard asleep, receiver still plugged in | stays, dimmed, with its last level |
 | PC wakes up | a few seconds |
 

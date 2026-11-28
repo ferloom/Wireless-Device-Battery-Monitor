@@ -4,6 +4,7 @@
 @decimal = .
 
 1 hour = 1 ชั่วโมง
+10 seconds = 10 วินาที
 1 minute = 1 นาที
 10 minutes = 10 นาที
 2.4 GHz dongle = ดองเกิล 2.4 GHz

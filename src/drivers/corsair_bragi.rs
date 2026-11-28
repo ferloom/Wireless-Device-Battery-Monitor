@@ -47,9 +47,9 @@ pub const PROP_CHARGE: u8 = 0x10;
 const PROP_PRODUCT: u8 = 0x12;
 const PROP_SUBDEVICES: u8 = 0x36;
 const REPLY_MS: u64 = 400;
+#[cfg(test)]
 const HARPOON_PID: u16 = 0x1B5E;
 const SCIMITAR_PID: u16 = 0x2B22;
-const HS80_HEADSET_PID: u16 = 0x0A69;
 const SLIPSTREAM_RECEIVERS: [u16; 3] = [0x2B00, 0x1BDC, 0x1BA6];
 
 pub fn request(target: u8, prop: u8) -> [u8; 4] {
@@ -122,21 +122,58 @@ fn agreed<T: Copy + PartialEq>(mut read: impl FnMut() -> Option<T>) -> Option<T>
     None
 }
 
-/// Mouse name by its USB product id (reported by the receiver as property 12).
-fn mouse_name(product: u32) -> &'static str {
-    match product {
-        x if x == HARPOON_PID as u32 => "Corsair Harpoon RGB Wireless",
-        x if x == SCIMITAR_PID as u32 => "Corsair Scimitar Elite Wireless SE",
-        _ => "Corsair wireless mouse",
-    }
+pub fn paired_device(product: u16) -> Option<(DeviceKind, &'static str)> {
+    Some(match product {
+        0x0A69 | 0x0A6A | 0x0A71 => (DeviceKind::Headset, "Corsair HS80 RGB Wireless"),
+        0x0A96 => (DeviceKind::Headset, "Corsair HS80 MAX Wireless"),
+        0x0A51 | 0x0A52 | 0x0A3C | 0x0A63 => (DeviceKind::Headset, "Corsair Virtuoso Wireless"),
+        0x2A07 => (DeviceKind::Headset, "Corsair Void Wireless v2"),
+        0x2B22 => (DeviceKind::Mouse, "Corsair Scimitar Elite Wireless SE"),
+        0x1BD4 => (DeviceKind::Mouse, "Corsair Scimitar Elite Wireless"),
+        0x1BB5 => (DeviceKind::Mouse, "Corsair M65 RGB Ultra Wireless"),
+        0x1BF0 | 0x1B95 => (DeviceKind::Mouse, "Corsair M75 Wireless"),
+        0x1B80 | 0x1B7E => (DeviceKind::Mouse, "Corsair Dark Core RGB Pro"),
+        0x1B4C => (DeviceKind::Mouse, "Corsair Ironclaw RGB Wireless"),
+        0x1B5E => (DeviceKind::Mouse, "Corsair Harpoon RGB Wireless"),
+        0x1B98 => (DeviceKind::Mouse, "Corsair Sabre RGB Pro Wireless"),
+        0x1BDE => (DeviceKind::Mouse, "Corsair Katar Elite Wireless"),
+        0x1BD8 => (DeviceKind::Mouse, "Corsair Nightsabre Wireless"),
+        0x1B6E => (DeviceKind::Keyboard, "Corsair K57 RGB Wireless"),
+        0x1BC3 => (DeviceKind::Keyboard, "Corsair K70 Pro Mini Wireless"),
+        0x1BC7 => (DeviceKind::Keyboard, "Corsair K100 Air Wireless"),
+        0x2B10 | 0x2B11 | 0x2B12 | 0x2B23 | 0x2B26 | 0x2B37 => (DeviceKind::Keyboard, "Corsair K65 Plus Wireless"),
+        _ => return None,
+    })
 }
 
-fn is_mouse_product(product: u32) -> bool {
-    matches!(product as u16, HARPOON_PID | SCIMITAR_PID)
+fn paired_name_and_kind(product: u16, fallback_kind: DeviceKind) -> (DeviceKind, String) {
+    if let Some((kind, name)) = paired_device(product) {
+        return (kind, name.into());
+    }
+    let kind = match product >> 8 {
+        0x0A | 0x2A => DeviceKind::Headset,
+        _ => fallback_kind,
+    };
+    let name = match kind {
+        DeviceKind::Headset => "Corsair wireless headset",
+        DeviceKind::Keyboard => "Corsair wireless keyboard",
+        DeviceKind::Mouse => "Corsair wireless mouse",
+        _ => "Corsair wireless device",
+    };
+    (kind, name.into())
+}
+
+#[cfg(test)]
+fn mouse_name(product: u32) -> &'static str {
+    paired_device(product as u16).map(|(_, name)| name).unwrap_or("Corsair wireless mouse")
+}
+
+fn is_peripheral_product(product: u32) -> bool {
+    paired_device(product as u16).is_some_and(|(kind, _)| kind != DeviceKind::Headset)
 }
 
 fn is_headset_product(rx_pid: u16, product: u32) -> bool {
-    product == HS80_HEADSET_PID as u32 || product == rx_pid as u32 || RECEIVERS.contains(&(product as u16))
+    paired_device(product as u16).is_some_and(|(kind, _)| kind == DeviceKind::Headset) || product == rx_pid as u32 || RECEIVERS.contains(&(product as u16))
 }
 
 fn headset_base(pid: u16) -> DeviceStatus {
@@ -159,10 +196,11 @@ fn headset_base(pid: u16) -> DeviceStatus {
 }
 
 fn mouse_status(c: &HidColl, product: u32, level: i32, charge: Option<u32>, via: &str) -> DeviceStatus {
+    let (kind, name) = paired_name_and_kind(product as u16, DeviceKind::Mouse);
     DeviceStatus {
         key: format!("corsair:{}", hex4(product as u16)),
-        name: mouse_name(product).into(),
-        kind: DeviceKind::Mouse,
+        name,
+        kind,
         via: via.into(),
         percent: level,
         charging: charge == Some(1),
@@ -236,7 +274,7 @@ fn read_receiver(c: &HidColl, rx_pid: u16) -> Option<Vec<DeviceStatus>> {
         let Some(pct) = level.and_then(percent) else { continue };
         let charge = get_agreed(&d, target, PROP_CHARGE).flatten();
         let product = get_agreed(&d, target, PROP_PRODUCT).flatten().filter(|&p| p > 0 && p <= 0xFFFF);
-        let is_mouse = product.is_some_and(is_mouse_product) || (target > TARGET_HEADSET && !product.is_some_and(|p| is_headset_product(rx_pid, p)));
+        let is_mouse = product.is_some_and(is_peripheral_product) || (target > TARGET_HEADSET && !product.is_some_and(|p| is_headset_product(rx_pid, p)));
         if is_mouse {
             if let Some(prod) = product {
                 out.push(mouse_status(c, prod, pct, charge, "2.4 GHz receiver"));
@@ -386,5 +424,15 @@ mod tests {
         assert_eq!(run(&[878, 3, 878, 878]), Some(878));
         assert_eq!(run(&[1, 2, 3, 4, 4]), None);
         assert_eq!(run(&[878]), None);
+    }
+
+    #[test]
+    fn multipoint_preserves_keyboard_and_mouse_types() {
+        assert_eq!(paired_name_and_kind(0x1BC3, DeviceKind::Mouse), (DeviceKind::Keyboard, "Corsair K70 Pro Mini Wireless".into()));
+        assert!(is_peripheral_product(0x1BC3));
+        assert!(is_peripheral_product(0x1BB5));
+        assert!(!is_peripheral_product(0x0A69));
+        assert!(is_headset_product(0x0A6B, 0x0A69));
+        assert_eq!(paired_name_and_kind(0xFFFF, DeviceKind::Mouse), (DeviceKind::Mouse, "Corsair wireless mouse".into()));
     }
 }

@@ -20,6 +20,34 @@ fn wgi_vendor(vid: u16) -> bool {
     vid == 0x045E || vid == 0x3537
 }
 
+/// Windows synthesizes a 1000/1000 Discharging WGI battery report for Xbox 360 (`045E:028E`) and
+/// wired/emulated XInput controllers whose XInput slot reports `BATTERY_TYPE_WIRED` or `UNKNOWN`.
+pub fn is_synthetic_wgi_report(vid: u16, pid: u16, rem: i32, full: i32, st: BatteryStatus, xinput_no_battery: bool) -> bool {
+    if st != BatteryStatus::Discharging || rem != full {
+        return false;
+    }
+    xinput_no_battery || (vid == 0x045E && pid == 0x028E)
+}
+
+/// Products whose connected XInput slot reports `BATTERY_TYPE_WIRED` or `BATTERY_TYPE_UNKNOWN`.
+fn xinput_no_battery_products() -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    for user in 0..4u32 {
+        let mut st = XINPUT_STATE::default();
+        if unsafe { XInputGetState(user, &mut st) } != 0 {
+            continue;
+        }
+        let mut bi = XINPUT_BATTERY_INFORMATION::default();
+        if unsafe { XInputGetBatteryInformation(user, BATTERY_DEVTYPE_GAMEPAD, &mut bi) } == 0
+            && matches!(bi.BatteryType, BATTERY_TYPE_WIRED | BATTERY_TYPE_UNKNOWN)
+            && let Some(id) = slot_product(user)
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Returns (added, third_party).
 fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
     static WARMED: OnceLock<()> = OnceLock::new();
@@ -29,6 +57,7 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
         sleep_ms(300);
     }
     let Ok(list) = RawGameController::RawGameControllers() else { return (0, 0) };
+    let no_batt = xinput_no_battery_products();
     let (mut added, mut third) = (0, 0);
     for i in 0..list.Size().unwrap_or(0) {
         let Ok(raw) = list.GetAt(i) else { continue };
@@ -42,6 +71,9 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
         let full = report.FullChargeCapacityInMilliwattHours().and_then(|r| r.Value()).unwrap_or(0);
         let st = report.Status().unwrap_or(BatteryStatus::NotPresent);
         if full <= 0 || st == BatteryStatus::NotPresent {
+            continue;
+        }
+        if is_synthetic_wgi_report(vid, pid, rem, full, st, no_batt.contains(&(vid, pid))) {
             continue;
         }
         let mut name = raw.DisplayName().map(|h| h.to_string()).unwrap_or_default();
@@ -73,7 +105,7 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
 fn query(user: u32, ty: BATTERY_DEVTYPE) -> Option<XINPUT_BATTERY_INFORMATION> {
     let mut bi = XINPUT_BATTERY_INFORMATION::default();
     let ok = unsafe { XInputGetBatteryInformation(user, ty, &mut bi) } == 0;
-    (ok && bi.BatteryType != BATTERY_TYPE_DISCONNECTED && bi.BatteryType != BATTERY_TYPE_WIRED).then_some(bi)
+    (ok && !matches!(bi.BatteryType, BATTERY_TYPE_DISCONNECTED | BATTERY_TYPE_WIRED | BATTERY_TYPE_UNKNOWN)).then_some(bi)
 }
 
 // XInput 1.4 exposes the slot's VID/PID via ordinal 108 (also used by SDL).
@@ -169,5 +201,22 @@ pub fn poll(ctx: &mut PollContext) {
                 ..Default::default()
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_synthetic_wgi_reports() {
+        // Xbox 360 Controller for Windows (045E:028E) or wired/unknown XInput 1000/1000 Discharging.
+        assert!(is_synthetic_wgi_report(0x045E, 0x028E, 1000, 1000, BatteryStatus::Discharging, false));
+        assert!(is_synthetic_wgi_report(0x3537, 0x1099, 1000, 1000, BatteryStatus::Discharging, true));
+        // Genuine wireless Xbox Series controller at 100% or partial discharge is kept.
+        assert!(!is_synthetic_wgi_report(0x045E, 0x0B13, 1000, 1000, BatteryStatus::Discharging, false));
+        assert!(!is_synthetic_wgi_report(0x045E, 0x02E0, 700, 1000, BatteryStatus::Discharging, true));
+        // Charging over USB (Play & Charge) is kept.
+        assert!(!is_synthetic_wgi_report(0x045E, 0x0B12, 1000, 1000, BatteryStatus::Charging, true));
     }
 }

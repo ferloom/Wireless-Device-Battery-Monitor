@@ -4,6 +4,7 @@
 @decimal = ,
 
 1 hour = 1 óra
+10 seconds = 10 másodperc
 1 minute = 1 perc
 10 minutes = 10 perc
 2.4 GHz dongle = 2,4 GHz-es dongle

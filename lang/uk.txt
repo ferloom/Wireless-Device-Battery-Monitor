@@ -4,6 +4,7 @@
 @decimal = ,
 
 1 hour = 1 година
+10 seconds = 10 секунд
 1 minute = 1 хвилина
 10 minutes = 10 хвилин
 2.4 GHz dongle = Донгл 2,4 ГГц

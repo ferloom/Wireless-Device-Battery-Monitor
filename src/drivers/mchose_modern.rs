@@ -27,6 +27,12 @@ const REPORT: u8 = 0x4D;
 const CMD_INFO: u16 = 0x0900;
 const DATA: usize = 8;
 
+/// These receivers report dock charging through the existing device-info read.
+/// They stay plugged in when charging starts, so Windows sends no device-change event.
+pub fn is_receiver(vid: u16, pid: u16) -> bool {
+    vid == VID && RECEIVERS.contains(&pid)
+}
+
 fn xor(b: &[u8], from: usize, to: usize) -> u8 {
     b[from..=to].iter().fold(0, |a, &x| a ^ x)
 }

@@ -4,6 +4,7 @@
 @decimal = .
 
 1 hour = 1 時間
+10 seconds = 10秒
 1 minute = 1 分
 10 minutes = 10 分
 2.4 GHz dongle = 2.4 GHz ドングル

@@ -139,7 +139,7 @@ fn set_dword(settings_key: &str, name: &str, device_key: &str, v: u32) -> bool {
 }
 
 pub fn hover_mode(settings_key: &str, device_key: &str) -> HoverMode {
-    match dword(settings_key, "Hover", device_key) {
+    match dword(settings_key, "Hover", device_key).or_else(|| (crate::util::reg_get_dword(settings_key, "ShowCardOnClick") == Some(1)).then_some(3)) {
         Some(1) => HoverMode::Tip,
         Some(2) => HoverMode::Off,
         Some(3) => HoverMode::Click,
@@ -332,6 +332,20 @@ pub fn icon_color(settings_key: &str, device_key: &str) -> IconColor {
 
 pub fn set_icon_color(settings_key: &str, device_key: &str, c: IconColor) -> bool {
     inst::create(HKCU, &sub(settings_key, "IconColor")).is_some_and(|k| k.set_dword(device_key, encode_color(c)))
+}
+
+/// Import icon paths saved by the custom 1.7.6 build. Remove successful imports
+/// from the old key so resetting an icon cannot resurrect the old path.
+pub fn migrate_custom_icons(settings_key: &str) {
+    let Some(old) = inst::open(HKCU, &sub(settings_key, "CustomIcon"), true) else { return };
+    for (key, ty, path) in old.values() {
+        if ty != 1 || path.trim().is_empty() {
+            continue;
+        }
+        if icon_file(settings_key, &key).is_some() || set_icon_file(settings_key, &key, &path) {
+            old.delete_value(&key);
+        }
+    }
 }
 
 /// Path of the user's own icon (ICO, PNG, ...) for a device, if one was chosen (#476).
@@ -1297,5 +1311,32 @@ mod tests {
         assert_eq!(saved, k(&["new", "a", "b", "c", "gone"]));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_MOVE_BACK), Some((1, DeviceAction::Move(false))));
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_RESET_HISTORY), Some((0, DeviceAction::ResetHistory)));
+    }
+    #[test]
+    fn custom_build_settings_survive_upgrade_and_reset() {
+        let sk = &format!(r"Software\BatteryHub-Test-CustomUpgrade-{}", std::process::id());
+        inst::delete_tree(HKCU, sk);
+        let root = inst::create(HKCU, sk).unwrap();
+        assert!(root.set_dword("ShowCardOnClick", 1));
+        assert_eq!(hover_mode(sk, "mouse"), HoverMode::Click);
+        assert!(card_on_click(sk, "mouse"));
+        assert!(set_card_on_click(sk, "mouse", false));
+        assert!(!card_on_click(sk, "mouse"));
+        assert_eq!(hover_mode(sk, "mouse"), HoverMode::Card);
+        assert!(set_hover_mode(sk, "keyboard", HoverMode::Tip));
+        assert_eq!(hover_mode(sk, "keyboard"), HoverMode::Tip);
+        let legacy = inst::create(HKCU, &sub(sk, "CustomIcon")).unwrap();
+        assert!(legacy.set_string("mouse", r"C:\icons\mouse.png"));
+        assert!(legacy.set_string("keyboard", r"C:\icons\old.png"));
+        assert!(set_icon_file(sk, "keyboard", r"C:\icons\new.png"));
+        migrate_custom_icons(sk);
+        assert_eq!(icon_file(sk, "mouse").as_deref(), Some(r"C:\icons\mouse.png"));
+        assert_eq!(icon_file(sk, "keyboard").as_deref(), Some(r"C:\icons\new.png"));
+        assert!(clear_icon_file(sk, "mouse"));
+        migrate_custom_icons(sk);
+        assert_eq!(icon_file(sk, "mouse"), None);
+        drop(legacy);
+        drop(root);
+        assert!(inst::delete_tree(HKCU, sk));
     }
 }
