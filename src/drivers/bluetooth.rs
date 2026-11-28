@@ -13,6 +13,8 @@ use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid;
 use crate::util::{guess_kind, sleep_ms};
 
+mod phone_link;
+
 /// Bluetooth address from a main device node id ("BTHENUM\DEV_6CFBED129847\...").
 fn bt_address(inst: &str) -> Option<u64> {
     let p = inst.find("\\DEV_")? + 5;
@@ -300,6 +302,13 @@ pub fn poll(ctx: &mut PollContext) {
             if let Some(b) = got {
                 apply_fast_pair(&mut s, &b);
             }
+        }
+        if s.kind == DeviceKind::Phone
+            && let Some((percent, charging)) = phone_link::reading(&s.name)
+        {
+            s.percent = percent;
+            s.charging = charging;
+            s.detail = "手机连接".into();
         }
         ctx.out.push(s);
         ctx.bt_containers.insert(cid.clone());

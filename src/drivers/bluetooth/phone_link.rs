@@ -1,0 +1,49 @@
+use std::{fs, path::PathBuf, time::Duration};
+use windows::{core::HSTRING, Data::Json::JsonObject};
+
+fn children(object: &JsonObject, field: &str) -> impl Iterator<Item = JsonObject> + use<> {
+    let array = object.GetNamedArray(&HSTRING::from(field)).ok();
+    let size = array.as_ref().and_then(|a| a.Size().ok()).unwrap_or(0);
+    (0..size).filter_map(move |i| array.as_ref()?.GetObjectAt(i).ok())
+}
+
+fn status(tooltip: &str) -> Option<(i32, bool)> {
+    let level = tooltip.strip_prefix("电池电量剩余 ")?;
+    let (number, state) = level.split_once('%')?;
+    let percent: u8 = number.parse().ok()?;
+    let charging = match state.trim_end_matches('。') {
+        "，正在充电" => true,
+        "" | "，未在充电" | "，未充电" => false,
+        _ => return None,
+    };
+    (percent <= 100).then_some((i32::from(percent), charging))
+}
+
+pub(super) fn reading(device_name: &str) -> Option<(i32, bool)> {
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(
+        "Packages/Microsoft.YourPhone_8wekyb3d8bbwe/LocalState/StartMenu/StartMenuCompanion.json",
+    );
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > 2 * 1024 * 1024 || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(180) {
+        return None;
+    }
+    let data = fs::read_to_string(path).ok()?;
+    let card = JsonObject::Parse(&HSTRING::from(data.trim_start_matches('\u{feff}'))).ok()?;
+    let spoken = card.GetNamedString(&HSTRING::from("speak")).ok()?.to_string();
+    if spoken.strip_suffix(" - 已连接到你的电脑")? != device_name {
+        return None;
+    }
+    // Only the status row has direct columns containing a battery indicator.
+    children(&card, "body")
+        .flat_map(|row| children(&row, "columns"))
+        .flat_map(|column| children(&column, "items"))
+        .find_map(|item| status(&item.GetNamedString(&HSTRING::from("tooltip")).ok()?.to_string()))
+}
+
+#[test]
+fn chinese_phone_link_status() {
+    assert_eq!(status("电池电量剩余 93%，正在充电"), Some((93, true)));
+    assert_eq!(status("电池电量剩余 91%"), Some((91, false)));
+    assert_eq!(status("电池状态不可用"), None);
+    assert_eq!(status("电池电量剩余 104%"), None);
+}
