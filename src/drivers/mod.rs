@@ -43,9 +43,7 @@ pub mod eweadn_x23;
 pub mod flydigi;
 pub mod fnatic;
 pub mod fractal;
-
 pub mod gsky;
-
 pub mod gamesir;
 pub mod generic;
 pub mod hyperx;
