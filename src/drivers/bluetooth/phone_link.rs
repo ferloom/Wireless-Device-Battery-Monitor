@@ -28,6 +28,10 @@ pub(super) fn reading(device_name: &str) -> Option<(i32, bool)> {
         return None;
     }
     let data = fs::read_to_string(path).ok()?;
+    parse_card(&data, device_name)
+}
+
+fn parse_card(data: &str, device_name: &str) -> Option<(i32, bool)> {
     let card = JsonObject::Parse(&HSTRING::from(data.trim_start_matches('\u{feff}'))).ok()?;
     let spoken = card.GetNamedString(&HSTRING::from("speak")).ok()?.to_string();
     if spoken.strip_suffix(" - 已连接到你的电脑")? != device_name {
@@ -42,8 +46,16 @@ pub(super) fn reading(device_name: &str) -> Option<(i32, bool)> {
 
 #[test]
 fn chinese_phone_link_status() {
-    assert_eq!(status("电池电量剩余 93%，正在充电"), Some((93, true)));
-    assert_eq!(status("电池电量剩余 91%"), Some((91, false)));
+    assert_eq!(status("电池电量剩余 96%，正在充电"), Some((96, true)));
+    assert_eq!(status("电池电量剩余 95%"), Some((95, false)));
     assert_eq!(status("电池状态不可用"), None);
     assert_eq!(status("电池电量剩余 104%"), None);
+}
+
+#[test]
+fn matches_only_the_connected_phone() {
+    let card = r#"{"speak":"Test phone - 已连接到你的电脑","body":[{"columns":[{"items":[{"tooltip":"电池电量剩余 96%，正在充电"}]}]}]}"#;
+    assert_eq!(parse_card(card, "Test phone"), Some((96, true)));
+    assert_eq!(parse_card(card, "Other phone"), None);
+    assert_eq!(parse_card(&card.replace("已连接到你的电脑", "已从电脑断开连接"), "Test phone"), None);
 }
