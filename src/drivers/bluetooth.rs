@@ -304,11 +304,11 @@ pub fn poll(ctx: &mut PollContext) {
             }
         }
         if s.kind == DeviceKind::Phone
-            && let Some((percent, charging)) = phone_link::reading(&s.name)
+            && let Some(reading) = phone_link::reading(&s.name)
         {
-            s.percent = percent;
-            s.charging = charging;
-            s.detail = "手机连接".into();
+            s.percent = reading.percent;
+            s.charging = reading.charging;
+            s.detail = reading.detail;
         }
         ctx.out.push(s);
         ctx.bt_containers.insert(cid.clone());

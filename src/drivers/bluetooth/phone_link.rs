@@ -19,16 +19,32 @@ fn status(tooltip: &str) -> Option<(i32, bool)> {
     (percent <= 100).then_some((i32::from(percent), charging))
 }
 
-pub(super) fn reading(device_name: &str) -> Option<(i32, bool)> {
+pub(super) struct Reading {
+    pub percent: i32,
+    pub charging: bool,
+    pub detail: String,
+}
+
+fn reported(percent: i32, charging: bool, age: Duration) -> Reading {
+    let minutes = age.as_secs() / 60;
+    if minutes >= 30 {
+        return Reading { percent: -1, charging: false, detail: "手机连接：等待同步".into() };
+    }
+    let detail = if minutes >= 3 { format!("手机连接：{minutes} 分钟前的读数") } else { "手机连接".into() };
+    Reading { percent, charging, detail }
+}
+
+pub(super) fn reading(device_name: &str) -> Option<Reading> {
     let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(
         "Packages/Microsoft.YourPhone_8wekyb3d8bbwe/LocalState/StartMenu/StartMenuCompanion.json",
     );
     let meta = fs::metadata(&path).ok()?;
-    if meta.len() > 2 * 1024 * 1024 || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(180) {
+    if meta.len() > 2 * 1024 * 1024 {
         return None;
     }
     let data = fs::read_to_string(path).ok()?;
-    parse_card(&data, device_name)
+    let (percent, charging) = parse_card(&data, device_name)?;
+    Some(reported(percent, charging, meta.modified().ok()?.elapsed().ok()?))
 }
 
 fn parse_card(data: &str, device_name: &str) -> Option<(i32, bool)> {
@@ -42,6 +58,15 @@ fn parse_card(data: &str, device_name: &str) -> Option<(i32, bool)> {
         .flat_map(|row| children(&row, "columns"))
         .flat_map(|column| children(&column, "items"))
         .find_map(|item| status(&item.GetNamedString(&HSTRING::from("tooltip")).ok()?.to_string()))
+}
+
+#[test]
+fn a_quiet_connected_card_does_not_jump_to_the_coarse_bluetooth_level() {
+    let last = reported(97, true, Duration::from_secs(181));
+    assert_eq!((last.percent, last.charging), (97, true));
+    assert!(last.detail.contains("3 分钟前"));
+    let expired = reported(97, true, Duration::from_secs(1800));
+    assert_eq!((expired.percent, expired.charging), (-1, false));
 }
 
 #[test]
