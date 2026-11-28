@@ -6,11 +6,12 @@
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::Instant;
 
+use batteryhub::alerts::{self, PlaybackError};
 use batteryhub::cardfx::{BlurScratch, CardBg, CardContent, Layer, compose_card};
 use batteryhub::device::Missing;
 use batteryhub::i18n::{n_, tr, trf};
@@ -77,6 +78,7 @@ const TIMER_CHARGE: usize = 27;
 const TIMER_BADGE: usize = 28;
 /// Frames of the ring's charging plug / unplug animation.
 const TIMER_RING_CHARGE: usize = 29;
+const TIMER_VIBRATION: usize = 30;
 const CHARGE_FRAME_MS: u32 = 40;
 /// Length of the show / hide animation of the connection badges.
 const BADGE_MS: f32 = 220.0;
@@ -164,7 +166,8 @@ struct Item {
     p: f32,
 }
 /// Notification-area id of the low-battery notification (device icons use hashes of their keys).
-const NOTIFY_UID: u32 = 0x5BA7;
+// Temporary notification icons use the high bit, outside the device icon ID range.
+const NOTIFY_UID: u32 = 0x8000_0000;
 /// The app's own notification-area icon, shown while no device is and the empty-strip icon is off.
 const APP_UID: u32 = 0x5BA8;
 const CARD_SHOW_MS: f32 = 160.0;
@@ -597,10 +600,15 @@ struct App {
     duplicate_prompt: Option<(String, String)>,
     /// Keys of the devices with "Show on the taskbar" turned off.
     hidden: HashSet<String>,
-    /// "Warn at 5%" state per device.
-    critical: settings::CriticalWarnings,
+    /// Notification latch and the devices waiting for the shared tray notification icon.
+    low_battery: alerts::Notifications,
+    low_queue: VecDeque<String>,
+    vibrations: alerts::Vibrations,
+    alerts_suspended: bool,
+    poll_alerts_valid: bool,
     /// Icon of the low-battery notification while it is shown.
     notify_icon: Option<HICON>,
+    notify_uid: u32,
     /// Registered message: a device was renamed.
     names_msg: u32,
     /// Device order chosen by the user (dragged on the strip, or "Move left / right").
@@ -4741,6 +4749,7 @@ impl App {
             return;
         }
         self.polling = true;
+        self.poll_alerts_valid = !self.alerts_suspended;
         // Enumerate the devices again only when something may have changed; a periodic read
         // reuses the device list (and still notices added / removed HID devices).
         let rescan = !self.scanned || self.devchange || self.forget;
@@ -4768,6 +4777,7 @@ impl App {
             return;
         }
         self.polling = true;
+        self.poll_alerts_valid = !self.alerts_suspended;
         let ids: Vec<(u16, u16)> = ids.into_iter().collect();
         dbg_log(&format!("quick read of {ids:04X?}{}", if airpods { " + AirPods" } else { "" }));
         let ids2 = ids.clone();
@@ -4881,6 +4891,7 @@ impl App {
         self.record_history(&fresh);
         self.remember_devices(&fresh);
         let now = Instant::now();
+        let check_alerts = self.poll_alerts_valid && !self.alerts_suspended;
         for mut s in fresh {
             if !self.order.contains(&s.key) {
                 self.order.push(s.key.clone());
@@ -4901,10 +4912,22 @@ impl App {
             if self.ring {
                 self.track_ring_power(&s, now);
             }
-            self.check_critical(&s);
+            if check_alerts {
+                let prefs = settings::battery_alerts(SETTINGS_KEY, &s.key);
+                if self.low_battery.check(&s, prefs) && !self.low_queue.contains(&s.key) {
+                    self.low_queue.push_back(s.key.clone());
+                }
+                self.vibrations.read(&s, prefs, now);
+            }
             self.devices.insert(s.key.clone(), Tracked { status: s, seen: now, reported });
         }
         self.order.retain(|k| self.devices.contains_key(k));
+        self.vibrations.retain_live(|key| {
+            let s = &self.devices.get(key)?.status;
+            if s.connected && !s.asleep { s.vibration_product() } else { None }
+        });
+        self.schedule_vibration_poll();
+        self.show_next_low();
         self.paint();
         self.send_to_dashboards();
     }
@@ -4942,6 +4965,8 @@ impl App {
                 dbg_log(&format!("forgot devices not seen for 7 days: {gone:?}"));
                 for k in &gone {
                     self.history.remove(k);
+                    self.low_battery.forget(k);
+                    self.vibrations.forget(k);
                 }
                 self.history.mark_dirty();
                 self.saved_order = settings::order(SETTINGS_KEY);
@@ -5194,7 +5219,8 @@ impl App {
     /// the level before it stays.
     fn doubt_zero(&mut self, fresh: &mut [DeviceStatus]) {
         for s in fresh.iter_mut() {
-            if !s.connected || s.percent != 0 {
+            // Flydigi's bottom step is a valid 0% and can be a 20-point jump on the Vader.
+            if !s.connected || s.percent != 0 || s.hw.is_some_and(|(vid, pid)| batteryhub::drivers::flydigi::supports(vid, pid)) {
                 self.zero_once.remove(&s.key);
                 continue;
             }
@@ -5246,6 +5272,8 @@ impl App {
         self.order.retain(|k| k != key);
         self.reset_history(key);
         settings::forget_device(SETTINGS_KEY, key);
+        self.low_battery.forget(key);
+        self.vibrations.forget(key);
         self.saved_order = settings::order(SETTINGS_KEY);
         self.names = settings::names(SETTINGS_KEY);
         self.merged = settings::merged_targets(SETTINGS_KEY);
@@ -5296,39 +5324,92 @@ impl App {
         self.send_to_dashboards();
     }
 
-    /// "Warn at 5%": one notification when a device on battery falls to 5% (see settings).
-    fn check_critical(&mut self, s: &DeviceStatus) {
-        if !s.connected || s.asleep || !settings::warn_critical(SETTINGS_KEY, &s.key) {
-            return;
+    /// At the repeat deadline, get a fresh reading even if the regular interval is longer.
+    fn schedule_vibration_poll(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_VIBRATION);
+            if let Some(due) = self.vibrations.next_deadline() {
+                let ms = due.saturating_duration_since(Instant::now()).as_millis().clamp(1, u32::MAX as u128) as u32;
+                SetTimer(Some(self.main), TIMER_VIBRATION, ms, None);
+            }
         }
-        if self.critical.check(&s.key, s.percent, s.charging) {
-            self.notify_low(&s.name, s.percent);
+    }
+
+    fn poll_for_vibration(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_VIBRATION);
+            if self.vibrations.next_deadline().is_none() {
+                return;
+            }
+            if self.polling {
+                SetTimer(Some(self.main), TIMER_VIBRATION, 1000, None);
+            } else {
+                self.start_poll();
+            }
         }
+    }
+
+    fn stop_alerts(&mut self) {
+        self.alerts_suspended = true;
+        self.poll_alerts_valid = false;
+        self.vibrations.shutdown();
+        self.schedule_vibration_poll();
+        for key in self.low_queue.drain(..) {
+            self.low_battery.forget(&key);
+        }
+    }
+
+    fn notification_data(&mut self) -> NOTIFYICONDATAW {
+        self.notify_uid = self.notify_uid.wrapping_add(1) | NOTIFY_UID;
+        self.tray_data(self.notify_uid)
     }
 
     /// Shows a Windows notification (a balloon of a temporary notification-area icon, which
     /// Windows 10 / 11 show as a toast). The icon is removed when the notification is gone.
-    fn notify_low(&mut self, name: &str, level: i32) {
+    fn notify_low(&mut self, name: &str, level: i32) -> bool {
         let size = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem()) };
-        let Some(icon) = ui::number_icon(&level.to_string(), ui::low_color(self.light), level, size, self.light) else { return };
-        let mut d = self.tray_data(NOTIFY_UID);
+        let Some(icon) = ui::number_icon(&level.to_string(), ui::low_color(self.light), level, size, self.light) else { return false };
+        let mut d = self.notification_data();
         d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_INFO;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = icon;
         d.dwInfoFlags = NIIF_WARNING;
         ui::fill_wide(&mut d.szTip, &format!("{name}: {level}%"));
         ui::fill_wide(&mut d.szInfoTitle, &trf("{name}: battery at {level}%", &[("name", name), ("level", &level.to_string())]));
-        ui::fill_wide(&mut d.szInfo, &tr("Charge it soon. BatteryHub warns once per discharge (right-click the device to turn this off)."));
+        ui::fill_wide(&mut d.szInfo, &tr("Charge it soon. To change this warning, open Battery alerts in the device menu."));
         unsafe {
-            if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() {
-                let _ = Shell_NotifyIconW(NIM_ADD, &d);
+            if !Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
+                let _ = DestroyIcon(icon);
+                return false;
             }
-            if let Some(old) = self.notify_icon.replace(icon) {
-                let _ = DestroyIcon(old);
-            }
+            self.notify_icon = Some(icon);
             SetTimer(Some(self.main), TIMER_NOTIFY, 60_000, None);
         }
         dbg_log(&format!("low-battery notification: {name} {level}%"));
+        true
+    }
+
+    fn show_next_low(&mut self) {
+        if self.alerts_suspended || self.notify_icon.is_some() {
+            return;
+        }
+        while let Some(key) = self.low_queue.pop_front() {
+            let Some(t) = self.devices.get(&key) else {
+                self.low_battery.forget(&key);
+                continue;
+            };
+            let prefs = settings::battery_alerts(SETTINGS_KEY, &key);
+            let s = &t.status;
+            if !prefs.notify || s.asleep || !settings::is_low(s, prefs.notify_threshold as i32) {
+                self.low_battery.forget(&key);
+                continue;
+            }
+            let (name, percent) = (s.name.clone(), s.percent);
+            if self.notify_low(&name, percent) {
+                break;
+            }
+            self.low_battery.forget(&key);
+        }
     }
 
     /// Shows a Windows notification with the app's icon (see notify_low).
@@ -5339,7 +5420,8 @@ impl App {
             let Ok(h) = LoadImageW(Some(hinst.into()), windows::core::PCWSTR(1 as _), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) else { return };
             HICON(h.0)
         };
-        let mut d = self.tray_data(NOTIFY_UID);
+        self.end_notify();
+        let mut d = self.notification_data();
         d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_INFO;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = icon;
@@ -5348,12 +5430,12 @@ impl App {
         ui::fill_wide(&mut d.szInfoTitle, title);
         ui::fill_wide(&mut d.szInfo, text);
         unsafe {
-            if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() {
-                let _ = Shell_NotifyIconW(NIM_ADD, &d);
+            if !Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
+                let _ = DestroyIcon(icon);
+                self.show_next_low();
+                return;
             }
-            if let Some(old) = self.notify_icon.replace(icon) {
-                let _ = DestroyIcon(old);
-            }
+            self.notify_icon = Some(icon);
             SetTimer(Some(self.main), TIMER_NOTIFY, 60_000, None);
         }
     }
@@ -5362,7 +5444,7 @@ impl App {
     fn end_notify(&mut self) {
         if let Some(icon) = self.notify_icon.take() {
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data(NOTIFY_UID));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data(self.notify_uid));
                 let _ = DestroyIcon(icon);
                 let _ = KillTimer(Some(self.main), TIMER_NOTIFY);
             }
@@ -5415,6 +5497,7 @@ impl App {
             }
         });
         self.offline_hw.clear();
+        self.vibrations.clear_deadlines();
         self.merge(fresh);
         let live: HashSet<String> = self.devices.keys().cloned().collect();
         self.ring_charge.retain(|k, _| live.contains(k));
@@ -6844,8 +6927,27 @@ fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[De
                 a.card_cache.clear();
             });
         }
-        DeviceAction::ToggleWarn5 => {
-            settings::set_warn_critical(SETTINGS_KEY, &d.key, !settings::warn_critical(SETTINGS_KEY, &d.key));
+        DeviceAction::BatteryAlerts => {
+            let Some(main) = with_app(|a| a.main) else { return };
+            let saved = batteryhub::alerts_dialog::show(main, d, SETTINGS_KEY, &|pattern| {
+                with_app(|a| {
+                    let product = d.vibration_product().ok_or(PlaybackError::Unmatched)?;
+                    let live = a.devices.get(&d.key).is_some_and(|t| t.status.connected && !t.status.asleep && t.status.vibration_product() == Some(product));
+                    if !live || a.alerts_suspended {
+                        return Err(PlaybackError::Unmatched);
+                    }
+                    a.vibrations.start(&d.key, product, pattern, true)
+                })
+                .unwrap_or(Err(PlaybackError::Device))
+            });
+            with_app(|a| {
+                a.vibrations.cancel_key(&d.key, true);
+                if saved {
+                    a.vibrations.cancel_key(&d.key, false);
+                    a.pending_change |= a.polling;
+                    a.start_poll();
+                }
+            });
         }
         DeviceAction::IconColor(c) => {
             settings::set_icon_color(SETTINGS_KEY, &d.key, c);
@@ -7426,7 +7528,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         a.start_poll();
                     }
                     TIMER_QUICK => a.start_quick(),
-                    TIMER_NOTIFY => a.end_notify(),
+                    TIMER_VIBRATION => a.poll_for_vibration(),
+                    TIMER_NOTIFY => {
+                        a.end_notify();
+                        a.show_next_low();
+                    }
                     TIMER_AWAY => a.away_step(),
                     TIMER_SLIDE | TIMER_CHARGE | TIMER_RING_CHARGE | TIMER_BADGE => a.paint(),
                     TIMER_MIRROR_IN => a.mirror_in_step(),
@@ -7481,6 +7587,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             // A device was plugged in or removed (HID interface arrival / removal, or any device
             // node change): read again once things settle, if the user left that option on.
             WM_DEVICECHANGE_MSG if matches!(wp.0, DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE) => {
+                if wp.0 == DBT_DEVICEREMOVECOMPLETE {
+                    with_app(|a| a.vibrations.cancel_active());
+                }
                 if refresh_on_change() {
                     SetTimer(Some(hwnd), TIMER_DEVCHANGE, 1500, None);
                 }
@@ -7530,13 +7639,18 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 on_update_downloaded(hwnd, result);
                 LRESULT(0)
             }
-            WM_TRAY if wp.0 as u32 == NOTIFY_UID => {
+            WM_TRAY if wp.0 as u32 & NOTIFY_UID != 0 => {
                 // The low-battery notification closed or was clicked: its icon goes.
                 const NIN_BALLOONHIDE: u32 = 0x403;
                 const NIN_BALLOONTIMEOUT: u32 = 0x404;
                 const NIN_BALLOONUSERCLICK: u32 = 0x405;
                 if matches!((lp.0 & 0xFFFF) as u32, NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK) {
-                    with_app(|a| a.end_notify());
+                    with_app(|a| {
+                        if wp.0 as u32 == a.notify_uid {
+                            a.end_notify();
+                            a.show_next_low();
+                        }
+                    });
                 }
                 LRESULT(0)
             }
@@ -7578,14 +7692,21 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             // Sign-out, restart or shutdown: write the history before the process is ended.
             WM_ENDSESSION if wp.0 != 0 => {
-                with_app(|a| a.save_history_now());
+                with_app(|a| {
+                    a.stop_alerts();
+                    a.save_history_now();
+                });
                 LRESULT(0)
             }
             WM_POWERBROADCAST if wp.0 == PBT_APMSUSPEND => {
-                with_app(|a| a.save_history_now());
+                with_app(|a| {
+                    a.stop_alerts();
+                    a.save_history_now();
+                });
                 LRESULT(1)
             }
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC => {
+                with_app(|a| a.alerts_suspended = false);
                 if refresh_on_change() {
                     SetTimer(Some(hwnd), TIMER_DEVCHANGE, 5000, None);
                 }
@@ -7605,6 +7726,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_DESTROY => {
                 with_app(|a| {
+                    a.stop_alerts();
                     a.save_history_now();
                     a.end_notify();
                     if !a.strip.0.is_null() {

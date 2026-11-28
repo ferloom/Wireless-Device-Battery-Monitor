@@ -17,7 +17,7 @@
 //!   Vader level 0..5 = steps of 20 percent
 //!
 //! Only these two queries are sent (no "acquire controller", no settings). A reply counts only
-//! with the echoed command and a known Apex 6 model id. No reply = controller off (dongle present).
+//! with the echoed command and a known model id. No reply = controller off (dongle present).
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
@@ -26,6 +26,10 @@ const VID: u16 = 0x37D7;
 const PIDS: [u16; 2] = [0x2502, 0x2401];
 const CMD_ARCH: u8 = 0x07;
 const CMD_INFO: u8 = 0x01;
+
+pub fn supports(vid: u16, pid: u16) -> bool {
+    vid == VID && PIDS.contains(&pid)
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Reading {
@@ -187,5 +191,15 @@ mod tests {
         let mut other = info(149, 1, 0x05);
         other[2] = 0x10;
         assert_eq!(parse_info(&other, true), None);
+    }
+
+    #[test]
+    fn vader_reports_all_six_steps() {
+        for (raw, expected) in [0, 20, 40, 60, 80, 100].into_iter().enumerate() {
+            let r = parse_info(&info(130, 1, raw as u8), true).unwrap();
+            assert_eq!((r.percent, r.charging, r.full), (expected, false, false));
+        }
+        assert_eq!(parse_info(&info(130, 0, 0x12), true).map(|r| (r.percent, r.charging)), Some((40, true)));
+        assert_eq!(parse_info(&info(130, 0, 0x20), true).map(|r| (r.percent, r.full)), Some((100, true)));
     }
 }

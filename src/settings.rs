@@ -2,7 +2,8 @@
 //! value per device key (stable across reconnects and restarts):
 //!  * `Thresholds`: red warning level (DWORD, percent);
 //!  * `Names`: name chosen with "Rename device" (REG_SZ; the device itself is not renamed);
-//!  * `Warn5`: "Warn at 5%" (DWORD 0/1, default on);
+//!  * `BatteryAlerts`: notification and vibration preferences (REG_SZ); falls back to the legacy
+//!    `Warn5` switch for devices without new preferences;
 //!  * `Hidden`: "Show on the taskbar" turned off (DWORD 1; the device is still read and listed in
 //!    the menu, only the strip, its tooltip and the hover card skip it);
 //!  * `Known`: the last status of every device seen (REG_SZ, a dashboard status line), so the
@@ -25,9 +26,6 @@ use crate::util;
 /// The levels offered in the menus.
 pub const THRESHOLDS: [i32; 7] = [50, 40, 30, 20, 15, 10, 5];
 pub const DEFAULT_THRESHOLD: i32 = 15;
-/// "Warn at 5%": shown once when the level falls to this, armed again at REARM_LEVEL or on power.
-pub const CRITICAL_LEVEL: i32 = 5;
-pub const REARM_LEVEL: i32 = 10;
 /// Longest name accepted by "Rename device".
 pub const NAME_MAX: usize = 48;
 
@@ -91,14 +89,18 @@ pub fn set_name(settings_key: &str, device_key: &str, name: Option<&str>) -> boo
     }
 }
 
-// ---- "Warn at 5%" ------------------------------------------------------------------------------
-
-pub fn warn_critical(settings_key: &str, device_key: &str) -> bool {
-    inst::open(HKCU, &sub(settings_key, "Warn5"), false).and_then(|k| k.get(device_key)).is_none_or(|v| v != "0x00000000")
+pub fn battery_alerts(settings_key: &str, device_key: &str) -> crate::alerts::Preferences {
+    if let Some(prefs) = inst::open(HKCU, &sub(settings_key, "BatteryAlerts"), false)
+        .and_then(|k| k.get(device_key))
+        .and_then(|value| crate::alerts::Preferences::decode(&value))
+    {
+        return prefs;
+    }
+    crate::alerts::Preferences { notify: dword(settings_key, "Warn5", device_key) != Some(0), ..Default::default() }
 }
 
-pub fn set_warn_critical(settings_key: &str, device_key: &str, on: bool) -> bool {
-    inst::create(HKCU, &sub(settings_key, "Warn5")).is_some_and(|k| k.set_dword(device_key, on as u32))
+pub fn set_battery_alerts(settings_key: &str, device_key: &str, prefs: crate::alerts::Preferences) -> bool {
+    inst::create(HKCU, &sub(settings_key, "BatteryAlerts")).is_some_and(|k| k.set_string(device_key, &prefs.encode()))
 }
 
 // ---- "Red icon at the warning level" ----------------------------------------------------------
@@ -438,8 +440,27 @@ pub fn with_new_first(saved: &[String], new: &[String]) -> Vec<String> {
 pub const FORGET_SECS: u64 = crate::history::KEEP_SECS;
 
 /// Per-device settings, by subkey (a value per device key).
-const DEVICE_SUBKEYS: [&str; 18] =
-    ["Order", "Names", "Hidden", "Thresholds", "Warn5", "RedIcon", "IconColor", "IconFile", "Hover", "CardOnClick", "CardDismiss", "CardChart", "CardTime", "BatteryOnly", "RiseCharging", "Glow", "Merged", "Separated"];
+const DEVICE_SUBKEYS: &[&str] = &[
+    "Order",
+    "Names",
+    "Hidden",
+    "Thresholds",
+    "Warn5",
+    "BatteryAlerts",
+    "RedIcon",
+    "IconColor",
+    "IconFile",
+    "Hover",
+    "CardOnClick",
+    "CardDismiss",
+    "CardChart",
+    "CardTime",
+    "BatteryOnly",
+    "RiseCharging",
+    "Glow",
+    "Merged",
+    "Separated",
+];
 
 /// Deletes every setting BatteryHub keeps for one device (name, order, warning levels, colours,
 /// hover, when it was last seen and what it was): "Delete device" in the dashboard.
@@ -660,28 +681,6 @@ pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
     gone
 }
 
-/// Which devices were already warned about: one warning when the level falls to 5% or below,
-/// none on later readings, and a new one only after the device charged (on power, or back at
-/// REARM_LEVEL or above).
-#[derive(Default, Debug)]
-pub struct CriticalWarnings {
-    warned: HashSet<String>,
-}
-
-impl CriticalWarnings {
-    /// Returns true when a warning should be shown for this reading now.
-    pub fn check(&mut self, key: &str, level: i32, on_power: bool) -> bool {
-        if level < 0 {
-            return false; // unknown level: neither warn nor re-arm
-        }
-        if on_power || level >= REARM_LEVEL {
-            self.warned.remove(key);
-            return false;
-        }
-        level <= CRITICAL_LEVEL && self.warned.insert(key.to_string())
-    }
-}
-
 // ---- menus -------------------------------------------------------------------------------------
 
 /// Menu ids: BASE + device index * STRIDE + one of the item offsets below.
@@ -696,7 +695,7 @@ const ITEM_HISTORY: usize = 1;
 const ITEM_STATS: usize = 2;
 const ITEM_RENAME: usize = 3;
 const ITEM_RESET_NAME: usize = 4;
-const ITEM_WARN5: usize = 5;
+const ITEM_BATTERY_ALERTS: usize = 5;
 const ITEM_SHOW: usize = 6;
 const ITEM_RED_ICON: usize = 7;
 const ITEM_THRESHOLD: usize = 8; // + index into THRESHOLDS
@@ -734,7 +733,7 @@ pub enum DeviceAction {
     Dashboard(u8),
     Rename,
     ResetName,
-    ToggleWarn5,
+    BatteryAlerts,
     ToggleRedIcon,
     /// Icon colour; CustomColor asks for one first.
     IconColor(IconColor),
@@ -766,8 +765,8 @@ pub enum DeviceAction {
 }
 
 /// Appends one submenu per device ("Name (32%, on battery)"), in three sections: information
-/// (dashboard, history, statistics), management (rename) and warnings (red warning level, warn
-/// at 5%). Every item has an icon. `renamed` holds the keys that have a name of the user's.
+/// (dashboard, history, statistics), management (rename) and warnings. Every item has an icon.
+/// `renamed` holds the keys that have a name of the user's.
 pub fn append_device_menus(
     menu: HMENU,
     devices: &[DeviceStatus],
@@ -819,9 +818,8 @@ pub fn append_device_menus(
                 );
                 icons.set(sub, n as u32, true, glyph::WARNING);
             }
-            let check = if warn_critical(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_WARN5), &hs(&tr("Warn at 5% (notification)")));
-            icons.set(sub, id(ITEM_WARN5) as u32, false, glyph::BELL);
+            let _ = AppendMenuW(sub, MF_STRING, id(ITEM_BATTERY_ALERTS), &hs(&tr("Battery alerts...")));
+            icons.set(sub, id(ITEM_BATTERY_ALERTS) as u32, false, glyph::BELL);
             let check = if red_icon(settings_key, &d.key) { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(sub, MF_STRING | check, id(ITEM_RED_ICON), &hs(&tr("Red icon at the warning level")));
             icons.set(sub, id(ITEM_RED_ICON) as u32, false, glyph::WARNING);
@@ -990,7 +988,7 @@ pub fn decode_menu_id(id: usize) -> Option<(usize, DeviceAction)> {
         ITEM_STATS => DeviceAction::Dashboard(2),
         ITEM_RENAME => DeviceAction::Rename,
         ITEM_RESET_NAME => DeviceAction::ResetName,
-        ITEM_WARN5 => DeviceAction::ToggleWarn5,
+        ITEM_BATTERY_ALERTS => DeviceAction::BatteryAlerts,
         ITEM_RED_ICON => DeviceAction::ToggleRedIcon,
         ITEM_COLOR_TASKBAR => DeviceAction::IconColor(IconColor::Taskbar),
         ITEM_COLOR_BRAND => DeviceAction::IconColor(IconColor::Brand),
@@ -1094,6 +1092,7 @@ mod tests {
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_RENAME), Some((dev, DeviceAction::Rename)));
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_STATS), Some((dev, DeviceAction::Dashboard(2))));
             assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_SHOW), Some((dev, DeviceAction::ToggleShown)));
+            assert_eq!(decode_menu_id(MENU_BASE + dev * STRIDE + ITEM_BATTERY_ALERTS), Some((dev, DeviceAction::BatteryAlerts)));
         }
         assert_eq!(decode_menu_id(3), None);
         assert_eq!(decode_menu_id(MENU_BASE + 2 * STRIDE + ITEM_HOVER_TIP), Some((2, DeviceAction::Hover(HoverMode::Tip))));
@@ -1162,25 +1161,6 @@ mod tests {
     }
 
     #[test]
-    fn critical_warning_once_and_rearmed_after_charging() {
-        let mut w = CriticalWarnings::default();
-        assert!(!w.check("m", 12, false));
-        assert!(!w.check("m", 6, false));
-        assert!(w.check("m", 5, false)); // reached 5%: warn
-        assert!(!w.check("m", 5, false)); // same level again: no repeat
-        assert!(!w.check("m", 3, false)); // falling further: still once
-        assert!(!w.check("m", 7, false)); // a bounce under 10% does not re-arm
-        assert!(!w.check("m", 4, false));
-        assert!(!w.check("m", -1, false)); // unknown level changes nothing
-        assert!(!w.check("m", 4, true)); // plugged in: re-armed, no warning while on power
-        assert!(w.check("m", 5, false)); // unplugged and still low: warned again
-        assert!(!w.check("k", 9, false));
-        assert!(w.check("k", 1, false)); // first reading already below 5%
-        assert!(!w.check("k", 50, false));
-        assert!(w.check("k", 5, false));
-    }
-
-    #[test]
     fn names_are_cleaned() {
         assert_eq!(clean_name("  My   mouse \n"), Some("My mouse".into()));
         assert_eq!(clean_name("\t\r\n "), None);
@@ -1195,14 +1175,24 @@ mod tests {
         assert_eq!(names(sk).get("logi:unit:ABC").map(String::as_str), Some("Office mouse"));
         assert!(set_name(sk, "logi:unit:ABC", None));
         assert!(!names(sk).contains_key("logi:unit:ABC"));
-        assert!(warn_critical(sk, "x")); // default on
+        assert!(battery_alerts(sk, "x").notify); // default on
         assert!(hidden(sk).is_empty());
         assert!(set_hidden(sk, "x", true) && set_hidden(sk, "y", true));
         assert_eq!(hidden(sk), HashSet::from(["x".to_string(), "y".to_string()]));
         assert!(set_hidden(sk, "x", false));
         assert_eq!(hidden(sk), HashSet::from(["y".to_string()]));
-        assert!(set_warn_critical(sk, "x", false));
-        assert!(!warn_critical(sk, "x"));
+        assert!(set_dword(sk, "Warn5", "x", 0));
+        assert_eq!(battery_alerts(sk, "x"), crate::alerts::Preferences { notify: false, ..Default::default() });
+        let prefs = crate::alerts::Preferences {
+            notify: true,
+            notify_threshold: 45,
+            vibration: Some(crate::alerts::Vibration { product: (0x37D7, 0x2401), enabled: true, pattern: Default::default() }),
+        };
+        assert!(set_battery_alerts(sk, "x", prefs));
+        assert_eq!(battery_alerts(sk, "x"), prefs);
+        assert_eq!(threshold(sk, "x"), DEFAULT_THRESHOLD);
+        forget_device(sk, "x");
+        assert_eq!(battery_alerts(sk, "x"), Default::default());
         assert!(inst::delete_tree(HKCU, sk));
     }
 

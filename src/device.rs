@@ -130,6 +130,8 @@ pub struct DeviceStatus {
     /// link - or None when it is not read over HID (Bluetooth properties, BLE broadcasts, XInput).
     /// When that hardware is gone, the device is gone too (not "asleep").
     pub hw: Option<(u16, u16)>,
+    /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
+    pub xinput_product: Option<(u16, u16)>,
 }
 
 impl Default for DeviceStatus {
@@ -152,11 +154,19 @@ impl Default for DeviceStatus {
             grace_sec: 0,
             vid: 0,
             hw: None,
+            xinput_product: None,
         }
     }
 }
 
 impl DeviceStatus {
+    pub fn vibration_product(&self) -> Option<(u16, u16)> {
+        if self.kind != DeviceKind::Gamepad {
+            return None;
+        }
+        self.xinput_product.or(self.hw).filter(|&(vid, pid)| vid != 0 && pid != 0)
+    }
+
     /// Short status text, e.g. "93%", "45% ⚡", "Full ✓", "?".
     pub fn status_text(&self) -> String {
         if !self.connected {

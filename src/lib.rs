@@ -2,6 +2,8 @@
 //! Shared core used by both editions: device model, Win32 HID layer and the drivers.
 #![cfg(windows)]
 
+pub mod alerts;
+pub mod alerts_dialog;
 pub mod audio;
 pub mod ble;
 pub mod cardfx;

@@ -58,6 +58,7 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
             via: "Xbox Wireless / Bluetooth".into(),
             percent: clamp100(rem * 100 / full),
             charging: st == BatteryStatus::Charging,
+            xinput_product: Some((vid, pid)),
             ..Default::default()
         };
         ctx.add(s, vid, pid);
@@ -77,7 +78,7 @@ fn query(user: u32, ty: BATTERY_DEVTYPE) -> Option<XINPUT_BATTERY_INFORMATION> {
 
 // XInput 1.4 exposes the slot's VID/PID via ordinal 108 (also used by SDL).
 // Match the slot before suppressing its duplicate gamepad and headset readings.
-fn slot_product(user: u32) -> Option<(u16, u16)> {
+pub(crate) fn slot_product(user: u32) -> Option<(u16, u16)> {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::UI::Input::XboxController::XINPUT_CAPABILITIES;
 
@@ -115,20 +116,21 @@ pub fn poll(ctx: &mut PollContext) {
     let (precise, third) = if bt_xbox || !(xinput_pad || hid_pad) { (0, 0) } else { poll_wgi(ctx) };
     // GameSir pads answer the headset query with their own battery; skip if all precise pads are third-party.
     let skip_headset = precise > 0 && third == precise;
-    let gamesir_hid = ctx.out.iter().any(|s| s.hw.is_some_and(|(vid, pid)| super::gamesir::supports(vid, pid)));
-
     for user in 0..4u32 {
         let mut state = XINPUT_STATE::default();
         if unsafe { XInputGetState(user, &mut state) } != 0 {
             continue; // only slots with a controller connected
         }
         let pad = query(user, BATTERY_DEVTYPE_GAMEPAD);
-        if gamesir_hid && slot_product(user).is_some_and(|(vid, pid)| super::gamesir::supports(vid, pid) && ctx.is_claimed(vid, pid)) {
+        let product = slot_product(user);
+        let has_vendor_reading = |hw| ctx.out.iter().any(|s| s.hw == Some(hw) && s.kind == DeviceKind::Gamepad);
+        if product.is_some_and(|(vid, pid)| super::gamesir::supports(vid, pid) && has_vendor_reading((vid, pid))) {
             continue;
         }
+        let flydigi_hid = product.is_some_and(|(vid, pid)| super::flydigi::supports(vid, pid) && has_vendor_reading((vid, pid)));
         for ty in [BATTERY_DEVTYPE_GAMEPAD, BATTERY_DEVTYPE_HEADSET] {
             let is_pad = ty == BATTERY_DEVTYPE_GAMEPAD;
-            if is_pad && (bt_xbox || precise > 0) {
+            if is_pad && (bt_xbox || precise > 0 || flydigi_hid) {
                 continue; // already shown precisely
             }
             if !is_pad && skip_headset {
@@ -163,6 +165,7 @@ pub fn poll(ctx: &mut PollContext) {
                 via: "Xbox Wireless".into(),
                 percent,
                 level_text: text.into(),
+                xinput_product: if is_pad { product } else { None },
                 ..Default::default()
             });
         }
