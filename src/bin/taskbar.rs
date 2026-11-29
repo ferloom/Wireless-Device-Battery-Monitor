@@ -597,7 +597,7 @@ struct App {
     y_glide: Option<(f32, Instant)>,
     /// The strip gliding to a new place (taskbar client coordinates): (from, to, when).
     glide: Option<(POINT, POINT, Instant)>,
-    /// Copies on other monitors gliding to a new place (screen coordinates): (copy, from, to, when).
+    /// Copies and sensor strips gliding to a new place (taskbar client coordinates): (copy, from, to, when).
     mirror_glides: RefCell<Vec<(HWND, POINT, POINT, Instant)>>,
     /// Checks of the taskbar's left end left after a window opened or closed.
     left_probes: u8,
@@ -649,7 +649,7 @@ struct App {
     digits: HashMap<String, Change<String>>,
     rings: HashMap<String, Change<f32>>,
     digit_values: HashMap<String, i32>,
-    /// The sensors' widgets, one per taskbar that shows them: (taskbar, popup).
+    /// The sensors' widgets, one per taskbar that shows them: (taskbar, strip).
     sensor_strips: Vec<(HWND, HWND)>,
     /// Their places (registry key -> layout), read once.
     sensor_lays: RefCell<HashMap<String, Layout>>,
@@ -2142,29 +2142,29 @@ impl App {
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let mut bars: Vec<HWND> = Vec::new();
+        // Match each device strip's hosting mode so Explorer moves the two widgets together.
+        let mut hosts = Vec::new();
         if !self.fallback && !self.strip.0.is_null() {
             if !self.primary_hidden {
-                bars.push(self.taskbar);
+                hosts.push((self.taskbar, self.strip));
             }
-            bars.extend(self.mirrors.iter().map(|m| m.0));
+            hosts.extend_from_slice(&self.mirrors);
             // One turned off stays until its sensors have popped out.
-            bars.retain(|&b| {
-                self.look_for_bar(b).sensors || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
+            hosts.retain(|&(bar, _)| {
+                self.look_for_bar(bar).sensors || self.sensor_strips.iter().any(|m| m.0 == bar && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
             });
         }
-        let usable = |bar: HWND, strip: HWND| unsafe { IsWindow(Some(strip)).as_bool() && GetWindow(strip, GW_OWNER).is_ok_and(|p| p == bar) };
         for (bar, strip) in std::mem::take(&mut self.sensor_strips) {
-            if bars.contains(&bar) && usable(bar, strip) {
+            if hosts.iter().any(|&(b, device)| b == bar && strip_on(bar, strip, strip_is_child(device))) {
                 self.sensor_strips.push((bar, strip));
             } else {
                 self.drop_sensor_strip(strip);
             }
         }
         let mut added = false;
-        for bar in bars {
+        for (bar, device) in hosts {
             if !self.sensor_strips.iter().any(|m| m.0 == bar)
-                && let Some(strip) = create_copy(bar)
+                && let Some(strip) = create_widget_strip(bar, strip_is_child(device))
             {
                 self.sensor_strips.push((bar, strip));
                 added = true;
@@ -3287,14 +3287,9 @@ impl App {
             // The strip is only valid while it still is a window and a child of a live taskbar; a
             // handle that outlived Explorer can be reused by an unrelated window.
             let alive = !self.strip.0.is_null()
-                && IsWindow(Some(self.strip)).as_bool()
                 && IsWindow(Some(self.taskbar)).as_bool()
                 && has_sdtaskbar(self.taskbar) == self.strip_popup
-                && if self.strip_popup {
-                    GetWindow(self.strip, GW_OWNER).is_ok_and(|p| p == self.taskbar)
-                } else {
-                    GetParent(self.strip).is_ok_and(|p| p == self.taskbar)
-                };
+                && strip_on(self.taskbar, self.strip, !self.strip_popup);
             if alive && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 // Don't tear down the menu's owner because of a momentary layout change.
                 return true;
@@ -3328,7 +3323,7 @@ impl App {
                 return true;
             }
             let popup = has_sdtaskbar(self.taskbar);
-            let Some(strip) = (if popup { create_copy(self.taskbar) } else { create_strip(self.taskbar) }) else {
+            let Some(strip) = create_widget_strip(self.taskbar, !popup) else {
                 return false;
             };
             dbg_log(&format!("strip created {:?} parent {:?} popup {}", strip, self.taskbar, popup));
@@ -3354,7 +3349,7 @@ impl App {
         true
     }
 
-    /// Destroys any other strip window of this process on the taskbar (only `self.strip` may exist).
+    /// Removes stray child strips while keeping both active widgets.
     fn remove_orphan_strips(&self) {
         unsafe {
             let mut after: Option<HWND> = None;
@@ -3363,7 +3358,7 @@ impl App {
                     break;
                 }
                 after = Some(h);
-                if h != self.strip && is_our_strip(h) {
+                if h != self.strip && !self.is_sensor(h) && is_our_strip(h) {
                     dbg_log(&format!("removing orphaned strip {h:?}"));
                     let _ = DestroyWindow(h);
                 }
@@ -3540,7 +3535,9 @@ impl App {
         // Drop copies whose taskbar is gone or no longer wanted.
         let sensors = self.sensor_strips.clone();
         let all_bars = secondary_taskbars();
-        let usable = |bar: HWND, strip: HWND| unsafe { IsWindow(Some(strip)).as_bool() && GetWindow(strip, GW_OWNER).is_ok_and(|p| p == bar) };
+        // With auto-hide, Explorer must move both widgets as part of its taskbar animation.
+        let child = !all_bars.is_empty() && taskbar_autohides();
+        let usable = |bar, strip| strip_on(bar, strip, child);
         let mut keep = Vec::new();
         for (bar, strip) in std::mem::take(&mut self.mirrors) {
             if bars.contains(&bar) && usable(bar, strip) {
@@ -3578,7 +3575,7 @@ impl App {
             let strip = match self.parked.iter().position(|m| m.0 == bar) {
                 Some(i) => self.parked.remove(i).1,
                 None => {
-                    let Some(strip) = create_copy(bar) else { continue };
+                    let Some(strip) = create_widget_strip(bar, child) else { continue };
                     dbg_log(&format!("mirror strip {strip:?} on {bar:?}"));
                     strip
                 }
@@ -3591,7 +3588,7 @@ impl App {
             if self.mirrors.iter().any(|m| m.0 == bar) || self.parked.iter().any(|m| m.0 == bar) {
                 continue;
             }
-            if let Some(strip) = create_copy(bar) {
+            if let Some(strip) = create_widget_strip(bar, child) {
                 dbg_log(&format!("parked strip {strip:?} on {bar:?}"));
                 self.parked.push((bar, strip));
                 added = true;
@@ -3721,7 +3718,7 @@ impl App {
         self.place_widget(bar, strip)
     }
 
-    /// Places the popup widget `strip` on `bar` (a copy, or the sensors' widget).
+    /// Places the widget `strip` on `bar` (a copy, or the sensors' widget).
     fn place_widget(&mut self, bar: HWND, strip: HWND) -> bool {
         let was = unsafe { IsWindowVisible(strip).as_bool() };
         if was && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3745,7 +3742,15 @@ impl App {
             // A copy could stay invisible until the mouse went over it: its taskbar came to lie
             // above it, or what it showed got lost on the way to the screen (an unchanged image
             // sent again does not always help). Every tick it is put back on top and redrawn.
-            raise_over(bar, strip);
+            if !strip_is_child(strip) {
+                raise_over(bar, strip);
+            } else if let Ok(above) = unsafe { GetWindow(strip, GW_HWNDPREV) }
+                && !is_our_strip(above)
+            {
+                unsafe {
+                    let _ = SetWindowPos(strip, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
             self.refresh(strip);
         }
         pending
@@ -3849,7 +3854,7 @@ impl App {
         unsafe {
             // A copy is a topmost window of its own: it must not stay over a full-screen game or
             // video on that monitor (the taskbar itself goes behind those).
-            if fullscreen_over(bar) {
+            if !strip_is_child(strip) && fullscreen_over(bar) {
                 forget(self);
                 if IsWindowVisible(strip).as_bool() {
                     let _ = ShowWindow(strip, SW_HIDE);
@@ -4006,11 +4011,7 @@ impl App {
             let to = if strip == self.strip {
                 self.glide.map(|g| g.1)
             } else {
-                self.mirror_glides.borrow().iter().find(|g| g.0 == strip).map(|g| {
-                    let mut to = g.2;
-                    let _ = ScreenToClient(bar, &mut to);
-                    to
-                })
+                self.mirror_glides.borrow().iter().find(|g| g.0 == strip).map(|g| g.2)
             };
             let (dx, dy) = to.map_or((0, 0), |to| (to.x - a.x, to.y - a.y));
             Some((a.x + dx, a.y + dy, b.x + dx, b.y + dy))
@@ -4029,34 +4030,45 @@ impl App {
             let hidden = !IsWindowVisible(strip).as_bool();
             let same = cp.x == left && cp.y == top && cur.right - cur.left == size.cx && cur.bottom - cur.top == size.cy;
             if hidden || !same {
-                // A popup: screen coordinates, above the (topmost) taskbar.
-                let mut sp = POINT { x: left, y: top };
-                let _ = ClientToScreen(bar, &mut sp);
+                let to = POINT { x: left, y: top };
                 // Shown, same size, only a new place: it glides there (glide_step), like the main strip.
                 let same_size = cur.right - cur.left == size.cx && cur.bottom - cur.top == size.cy;
                 let mut glides = self.mirror_glides.borrow_mut();
                 if !hidden && same_size && !self.popping(strip) && self.moving.is_none() {
-                    let from = POINT { x: cur.left, y: cur.top };
+                    let from = cp;
                     match glides.iter_mut().find(|g| g.0 == strip) {
-                        Some(g) if g.2 == sp => {}
-                        Some(g) => *g = (strip, from, sp, Instant::now()),
-                        None => glides.push((strip, from, sp, Instant::now())),
+                        Some(g) if g.2 == to => {}
+                        Some(g) => *g = (strip, from, to, Instant::now()),
+                        None => glides.push((strip, from, to, Instant::now())),
                     }
                     SetTimer(Some(self.main), TIMER_GLIDE, 15, None);
                     return;
                 }
                 glides.retain(|g| g.0 != strip);
                 drop(glides);
-                if self.popping(strip) {
-                    let _ = SetWindowPos(strip, Some(HWND_TOPMOST), sp.x, sp.y, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                } else {
-                    // New image, size and place in one step, then shown (on top) if it was hidden.
-                    let Some(v) = self.view(strip) else { return };
-                    let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
-                    self.push_px_at(strip, px, v.size, Some(sp));
-                    if hidden {
-                        let _ = SetWindowPos(strip, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    }
+                self.move_widget_at(bar, strip, to, size, hidden);
+            }
+        }
+    }
+
+    /// Child strips move in taskbar coordinates. Only popups need a screen destination.
+    fn move_widget_at(&self, bar: HWND, strip: HWND, mut at: POINT, size: SIZE, hidden: bool) {
+        unsafe {
+            let child = strip_is_child(strip);
+            let above = if child { HWND_TOP } else { HWND_TOPMOST };
+            if !child {
+                let _ = ClientToScreen(bar, &mut at);
+            }
+            if child || self.popping(strip) {
+                let _ = SetWindowPos(strip, Some(above), at.x, at.y, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if child && !self.popping(strip) {
+                    self.push(strip);
+                }
+            } else if let Some(v) = self.view(strip) {
+                let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
+                self.push_px_at(strip, px, size, Some(at));
+                if hidden {
+                    let _ = SetWindowPos(strip, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
         }
@@ -4330,7 +4342,7 @@ impl App {
                 }
                 return;
             }
-            let covered = GetWindow(self.strip, GW_HWNDPREV).is_ok_and(|h| !h.0.is_null()) || !IsWindowVisible(self.strip).as_bool();
+            let covered = GetWindow(self.strip, GW_HWNDPREV).is_ok_and(|h| !self.is_sensor(h)) || !IsWindowVisible(self.strip).as_bool();
             if !covered && self.last_place == key {
                 return;
             }
@@ -4392,14 +4404,14 @@ impl App {
         let glides = std::mem::take(&mut *self.mirror_glides.borrow_mut());
         let mut going = Vec::new();
         for (strip, from, to, t0) in glides {
-            if !self.mirrors.iter().chain(&self.sensor_strips).any(|m| m.1 == strip) || unsafe { !IsWindowVisible(strip).as_bool() } {
+            let Some(&(bar, _)) = self.mirrors.iter().chain(&self.sensor_strips).find(|m| m.1 == strip) else { continue };
+            if unsafe { !IsWindowVisible(strip).as_bool() } {
                 continue;
             }
             let e = glide_ease(t0);
             let at = POINT { x: from.x + ((to.x - from.x) as f32 * e).round() as i32, y: from.y + ((to.y - from.y) as f32 * e).round() as i32 };
             if let Some(v) = self.view(strip) {
-                let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
-                self.push_px_at(strip, px, v.size, Some(at));
+                self.move_widget_at(bar, strip, at, v.size, false);
             }
             if e < 1.0 {
                 going.push((strip, from, to, t0));
@@ -6762,6 +6774,19 @@ fn raise_over(bar: HWND, strip: HWND) {
     }
 }
 
+fn strip_is_child(strip: HWND) -> bool {
+    unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_CHILD.0 != 0 }
+}
+
+fn strip_on(bar: HWND, strip: HWND, child: bool) -> bool {
+    // GetParent returns the parent for a child window and the owner for a popup.
+    is_our_strip(strip) && strip_is_child(strip) == child && unsafe { GetParent(strip).is_ok_and(|p| p == bar) }
+}
+
+fn create_widget_strip(bar: HWND, child: bool) -> Option<HWND> {
+    if child { create_strip(bar) } else { create_copy(bar) }
+}
+
 /// Creates a (hidden) copy for another monitor's taskbar: a topmost popup owned by that taskbar,
 /// not a child of it. Windows 11 composes child windows of the secondary taskbars late (their
 /// animations stuttered, and a new copy could stay blank), top-level windows on time.
@@ -7034,8 +7059,7 @@ unsafe fn menu_owner(main: HWND, from: Option<HWND>) -> HWND {
         let hides = taskbar_autohides();
         let owner = match from {
             Some(h) if !h.0.is_null() && IsWindow(Some(h)).as_bool() => {
-                let child = GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0 != 0;
-                if child || hides { h } else { main }
+                if strip_is_child(h) || hides { h } else { main }
             }
             _ => main,
         };
@@ -9073,6 +9097,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_strip_follows_its_taskbar_without_a_placement_tick() {
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(strip_proc),
+                hInstance: instance.into(),
+                lpszClassName: STRIP_CLASS,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&class), 0);
+            let bar = CreateWindowExW(Default::default(), w!("Static"), None, WS_POPUP, 10, 100, 500, 48, None, None, Some(instance.into()), None).unwrap();
+            let device = create_strip(bar).unwrap();
+            // Keep the hardware sampler off while exercising the sensor window lifecycle.
+            let mut app = App { main: bar, taskbar: bar, strip: device, sys_enabled: true, icons_mode: true, ..Default::default() };
+            app.sync_sensor_strips();
+            let sensor = app.sensor_strips[0].1;
+            app.remove_orphan_strips();
+            app.sync_sensor_strips();
+            assert_eq!(app.sensor_strips, [(bar, sensor)]);
+            app.show_mirror_at(bar, sensor, 80, 4, SIZE { cx: 60, cy: 40 });
+
+            for y in [112, 124, 144, 124, 112, 100] {
+                SetWindowPos(bar, None, 10, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE).unwrap();
+                let mut rect = RECT::default();
+                GetWindowRect(sensor, &mut rect).unwrap();
+                let mut expected = POINT { x: 80, y: 4 };
+                assert!(ClientToScreen(bar, &mut expected).as_bool());
+                assert_eq!((rect.left, rect.top), (expected.x, expected.y));
+            }
+            DestroyWindow(bar).unwrap();
+            UnregisterClassW(STRIP_CLASS, Some(instance.into())).unwrap();
+        }
+    }
 
     #[test]
     fn same_name_offer_is_made_once_per_pair() {
