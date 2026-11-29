@@ -392,6 +392,7 @@ If the slots are hidden, separated, or too narrow for the strip, BatteryHub uses
 | MCHOSE X9 | Headset over its 2.4 GHz dongle `3837:6045` (protocol from [HeadsetControl](https://github.com/Sapd/HeadsetControl), GPL-3.0, after a capture of M HUB; charging and full states as on the ATK N9 V2; untested here, [#147](../../issues/147)) |
 | AJAZZ AK820 MAX, AULA F87 Pro V2C | On the SONiX receiver `0C45:FEFC` (protocol from [HaloBattery](https://github.com/HeyOkay/HaloBattery), MIT, confirmed on an F87 Pro V2C on this receiver; no charging state; untested here on an AK820 MAX, [#160](../../issues/160)) |
 | AJAZZ AJ159P, MEETION mice | Receiver `249A:5C2F` (MEETION's channel found in [#216](../../issues/216); protocol from [HaloBattery](https://github.com/HeyOkay/HaloBattery), MIT, confirmed on an AJ179 V2 MAX on this receiver, and [BatteryTray](https://github.com/qu1ncky/BatteryTray), MIT; untested here on an AJ159P, [#216](../../issues/216)) |
+| Red Square Airox SE | Battery level and charging on the 2.4 GHz receiver `249A:5C2F`. Identified by the `G300` device-info reply and verified on hardware. |
 | Logitech G735 | Headset over its LIGHTSPEED dongle `046D:0AD8` (Centurion HID++ wrapped in report `F2`; protocol from [TaskbarVitals](https://github.com/symNistaken/TaskbarVitals), GPL-3.0, tested on the headset there) |
 | HyperX Cloud Core Wireless | Over its dongle `0951:173F` (the Stinger Core read, verified on this headset by [TaskbarVitals](https://github.com/symNistaken/TaskbarVitals), GPL-3.0) |
 | Audeze Maxwell, Maxwell 2 | Over their 2.4 GHz dongles `3329:4B19` / `4B18` and `4B29` / `4B28` (protocol from [HeadsetControl](https://github.com/Sapd/HeadsetControl), GPL-3.0, and [HaloBattery](https://github.com/HeyOkay/HaloBattery), MIT, measured there on a Maxwell; no charging state) |
@@ -542,7 +543,7 @@ Devices that were requested but cannot be supported for now, and why. Most of th
 | RS322 ROX headset | `4C49:4255` | The dongle has only audio and media keys, no vendor channel. Over Bluetooth it works when Windows shows the level. | [#148](../../issues/148), [#754](../../issues/754) |
 | SteelSeries Apex Pro Mini Wireless | `1038:1624` | No documented battery read for this keyboard; commands are not guessed | [#146](../../issues/146) |
 | Keychron K8 Pro (Bluetooth) | Bluetooth | Works whenever Windows shows its level in *Settings → Bluetooth & devices*; Keychron keyboards send no level otherwise | [#145](../../issues/145) |
-| IO Airox | `249A:5C2F` | Uses the same receiver id as the AJAZZ AJ159P, which is read now; whether that read works with the Airox is not confirmed. Please comment if it shows. | [#236](../../issues/236) |
+| IO Airox | `249A:5C2F` | Battery reporting for the original Airox (`E025`) is unconfirmed. | [#236](../../issues/236) |
 | Keychron Q1 Max | `320F:5088` | Keychron's stock firmware reports the battery only over Bluetooth (works there) | [#235](../../issues/235) |
 | Lenovo Legion M410 Wireless | `17EF:6197` | No documented battery protocol for this receiver; commands are not guessed | [#231](../../issues/231) |
 | Apple Watch Magnetic Charging Cable | `05AC:1392` | A charger: the watch does not report its battery to Windows through it | [#230](../../issues/230) |
