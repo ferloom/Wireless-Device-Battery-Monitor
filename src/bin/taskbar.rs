@@ -97,6 +97,8 @@ const TIMER_VIBRATION: usize = 30;
 /// The memory is handed back to Windows: first a while after start-up or after something the user
 /// opened, then every TRIM_EVERY_MS.
 const TIMER_TRIM: usize = 31;
+/// The hover card's relative measurement time is about to change.
+const TIMER_CARD_AGE: usize = 32;
 const TRIM_AFTER_START_MS: u32 = 20_000;
 const TRIM_AFTER_USE_MS: u32 = 5_000;
 const TRIM_EVERY_MS: u32 = 10_000;
@@ -1235,6 +1237,20 @@ fn forget_masks() {
 /// `text` in `font` as coverage values.
 fn mask(text: &str, font: HFONT, dark_on_light: bool) -> Mask {
     cached_mask((font.0 as isize, dark_on_light, text.into()), || draw_mask(text, font, dark_on_light))
+}
+
+fn card_age_mask(text: &str, font: HFONT, light: bool, room: i32) -> Option<Mask> {
+    if room <= 0 {
+        return None;
+    }
+    let full = mask(text, font, light);
+    if full.w <= room {
+        return Some(full);
+    }
+    text.char_indices().rev().find_map(|(end, _)| {
+        let clipped = mask(&format!("{}…", text[..end].trim_end()), font, light);
+        (clipped.w <= room).then_some(clipped)
+    })
 }
 
 fn draw_mask(text: &str, font: HFONT, dark_on_light: bool) -> Mask {
@@ -4890,7 +4906,7 @@ impl App {
 
     /// What the card of `d` shows: when this changes, the card is drawn again. The minute is part
     /// of it, so the chart's time axis moves on while the mouse rests on a device.
-    fn card_signature(&self, d: &DeviceStatus) -> u64 {
+    fn card_signature(&self, d: &DeviceStatus, now: u64, age: Option<&str>) -> u64 {
         let h = self.history.points(&d.key);
         let last = self.history.latest(&d.key).map(|p| (p.t, p.level, p.flags));
         let text = format!(
@@ -4908,7 +4924,7 @@ impl App {
             self.scale().to_bits(),
             last,
             h.len(),
-            batteryhub::history::now_secs() / 60,
+            now / 60,
             self.card_scrub.as_ref().filter(|(k, _)| *k == d.key).map(|(_, t)| t),
             d.buds,
             d.dock_percent,
@@ -4916,24 +4932,28 @@ impl App {
             ["#L", "#R"].map(|side| self.history.latest(&format!("{}{side}", d.key)).map(|p| (p.t, p.level, p.flags)))
         );
         let reading = if d.is_system() { self.sensor_seq } else { 0 };
-        batteryhub::util::fnv1a(&format!("{text}|{reading}")) as u64
+        batteryhub::util::fnv1a(&format!("{text}|{reading}|{age:?}")) as u64
     }
 
     /// The card's content for `d`: from the cache when nothing changed, else drawn again.
-    fn card_content(&mut self, d: &DeviceStatus) -> Rc<CardContent> {
-        let sig = self.card_signature(d);
+    fn card_content(&mut self, d: &DeviceStatus) -> (Rc<CardContent>, Option<u32>) {
+        let now = batteryhub::history::now_secs();
+        let measured = d.measured_at.map(|at| card_measurement_age(at, now));
+        let age = measured.as_ref().map(|(label, _)| label.as_str());
+        let next = measured.as_ref().map(|(_, next)| *next);
+        let sig = self.card_signature(d, now, age);
         if let Some(c) = self.card_cache.iter().find(|c| c.key == d.key && c.sig == sig) {
-            return c.clone();
+            return (c.clone(), next);
         }
         let t0 = Instant::now();
-        let (w, h, px) = self.render_card(d);
+        let (w, h, px) = self.render_card(d, now, age);
         prof::add(&prof::RENDERS, 1);
         prof::add(&prof::RENDER_US, t0.elapsed().as_micros() as u64);
         let c = Rc::new(CardContent { sig, key: d.key.clone(), w, h, px, half: std::cell::OnceCell::new() });
         self.card_cache.retain(|o| o.key != d.key);
         self.card_cache.insert(0, c.clone());
         self.card_cache.truncate(2);
-        c
+        (c, next)
     }
 
     /// A sensor's card: the load now, the memory behind it (RAM) or the temperature (CPU), and
@@ -5007,7 +5027,7 @@ impl App {
     /// Draws the content of the card for one device (name, level, bar, connection, last 24
     /// hours) on a transparent canvas; the rounded background is drawn per frame, so it can
     /// glide and stretch from one device's card to the next.
-    fn render_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
+    fn render_card(&mut self, d: &DeviceStatus, now: u64, age: Option<&str>) -> (i32, i32, Vec<u32>) {
         self.ensure_fonts();
         if d.is_system() {
             return self.render_sensor_card(d);
@@ -5098,8 +5118,11 @@ impl App {
             (big, 0)
         };
         cv.draw(&big, pad, y + dy, if low { accent } else { fg }, 255);
+        let age_x = pad + big.w + px(12.0);
+        if let Some(label) = age.and_then(|text| card_age_mask(text, small_f, light, w - pad - age_x)) {
+            cv.draw(&label, age_x, y + dy + (big.h - label.h) / 2, dim, 255);
+        }
         y += px(40.0);
-        let now = batteryhub::history::now_secs();
         let series = self.history.series(&d.key);
         let read_now = d.connected && !d.asleep && d.percent >= 0;
         let st = batteryhub::stats::compute(&series, read_now.then_some((d.percent, d.charging)));
@@ -5338,9 +5361,14 @@ impl App {
         if self.card.0.is_null() {
             return;
         }
-        let content = self.card_content(&d);
+        let (content, next) = self.card_content(&d);
         let (w, h) = (content.w, content.h);
         unsafe {
+            if let Some(seconds) = next {
+                SetTimer(Some(self.main), TIMER_CARD_AGE, seconds * 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.main), TIMER_CARD_AGE);
+            }
             let mut rc = RECT::default();
             let _ = GetWindowRect(strip, &mut rc);
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -5555,7 +5583,7 @@ impl App {
         // Draws the card again with (or without) the hour, in place.
         let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
         let Some(d) = self.devices.get(&key).map(|t| t.status.clone()) else { return };
-        let content = self.card_content(&d);
+        let (content, _) = self.card_content(&d);
         if self.card_anim.content.as_ref().is_some_and(|c| c.w == content.w && c.h == content.h) {
             self.card_anim.content = Some(content);
             if self.card_anim.at.is_none() {
@@ -5576,6 +5604,7 @@ impl App {
         self.card_anim.showing = false;
         self.card_anim.at = Some(Instant::now());
         unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_CARD_AGE);
             SetTimer(Some(self.main), TIMER_CARD, 15, None);
         }
     }
@@ -6135,6 +6164,7 @@ impl App {
         self.schedule_vibration_poll();
         self.show_next_low();
         self.paint();
+        self.refresh_open_card(false);
         self.send_to_dashboards();
     }
 
@@ -6151,7 +6181,7 @@ impl App {
         // The dashboard lists every device with saved history, also the ones not here now.
         for s in fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")) {
             let reported = self.devices.get(&s.key).map(|t| t.reported.clone()).unwrap_or_else(|| s.name.clone());
-            let line = batteryhub::dashboard::encode_status(&DeviceStatus { connected: false, percent: -1, measured_at: None, ..s.clone() }, &reported);
+            let line = batteryhub::dashboard::encode_status(&DeviceStatus { connected: false, percent: -1, ..s.clone() }, &reported);
             let sig = (s.name.clone(), s.kind as u8, s.via.clone());
             if self.known_saved.get(&s.key) != Some(&sig) && settings::set_known(SETTINGS_KEY, &s.key, &line) {
                 self.known_saved.insert(s.key.clone(), sig);
@@ -6859,21 +6889,21 @@ impl App {
         if first {
             self.sync_sensor_strips();
         }
-        self.refresh_sensor_card();
+        self.refresh_open_card(true);
     }
 
-    /// An open sensor card shows the new reading.
-    fn refresh_sensor_card(&mut self) {
+    /// Redraws the open card at its current device's position after a read or a change in age.
+    fn refresh_open_card(&mut self, sensor: bool) {
         let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
-        if !self.card_anim.visible || !self.card_anim.showing || !key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
+        if !self.card_anim.visible || !self.card_anim.showing || sensor != key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
             return;
         }
         let strip = self.card_pinned.as_ref().map_or(self.tip_on, |p| p.1);
-        if !self.is_sensor(strip) {
+        if self.is_sensor(strip) != sensor {
             return;
         }
-        let hits = self.view(strip).map(|v| v.hits.clone()).unwrap_or_default();
-        if let Some(&(from, to, i)) = hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)) {
+        let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)).copied());
+        if let Some((from, to, i)) = hit {
             self.show_card(i, strip, from, to);
         }
     }
@@ -7496,6 +7526,23 @@ fn free_notice() {
 }
 
 const FREE_NOTICE: &str = n_("BatteryHub is free and will always stay free.\n\nNobody should ever pay for it. If you paid someone for BatteryHub, you were scammed: ask them for a refund.\n\nThe only official place to get it is the GitHub page: github.com/ferloom/Wireless-Device-Battery-Monitor\n\nMade with love by ferloom.");
+
+/// The label and seconds until it changes. The units match the dashboard's relative times.
+fn card_measurement_age(at: u64, now: u64) -> (String, u32) {
+    let elapsed = now.saturating_sub(at);
+    if elapsed < 90 {
+        return (tr("just now"), (90 - elapsed) as u32);
+    }
+    let (unit, step) = if elapsed < 3600 {
+        (n_("min"), 60)
+    } else if elapsed < 48 * 3600 {
+        (n_("h"), 3600)
+    } else {
+        (n_("d"), 86_400)
+    };
+    let age = trf("{time} ago", &[("time", &format!("{} {}", elapsed / step, tr(unit)))]);
+    (trf("measured {age}", &[("age", &age)]), (step - elapsed % step) as u32)
+}
 
 /// What the card of a device holds: (battery chart, time left). "Battery only" turns both off.
 fn card_opts(key: &str) -> (bool, bool) {
@@ -9270,6 +9317,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with_app(|a| a.card_step());
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_CARD_AGE => {
+                let _ = KillTimer(Some(hwnd), TIMER_CARD_AGE);
+                with_app(|a| a.refresh_open_card(false));
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_TRIM => {
                 trim_later(hwnd, TRIM_EVERY_MS);
                 trim_memory();
@@ -9473,7 +9525,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_TIMECHANGE => {
                 batteryhub::dashboard::time_zone_changed();
-                with_app(|a| a.card_cache.clear());
+                with_app(|a| {
+                    a.card_cache.clear();
+                    a.refresh_open_card(false);
+                });
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
@@ -9825,6 +9880,49 @@ mod tests {
         assert_eq!(taskbar_tone(&px, true), None);
         assert_eq!(taskbar_tone(&[0; 4], false), None);
         assert_eq!(taskbar_tone(&[], true), None);
+    }
+
+    #[test]
+    fn card_measurement_age_advances_until_a_fresh_reading() {
+        let captured = 1_795_300_000;
+        for (elapsed, text, next) in [
+            (0, "just now", 90),
+            (89, "just now", 1),
+            (90, "measured 1 min ago", 30),
+            (4 * 60 + 5, "measured 4 min ago", 55),
+            (3599, "measured 59 min ago", 1),
+            (3600, "measured 1 h ago", 3600),
+            (2 * 3600, "measured 2 h ago", 3600),
+            (48 * 3600 - 1, "measured 47 h ago", 1),
+            (48 * 3600, "measured 2 d ago", 86_400),
+        ] {
+            assert_eq!(card_measurement_age(captured, captured + elapsed), (text.into(), next));
+        }
+        let awake = captured + 3600;
+        assert_eq!(card_measurement_age(awake, awake), ("just now".into(), 90));
+        assert_eq!(card_measurement_age(captured, captured - 60), ("just now".into(), 90));
+    }
+
+    #[test]
+    fn card_measurement_fits_the_free_space_beside_the_level() {
+        for scale in [1.0, 1.5, 2.0] {
+            let px = |v: f32| (v * scale).round() as i32;
+            let f = Fonts::new(scale);
+            let level = mask("100%", f.card_big, true);
+            let room = px(300.0) - 2 * px(16.0) - level.w - px(12.0);
+            for text in ["измерено 59 мин назад", "vor 59 Min. gemessen"] {
+                let full = mask(text, f.card_small, true);
+                let shown = card_age_mask(text, f.card_small, true, room).unwrap();
+                assert_eq!(shown.w, full.w);
+                assert!(shown.w <= room);
+
+                let narrow = room / 2;
+                let shortened = card_age_mask(text, f.card_small, true, narrow).unwrap();
+                assert!(shortened.w <= narrow);
+                assert!(shortened.w < full.w);
+            }
+            assert!(card_age_mask("just now", f.card_small, true, 0).is_none());
+        }
     }
 
     #[test]
