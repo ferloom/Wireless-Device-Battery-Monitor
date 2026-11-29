@@ -340,6 +340,7 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 1800,
             connected: picked.is_some(),
             percent: picked.as_ref().map(|s| s.level).unwrap_or(-1),
+            measured_at: picked.as_ref().filter(|s| s.level >= 0).and_then(|s| crate::device::measurement_time(s.at)),
             charging: picked.as_ref().is_some_and(|s| s.charging),
             ..Default::default()
         };

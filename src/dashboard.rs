@@ -43,6 +43,7 @@ pub const COPY_RESET_ICON: usize = 5;
 /// The taskbar program's hidden main window.
 const TASKBAR_CLASS: PCWSTR = w!("BatteryHub.Taskbar.Main");
 const TIMER_ANIM: usize = 1;
+const TIMER_MEASUREMENT: usize = 2;
 const KEY_PROP: PCWSTR = w!("BatteryHub.DeviceKey");
 const SETTINGS_KEY: &str = crate::install::TASKBAR.settings_key;
 const EDITION: &str = crate::install::TASKBAR.short;
@@ -89,6 +90,7 @@ pub fn encode_status(s: &DeviceStatus, reported: &str) -> String {
         hw,
         buds,
         s.dock_percent.map(|p| p.to_string()).unwrap_or_default(),
+        s.measured_at.map(|t| t.to_string()).unwrap_or_default(),
     ]
     .join(&SEP.to_string())
 }
@@ -119,6 +121,7 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         key: f[0].into(),
         buds,
         dock_percent: f.get(15).and_then(|p| p.parse().ok()),
+        measured_at: f.get(16).and_then(|t| t.parse().ok()),
         name: f[1].into(),
         via: f[3].into(),
         kind,
@@ -385,16 +388,23 @@ pub fn fmt_when(t: u64, now: u64) -> String {
 
 /// "5 min ago", "3 h ago", "2 d ago".
 pub fn fmt_ago(t: u64, now: u64) -> String {
+    relative_age(t, now).0
+}
+
+/// The label and the number of seconds until it changes.
+fn relative_age(t: u64, now: u64) -> (String, u32) {
     let s = now.saturating_sub(t);
     if s < 90 {
-        tr("just now")
-    } else if s < 3600 {
-        trf("{time} ago", &[("time", &format!("{} {}", s / 60, tr("min")))])
-    } else if s < 48 * 3600 {
-        trf("{time} ago", &[("time", &format!("{} {}", s / 3600, tr("h")))])
-    } else {
-        trf("{time} ago", &[("time", &format!("{} {}", s / 86_400, tr("d")))])
+        return (tr("just now"), (90 - s) as u32);
     }
+    let (unit, step) = if s < 3600 {
+        (n_("min"), 60)
+    } else if s < 48 * 3600 {
+        (n_("h"), 3600)
+    } else {
+        (n_("d"), 86_400)
+    };
+    (trf("{time} ago", &[("time", &format!("{} {}", s / step, tr(unit)))]), (step - s % step) as u32)
 }
 
 // ---- the window --------------------------------------------------------------------------------
@@ -543,6 +553,11 @@ impl Dash {
         let top = self.device_bar(&mut b, pad, w);
         let y = self.header(&mut b, pad, top, w);
         let y = self.tabs(&mut b, pad, y, w);
+        if self.tab != 0 || self.status.measured_at.is_none() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MEASUREMENT);
+            }
+        }
         match self.tab {
             0 => self.overview(&mut b, pad, y, w, h),
             1 => self.history_tab(&mut b, pad, y, w, h),
@@ -910,7 +925,8 @@ impl Dash {
         }
         let y = y + card_h + gap;
         // Info card at the bottom, the chart fills the rest.
-        let info_h = self.px(118.0);
+        let rows = 7 + usize::from(!self.status.detail.is_empty()) + usize::from(self.status.dock_percent.is_some()) + usize::from(self.status.millivolts > 0);
+        let info_h = self.px(40.0 + 26.0 * rows.div_ceil(3) as f32);
         let chart_h = (h - y - info_h - gap - pad).max(self.px(160.0));
         if self.two_charts() {
             // Earbuds: one chart per bud.
@@ -931,9 +947,17 @@ impl Dash {
         let hf = self.fonts.get(self.px(14.0), 600, Face::Text);
         b.text(&tr("Device information"), hf, t.text, rect(r.left + p, r.top + p - self.px(2.0), self.px(300.0), self.px(20.0)), DT_LEFT | DT_SINGLELINE);
         let now = history::now_secs();
+        let measured = d.measured_at.map(|at| {
+            let (label, next) = relative_age(at, now);
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_MEASUREMENT, next * 1000, None);
+            }
+            label
+        });
         let mut rows: Vec<(&str, String)> = vec![
             (n_("Type"), d.kind.label()),
             (n_("Connection"), if d.via.is_empty() { "-".into() } else { tr(&d.via) }),
+            (n_("Measured"), measured.unwrap_or_else(|| "-".into())),
             (n_("Hardware ID"), d.hw.map(|(v, p)| format!("{v:04X}:{p:04X}")).unwrap_or_else(|| "-".into())),
             (n_("Readings stored"), trf("{count} (7 days)", &[("count", &self.stats.readings.to_string())])),
             (n_("History since"), self.stats.first_reading.map(|t| fmt_when(t, now)).unwrap_or_else(|| "-".into())),
@@ -952,7 +976,7 @@ impl Dash {
         let vf = self.fonts.get(self.px(13.0), 400, Face::Text);
         let cols = 3;
         let col_w = (r.right - r.left - 2 * p) / cols;
-        for (i, (label, value)) in rows.iter().take(9).enumerate() {
+        for (i, (label, value)) in rows.iter().enumerate() {
             let (cx, cy) = (r.left + p + (i as i32 % cols) * col_w, r.top + p + self.px(26.0) + (i as i32 / cols) * self.px(26.0));
             let lw = self.px(110.0);
             b.text(&tr(label), lf, t.faint, rect(cx, cy, lw, self.px(20.0)), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
@@ -1420,6 +1444,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_MEASUREMENT => {
+                let _ = KillTimer(Some(hwnd), TIMER_MEASUREMENT);
+                if !IsIconic(hwnd).as_bool() {
+                    with(|d| d.invalidate());
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
                 with(|d| {
@@ -1752,15 +1783,19 @@ mod tests {
             via: "2.4 GHz receiver".into(),
             kind: DeviceKind::Mouse,
             percent: 42,
+            measured_at: Some(1_795_300_000),
             detail: "L 80%, R 75%".into(),
             charging: true,
             millivolts: 3900,
             hw: Some((0x046D, 0xC547)),
             ..Default::default()
         };
-        let (d, reported) = decode_status(&encode_status(&s, "PRO 2 LIGHTSPEED")).unwrap();
+        let line = encode_status(&s, "PRO 2 LIGHTSPEED");
+        let (d, reported) = decode_status(&line).unwrap();
         assert_eq!(reported, "PRO 2 LIGHTSPEED");
         assert_eq!((d.key, d.name, d.kind, d.percent, d.charging, d.hw, d.millivolts), (s.key, s.name, s.kind, 42, true, s.hw, 3900));
+        assert_eq!(d.measured_at, s.measured_at);
+        assert_eq!(decode_status(line.rsplit_once(SEP).unwrap().0).unwrap().0.measured_at, None);
         assert!(decode_status("").is_none());
         assert!(decode_status("a\u{1F}b").is_none());
     }
@@ -1791,6 +1826,25 @@ mod tests {
         let l = local(m);
         assert_eq!((l.hour, l.minute, l.second), (0, 0, 0));
         assert_eq!(fmt_when(m + 3600 * 14 + 120, m + 3600 * 15), "14:02");
+    }
+
+    #[test]
+    fn measurement_age_format_and_next_update() {
+        let measured = 1_795_300_000;
+        for (elapsed, text, next) in [
+            (0, "just now", 90),
+            (89, "just now", 1),
+            (90, "1 min ago", 30),
+            (4 * 60 + 5, "4 min ago", 55),
+            (3599, "59 min ago", 1),
+            (3600, "1 h ago", 3600),
+            (2 * 3600, "2 h ago", 3600),
+            (48 * 3600 - 1, "47 h ago", 1),
+            (48 * 3600, "2 d ago", 86_400),
+        ] {
+            assert_eq!(relative_age(measured, measured + elapsed), (text.into(), next));
+        }
+        assert_eq!(relative_age(measured, measured - 60), ("just now".into(), 90));
     }
 
     #[test]

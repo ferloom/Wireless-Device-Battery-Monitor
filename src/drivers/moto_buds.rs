@@ -353,17 +353,18 @@ pub fn poll(ctx: &mut PollContext) {
                 m.remove(&d.addr);
             }
         }
-        let b = if let Some(b) = fresh {
+        let (at, b) = if let Some(b) = fresh {
+            let at = Instant::now();
             if let Ok(mut m) = cache().lock() {
-                m.insert(d.addr, (now, b));
+                m.insert(d.addr, (at, b));
             }
-            b
+            (at, b)
         } else {
             let Some((at, b)) = cache().lock().ok().and_then(|m| m.get(&d.addr).copied()) else { continue };
             if at.elapsed().as_secs() > CACHE_SECS {
                 continue;
             }
-            b
+            (at, b)
         };
         let buds = Buds {
             left: b.left,
@@ -380,6 +381,7 @@ pub fn poll(ctx: &mut PollContext) {
             kind: DeviceKind::Earbuds,
             via: "Bluetooth".into(),
             percent,
+            measured_at: if percent >= 0 { crate::device::measurement_time(at) } else { None },
             charging,
             buds: Some(buds),
             detail: format!("{}  {}", buds.text(), case),

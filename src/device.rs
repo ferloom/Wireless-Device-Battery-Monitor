@@ -126,6 +126,8 @@ pub struct DeviceStatus {
     pub kind: DeviceKind,
     /// 0..=100, or -1 when unknown right now.
     pub percent: i32,
+    /// Unix time of the last battery reading, when its source supplied a known measurement time.
+    pub measured_at: Option<u64>,
     /// Extra breakdown, e.g. "L 80%, R 75%, case 40%".
     pub detail: String,
     /// Earbuds that report each bud: their levels (`percent` is the lower one in use).
@@ -163,6 +165,7 @@ impl Default for DeviceStatus {
             via: String::new(),
             kind: DeviceKind::Other,
             percent: -1,
+            measured_at: None,
             detail: String::new(),
             buds: None,
             level_text: String::new(),
@@ -183,6 +186,12 @@ impl Default for DeviceStatus {
 }
 
 impl DeviceStatus {
+    pub(crate) fn stamp_measurement(&mut self) {
+        if self.connected && !self.asleep && (0..=100).contains(&self.percent) {
+            self.measured_at.get_or_insert_with(crate::history::now_secs);
+        }
+    }
+
     pub fn vibration_product(&self) -> Option<(u16, u16)> {
         if self.kind != DeviceKind::Gamepad {
             return None;
@@ -303,8 +312,13 @@ impl PollContext {
         if s.vid == 0 {
             s.vid = vid;
         }
-        self.out.push(s);
+        self.push(s);
         self.claim(vid, pid);
+    }
+    /// Adds a live driver reading without claiming a USB product (e.g. a Bluetooth HID device).
+    pub(crate) fn push(&mut self, mut s: DeviceStatus) {
+        s.stamp_measurement();
+        self.out.push(s);
     }
     /// Distinct (vid, pid) pairs of one vendor that are not claimed yet.
     pub fn products(&self, vid: u16) -> Vec<(u16, u16)> {
@@ -333,6 +347,12 @@ impl PollContext {
             self.add(status, vid, pid);
         }
     }
+}
+
+/// Converts the receipt time kept by a driver cache to the dashboard's UTC clock.
+pub(crate) fn measurement_time(at: std::time::Instant) -> Option<u64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    Some(SystemTime::now().checked_sub(at.elapsed())?.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 fn receiver_id(path: &str, container: Option<String>) -> String {
@@ -870,6 +890,19 @@ pub fn dump_hid_collections() -> String {
 mod missing_tests {
     use super::*;
     const RX: Option<(u16, u16)> = Some((0x046D, 0xC543));
+
+    #[test]
+    fn live_reading_gets_a_time_but_cached_and_asleep_readings_do_not_get_restamped() {
+        let mut ctx = PollContext::default();
+        ctx.add(DeviceStatus { percent: 70, ..Default::default() }, 1, 2);
+        ctx.add(DeviceStatus { percent: 70, measured_at: Some(42), ..Default::default() }, 1, 2);
+        ctx.add(DeviceStatus { percent: 70, asleep: true, ..Default::default() }, 1, 2);
+        ctx.add(DeviceStatus::default(), 1, 2);
+        assert!(ctx.out[0].measured_at.is_some());
+        assert_eq!(ctx.out[1].measured_at, Some(42));
+        assert_eq!(ctx.out[2].measured_at, None);
+        assert_eq!(ctx.out[3].measured_at, None);
+    }
 
     #[test]
     fn receiver_readings_follow_containers_when_enumeration_order_changes() {

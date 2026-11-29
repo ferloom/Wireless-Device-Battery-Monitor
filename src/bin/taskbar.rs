@@ -6108,6 +6108,9 @@ impl App {
                 }
                 continue;
             }
+            if s.asleep && s.measured_at.is_none() {
+                s.measured_at = self.devices.get(&s.key).and_then(|t| t.status.measured_at);
+            }
             let reported = std::mem::take(&mut s.name);
             s.name = self.names.get(&s.key).cloned().unwrap_or_else(|| reported.clone());
             // Ring style: a change of power state animates the bolt colour too — green -> blue at
@@ -6148,7 +6151,7 @@ impl App {
         // The dashboard lists every device with saved history, also the ones not here now.
         for s in fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")) {
             let reported = self.devices.get(&s.key).map(|t| t.reported.clone()).unwrap_or_else(|| s.name.clone());
-            let line = batteryhub::dashboard::encode_status(&DeviceStatus { connected: false, percent: -1, ..s.clone() }, &reported);
+            let line = batteryhub::dashboard::encode_status(&DeviceStatus { connected: false, percent: -1, measured_at: None, ..s.clone() }, &reported);
             let sig = (s.name.clone(), s.kind as u8, s.via.clone());
             if self.known_saved.get(&s.key) != Some(&sig) && settings::set_known(SETTINGS_KEY, &s.key, &line) {
                 self.known_saved.insert(s.key.clone(), sig);
@@ -6398,6 +6401,7 @@ impl App {
             let before = self.devices.get(&s.key).map(|t| t.status.percent).unwrap_or(-1);
             if before > 5 && self.zero_once.insert(s.key.clone()) {
                 s.percent = before;
+                s.measured_at = self.devices.get(&s.key).and_then(|t| t.status.measured_at);
             } else {
                 self.zero_once.remove(&s.key);
             }

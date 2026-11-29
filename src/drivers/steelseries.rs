@@ -358,6 +358,7 @@ pub fn poll(ctx: &mut PollContext) {
             if let Some(dup) = ctx.out.iter_mut().find(|o| o.key == s.key) {
                 if s.via == "USB cable" {
                     *dup = s;
+                    dup.stamp_measurement();
                     dup.vid = vid;
                     dup.hw = Some((vid, pid));
                 }

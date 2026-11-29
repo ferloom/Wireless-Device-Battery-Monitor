@@ -57,6 +57,7 @@ Dec = dec
 Details = Details
 Device = Apparaat
 Device information = Apparaatinformatie
+Measured = Gemeten
 Device key = Apparaatsleutel
 Discharge history = Ontlaadgeschiedenis
 Discharge rate = Ontlaadsnelheid

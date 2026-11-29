@@ -91,9 +91,12 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
             percent: clamp100(rem * 100 / full),
             charging: st == BatteryStatus::Charging,
             xinput_product: Some((vid, pid)),
+            vid,
             ..Default::default()
         };
-        ctx.add(s, vid, pid);
+        // Windows Gaming Input does not expose when it measured this report.
+        ctx.out.push(s);
+        ctx.claim(vid, pid);
         added += 1;
         if vid != 0x045E {
             third += 1;

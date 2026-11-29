@@ -176,7 +176,7 @@ pub fn poll(ctx: &mut PollContext) {
         let product = hid::product_string(c);
         for (keyboard, level) in [(true, kb), (false, ms)] {
             let Some(level) = level else { continue };
-            ctx.out.push(DeviceStatus {
+            ctx.push(DeviceStatus {
                 key: format!("rongyuan:{}:{}:{}", hex4(vid), hex4(pid), if keyboard { "kb" } else { "ms" }),
                 name: name(&product, keyboard),
                 kind: if keyboard { DeviceKind::Keyboard } else { DeviceKind::Mouse },

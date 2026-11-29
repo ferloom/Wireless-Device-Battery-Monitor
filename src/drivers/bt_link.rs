@@ -166,16 +166,17 @@ pub(super) struct Reading {
     pub percent: i32,
     pub charging: bool,
     pub buds: Option<Buds>,
+    pub(super) measured_at: Option<u64>,
 }
 
 impl Reading {
     pub(super) fn level(percent: i32, charging: bool) -> Self {
-        Self { percent, charging, buds: None }
+        Self { percent, charging, buds: None, measured_at: None }
     }
     /// Earbuds show their weaker bud; None when neither bud reports.
     pub(super) fn earbuds(buds: Buds) -> Option<Self> {
         let (percent, charging) = buds.weaker()?;
-        Some(Self { percent, charging, buds: Some(buds) })
+        Some(Self { percent, charging, buds: Some(buds), measured_at: None })
     }
 }
 
@@ -216,7 +217,12 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
                     if let Some(mut r) = got {
                         // Charging without a level: the last known one stays next to the bolt.
                         if r.percent < 0 {
-                            r.percent = slot.last.map_or(-1, |l| l.1.percent);
+                            if let Some((_, previous)) = slot.last {
+                                r.percent = previous.percent;
+                                r.measured_at = previous.measured_at;
+                            }
+                        } else {
+                            r.measured_at = Some(crate::history::now_secs());
                         }
                         slot.last = Some((Instant::now(), r));
                     }
@@ -244,6 +250,7 @@ pub(super) fn status(container: &str, name: String, kind: DeviceKind, r: Reading
         kind: if r.buds.is_some() { DeviceKind::Earbuds } else { kind },
         via: "Bluetooth".into(),
         percent: r.percent,
+        measured_at: r.measured_at,
         charging: r.charging,
         buds: r.buds,
         detail,

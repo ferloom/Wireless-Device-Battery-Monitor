@@ -254,6 +254,8 @@ fn add_or_merge(ctx: &mut PollContext, mut s: DeviceStatus, prod: &Product, vid:
     if let Some(existing) = ctx.out.iter_mut().find(|o| o.key == s.key) {
         if prod.cable && vid == 0x3710 {
             existing.percent = s.percent;
+            s.stamp_measurement();
+            existing.measured_at = s.measured_at;
             existing.millivolts = s.millivolts;
             existing.charging = s.charging;
             existing.via = std::mem::take(&mut s.via);

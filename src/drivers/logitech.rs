@@ -468,7 +468,7 @@ fn remembered_unit(id: &UnitSlot) -> Option<String> {
 }
 
 /// Last level read off the charger, per device, for those whose level comes from the voltage.
-static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, i32>>> = std::sync::Mutex::new(None);
+static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, (i32, Option<u64>)>>> = std::sync::Mutex::new(None);
 
 /// The charger raises the voltage, so a level worked out from it while charging reads far too high
 /// (issue #823): the level from before charging is shown instead, or none when there is none.
@@ -479,9 +479,9 @@ fn hold_while_charging(s: &mut DeviceStatus) {
     let Ok(mut m) = OFF_CHARGER.lock() else { return };
     let m = m.get_or_insert_with(HashMap::new);
     if s.charging {
-        s.percent = m.get(&s.key).copied().unwrap_or(-1);
+        (s.percent, s.measured_at) = m.get(&s.key).copied().unwrap_or((-1, None));
     } else {
-        m.insert(s.key.clone(), s.percent);
+        m.insert(s.key.clone(), (s.percent, s.measured_at));
     }
 }
 
@@ -572,6 +572,9 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             Reply::Ok(p) if p.len() >= 3 && p[0] >= 2 => {
                 read_name_and_type20(&h, idx, &mut s);
                 found = read_battery20(&h, idx, pid, &mut s);
+                if found {
+                    s.stamp_measurement();
+                }
                 let read = if found { read_unit_id20(&h, idx) } else { String::new() };
                 if !read.is_empty() {
                     remember_unit(&unit_id, &read);
@@ -593,6 +596,7 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
         }
         crate::util::debug_log(|| format!("  index {idx}: battery found {found}, '{}' {}%", s.name, s.percent));
         if found {
+            s.stamp_measurement();
             hold_while_charging(&mut s);
             if s.kind == DeviceKind::Other {
                 s.kind = guess_kind(&s.name);

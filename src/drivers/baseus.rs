@@ -185,6 +185,7 @@ pub fn poll(ctx: &mut PollContext) {
             kind: DeviceKind::Earbuds,
             via: "Bluetooth".into(),
             percent,
+            measured_at: crate::device::measurement_time(at),
             charging,
             detail: format!("{}  {case}", buds.text()),
             buds: Some(buds),

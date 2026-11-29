@@ -118,7 +118,7 @@ pub fn poll(ctx: &mut PollContext) {
             hw: Some((c.vid, c.pid)),
             ..Default::default()
         };
-        ctx.out.push(s);
+        ctx.push(s);
         ctx.claim(c.vid, c.pid);
     }
 }

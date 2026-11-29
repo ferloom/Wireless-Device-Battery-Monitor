@@ -87,6 +87,7 @@ fn apply_fast_pair(s: &mut DeviceStatus, b: &ble::FastPairBattery) {
     }
     if dis >= 0 || chg >= 0 {
         s.percent = if dis >= 0 { dis } else { chg };
+        s.measured_at = crate::device::measurement_time(b.at);
         s.charging = dis < 0;
     }
     let mut parts = Vec::new();
@@ -102,6 +103,7 @@ struct Found {
     pct: u8,
     name: String,
     connected: bool,
+    measured_at: Option<u64>,
 }
 
 /// A hash of which Bluetooth devices are connected right now. Connecting or disconnecting a
@@ -198,7 +200,8 @@ pub fn poll(ctx: &mut PollContext) {
         {
             continue; // prefer a live node
         }
-        battery.insert(cid, Found { pct, name: strip_service_suffix(name), connected: conn });
+        // Windows' saved property has no device measurement time.
+        battery.insert(cid, Found { pct, name: strip_service_suffix(name), connected: conn, measured_at: None });
     }
     drop(sets);
     if complete {
@@ -237,7 +240,8 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let Some(&addr) = container_le.get(cid).or_else(|| container_addr.get(cid)) else { continue };
         if let Some(pct) = ble::read_gatt_battery(addr) {
-            battery.insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true });
+            battery
+                .insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true, measured_at: Some(crate::history::now_secs()) });
         }
     }
 
@@ -263,6 +267,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         s.via = "Bluetooth".into();
         s.percent = found.map(|f| f.pct as i32).unwrap_or(-1);
+        s.measured_at = found.and_then(|f| f.measured_at);
         s.kind = container_cod.get(cid).map(|&c| kind_from_class_of_device(c)).unwrap_or_default();
         if s.kind == DeviceKind::Other
             && let Some(cat) = container_cat.get(cid)
@@ -307,6 +312,8 @@ pub fn poll(ctx: &mut PollContext) {
             && let Some(reading) = phone_link::reading(&s.name)
         {
             s.percent = reading.percent;
+            // Phone Link exposes the cache file's write time, not the phone's measurement time.
+            s.measured_at = None;
             s.charging = reading.charging;
             s.detail = reading.detail;
         }

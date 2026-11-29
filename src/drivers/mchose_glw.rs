@@ -85,7 +85,7 @@ fn query(c: &HidColl) -> Option<(i32, bool)> {
 
 struct State {
     asked: Option<Instant>,
-    last: Option<(i32, bool)>,
+    last: Option<((i32, bool), u64)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State { asked: None, last: None });
@@ -105,10 +105,10 @@ pub fn poll(ctx: &mut PollContext) {
         st.asked = Some(Instant::now());
         fresh = colls.iter().find_map(query);
         if fresh.is_some() {
-            st.last = fresh;
+            st.last = fresh.map(|reading| (reading, crate::history::now_secs()));
         }
     }
-    let Some((level, charging)) = st.last else { return }; // never answered
+    let Some(((level, charging), measured_at)) = st.last else { return }; // never answered
     drop(st);
     let base = DeviceStatus {
         key: "mchose:3837:3033".into(),
@@ -120,7 +120,11 @@ pub fn poll(ctx: &mut PollContext) {
         ..Default::default()
     };
     // Asked now and no answer: keyboard off, asleep or busy (the app keeps the last level dimmed).
-    let s = if ask && fresh.is_none() { DeviceStatus { connected: false, ..base } } else { DeviceStatus { percent: level, charging, ..base } };
+    let s = if ask && fresh.is_none() {
+        DeviceStatus { connected: false, ..base }
+    } else {
+        DeviceStatus { percent: level, charging, measured_at: Some(measured_at), ..base }
+    };
     ctx.add(s, VID, PID);
 }
 
