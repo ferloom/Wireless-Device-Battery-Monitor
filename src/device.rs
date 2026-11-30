@@ -839,6 +839,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::gamesir_ble::poll(&mut ctx);
     drivers::armorx::poll(&mut ctx);
     drivers::airpods::poll(&mut ctx);
+    drivers::bluecaster::poll(&mut ctx);
     drivers::bluetooth::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
     drivers::xbox_headset::poll(&mut ctx);

@@ -31,6 +31,7 @@ pub mod blackshark;
 pub mod blackshark_v2hs;
 pub mod blackshark_v2pro;
 pub mod blackshark_v3x;
+pub mod bluecaster;
 pub mod bluetooth;
 pub mod bt_link;
 pub mod cherry;
