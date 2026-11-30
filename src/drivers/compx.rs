@@ -250,9 +250,19 @@ fn level_rises_on_charge(prod: &Product) -> bool {
     prod.group == "madr"
 }
 
-/// The level to show for a mouse's reading.
-fn shown_level(_on_battery: &mut Option<i32>, level: i32, _charging: bool) -> i32 {
-    level
+/// The charger raises the voltage the mouse's level comes from, so on the cable it reads high (a
+/// MAD R at 70 % says 90-95 % at once, and stays there until the charge is done). While charging,
+/// the level last read on battery is shown, or none when there is none. 100 % passes: the mouse
+/// says it when the charge has finished.
+fn shown_level(on_battery: &mut Option<i32>, level: i32, charging: bool) -> i32 {
+    if !charging {
+        *on_battery = Some(level);
+        return level;
+    }
+    if level >= 100 {
+        return level;
+    }
+    on_battery.unwrap_or(-1)
 }
 
 fn key(prod: &Product) -> String {
