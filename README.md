@@ -117,7 +117,7 @@ Your warning levels, device names, options and battery history are kept either w
 - **Position and background:** move the widget further from the clock or up / down (presets, or in 10 px steps), and an optional plate behind it for transparent taskbars.
 - **Start with Windows** and **automatic update check** switched on or off right from the menu.
 - **Check for updates** from the menu, with a SHA-256-verified download.
-- **21 languages** (English, Polski, Deutsch, Français, Español, Português (Brasil), Italiano, Nederlands, Čeština, Magyar, Svenska, Русский, Українська, Türkçe, 日本語, 한국어, 简体中文, 繁體中文, Tiếng Việt, Bahasa Indonesia, ไทย), following the Windows display language or chosen in the menu, and **your own**: *Language → Create your own language...* writes a file with every text to translate (see [Your own language](#translations-create-your-own-language)).
+- **22 languages** (English, বাংলা, Polski, Deutsch, Français, Español, Português (Brasil), Italiano, Nederlands, Čeština, Magyar, Svenska, Русский, Українська, Türkçe, 日本語, 한국어, 简体中文, 繁體中文, Tiếng Việt, Bahasa Indonesia, ไทย), following the Windows display language or chosen in the menu, and **your own**: *Language → Create your own language...* writes a file with every text to translate (see [Your own language](#translations-create-your-own-language)).
 - **Hide a device from the taskbar** (per device, from its menu): BatteryHub keeps monitoring it for battery alerts and history and lists it in the menu.
 - **Your order:** drag a device along the widget to another place (the others slide aside), or use *Move left / Move right* in its menu; every device keeps its place, and a device seen for the first time starts on the far left.
 - **Gone devices are forgotten:** a device not connected for 7 days loses its history, place, name and settings, so a device plugged in once does not stay around.
@@ -188,7 +188,7 @@ The hover card and the menu follow the taskbar theme (dark or light); the *Reque
 
 ## Translations: create your own language
 
-BatteryHub comes in 21 languages (the files are in [`lang/`](lang)). If yours is missing, or a translation is wrong, you can write your own in a few minutes, with no programming:
+BatteryHub comes in 22 languages (the files are in [`lang/`](lang)). If yours is missing, or a translation is wrong, you can write your own in a few minutes, with no programming:
 
 1. Right-click BatteryHub → *Language* → **Create your own language...**. A file `my-language.txt` is written to `%LOCALAPPDATA%\BatteryHub\Languages` and opens in Notepad. It lists every text of BatteryHub, one per line:
 
