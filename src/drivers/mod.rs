@@ -3,6 +3,7 @@
 pub mod airpods;
 pub mod ajazz_8k;
 pub mod alienware;
+pub mod awpro_h;
 pub mod ajazz_aj200p;
 pub mod ajazz_aj139;
 pub mod ajazz_aj179;

@@ -515,6 +515,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::moondrop::poll(&mut ctx);
     drivers::poly::poll(&mut ctx);
     drivers::alienware::poll(&mut ctx);
+    drivers::awpro_h::poll(&mut ctx);
     drivers::turtle_beach::poll(&mut ctx);
     drivers::crociris::poll(&mut ctx);
     drivers::darkrim::poll(&mut ctx);
@@ -755,6 +756,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::moondrop::poll(&mut ctx);
     drivers::poly::poll(&mut ctx);
     drivers::alienware::poll(&mut ctx);
+    drivers::awpro_h::poll(&mut ctx);
     drivers::turtle_beach::poll(&mut ctx);
     drivers::crociris::poll(&mut ctx);
     drivers::darkrim::poll(&mut ctx);
