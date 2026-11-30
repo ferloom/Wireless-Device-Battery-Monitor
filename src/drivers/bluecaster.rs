@@ -26,7 +26,8 @@
 //! keyboard service answers on \\.\pipe\bluecaster-service instead, which the same search finds.
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_WRITE_DATA, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FindClose, FindFirstFileW, FindNextFileW, OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW, WriteFile,
+    CreateFileW, FILE_WRITE_DATA, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FindClose, FindFirstFileW, FindNextFileW, OPEN_EXISTING, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WIN32_FIND_DATAW, WriteFile,
 };
 use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Threading::Sleep;
@@ -94,8 +95,13 @@ impl Pipe {
     fn open(name: &str) -> Option<Self> {
         // Read and data write only: GENERIC_WRITE also asks for FILE_CREATE_PIPE_INSTANCE, which the
         // core's service pipe refuses (BlueCaster's integration notes).
+        //
+        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: we do not trust whatever answers on the
+        // pipe's name, and it cannot take our security context (e.g. a program that took the name over
+        // before the core started). It can only identify us.
         let path = HSTRING::from(format!(r"\\.\pipe\{name}"));
-        unsafe { CreateFileW(&path, GENERIC_READ.0 | FILE_WRITE_DATA.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        unsafe { CreateFileW(&path, GENERIC_READ.0 | FILE_WRITE_DATA.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) }
             .ok()
             .filter(|h| !h.is_invalid())
             .map(Self)
