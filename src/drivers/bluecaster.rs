@@ -7,21 +7,26 @@
 //! (AT+BIEV=2,<level>), logged as "HFP: battery level 66% (HF indicator)" - or from the LE Audio
 //! Battery Service, and publishes it to its window process in a state snapshot.
 //!
-//! That snapshot comes over the per-user named pipe \\.\pipe\bluecaster-<user SID>. A client says
-//! hello and the core pushes the current snapshot right away; no request is needed:
-//!   -> {"type":"hello","protocol":1,"client":"..."}
+//! That snapshot comes over the per-user named pipe \\.\pipe\bluecaster-<user SID>, BlueCaster's
+//! documented IPC for third-party tools (docs/integration.md in its repository): several clients
+//! may be connected at once, the window keeps its own connection, and only the method list needs
+//! requests - a snapshot arrives by itself once a client says hello:
+//!   -> {"type":"hello","protocol":1,"client":"batteryhub/2.1.1"}
 //!   <- {"type":"welcome","protocol":1,"server":"bluecaster-core/3.0.1","features":[...]}
 //!   <- {"type":"snapshot","rev":64,"state":{ ... "stream":{ "state":"streaming",
 //!        "profile":"MR260 | aptX Adaptive LL", "battery":66, "battery_refused":false, ... } ... }}
 //! A message is a 4-byte little-endian length followed by that many bytes of UTF-8 JSON.
 //!
-//! The pipe is the core's private interface to its own window (undocumented, and it may change
-//! between releases), so the parse below is strict: anything unexpected means no device is
-//! reported. Several clients may connect at once, the window keeps its own connection, and nothing
-//! is ever written to the adapter or the headphones.
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+//! The protocol may still change between releases, so the parse below is strict: anything
+//! unexpected means no device is reported. Nothing is ever sent to the adapter or the headphones,
+//! and without a running core (no pipe) there is nothing to open: one directory search per poll.
+//
+//! 2.0.x and earlier served the pipe as \\.\pipe\a2dpwb-<user SID>; 3.0.0 answers on both names
+//! and keeps the old one for at least six months, so both are searched. A core started as the
+//! keyboard service answers on \\.\pipe\bluecaster-service instead, which the same search finds.
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FindClose, FindFirstFileW, FindNextFileW, OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW, WriteFile,
+    CreateFileW, FILE_WRITE_DATA, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FindClose, FindFirstFileW, FindNextFileW, OPEN_EXISTING, ReadFile, WIN32_FIND_DATAW, WriteFile,
 };
 use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Threading::Sleep;
@@ -30,18 +35,38 @@ use windows::core::HSTRING;
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::util::Deadline;
 
-const HELLO: &str = r#"{"type":"hello","protocol":1,"client":"BatteryHub"}"#;
+/// The name the core logs and shows for us: any name and version, as BlueCaster asks of a client.
+fn hello() -> String {
+    format!(r#"{{"type":"hello","protocol":1,"client":"batteryhub/{}"}}"#, crate::install::VERSION)
+}
 const WAIT_MS: u64 = 900; // handshake + snapshot; the core answers at once
 const MESSAGES: usize = 4; // welcome, then the snapshot
 const MAX_MESSAGE: usize = 4 << 20; // the snapshot is about 7 KB
 const POLL_MS: u32 = 10;
 const GRACE_SEC: u32 = 300;
 
-/// The names of the running cores' pipes (`bluecaster-<SID>`, one per user session).
+/// The names of the running cores' pipes (`bluecaster-<SID>` one per user session, the service's
+/// `bluecaster-service`, and the pre-3.0 `a2dpwb-<SID>`).
 fn pipe_names() -> Vec<String> {
+    let new = pipes_of(r"\\.\pipe\bluecaster-*");
+    let mut names = new.clone();
+    for old in pipes_of(r"\\.\pipe\a2dpwb-*") {
+        if new_name(&old).is_none_or(|n| !new.contains(&n)) {
+            names.push(old);
+        }
+    }
+    names
+}
+
+/// `a2dpwb-<SID>` is the same core that 3.0.0 also serves as `bluecaster-<SID>`: read it once.
+fn new_name(old: &str) -> Option<String> {
+    old.strip_prefix("a2dpwb-").map(|sid| format!("bluecaster-{sid}"))
+}
+
+fn pipes_of(pattern: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut fd = unsafe { std::mem::zeroed::<WIN32_FIND_DATAW>() };
-    let Ok(find) = (unsafe { FindFirstFileW(&HSTRING::from(r"\\.\pipe\bluecaster-*"), &mut fd) }) else {
+    let Ok(find) = (unsafe { FindFirstFileW(&HSTRING::from(pattern), &mut fd) }) else {
         return names;
     };
     loop {
@@ -67,8 +92,10 @@ impl Drop for Pipe {
 
 impl Pipe {
     fn open(name: &str) -> Option<Self> {
+        // Read and data write only: GENERIC_WRITE also asks for FILE_CREATE_PIPE_INSTANCE, which the
+        // core's service pipe refuses (BlueCaster's integration notes).
         let path = HSTRING::from(format!(r"\\.\pipe\{name}"));
-        unsafe { CreateFileW(&path, GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }
+        unsafe { CreateFileW(&path, GENERIC_READ.0 | FILE_WRITE_DATA.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }
             .ok()
             .filter(|h| !h.is_invalid())
             .map(Self)
@@ -198,7 +225,7 @@ pub fn poll(ctx: &mut PollContext) {
     for name in pipe_names() {
         let Some(pipe) = Pipe::open(&name) else { continue };
         let mut state = None;
-        if pipe.write_all(&framed(HELLO)) {
+        if pipe.write_all(&framed(&hello())) {
             let end = Deadline::in_ms(WAIT_MS);
             for _ in 0..MESSAGES {
                 let Some(msg) = read_message(&pipe, &end) else { break };
@@ -259,6 +286,20 @@ mod tests {
         assert_eq!(string_after(r#"{"profile":"A \"B\" \u00e9"}"#, 0, "\"profile\":"), "A \"B\" é");
         assert_eq!(string_after(r#"{"profile":7}"#, 0, "\"profile\":"), "");
         assert_eq!(string_after(r#"{"a":1}"#, 0, "\"profile\":"), "");
+    }
+
+    #[test]
+    fn the_handshake_names_the_client_and_its_version() {
+        let h = hello();
+        assert!(h.starts_with(r#"{"type":"hello","protocol":1,"client":"batteryhub/"#), "{h}");
+        assert!(h.contains(crate::install::VERSION));
+        assert!(h.ends_with("\"}"));
+    }
+
+    #[test]
+    fn the_old_pipe_name_is_the_same_core() {
+        assert_eq!(new_name("a2dpwb-S-1-5-21-42").as_deref(), Some("bluecaster-S-1-5-21-42"));
+        assert_eq!(new_name("bluecaster-S-1-5-21-42"), None);
     }
 
     #[test]
