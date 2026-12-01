@@ -32,7 +32,15 @@ use crate::util::{Deadline, hex4};
 
 /// 41E4:2004 is the receiver of the MCHOSE G98 V2 / G98 Pro (#933): the same request, read on both
 /// in HaloBattery (#378 there) and FerrisPulse; not tried on hardware here.
-const RECEIVERS: [(u16, u16); 4] = [(0x3554, 0xFA09), (0x3554, 0xFB40), (0x41E4, 0x2001), (0x41E4, 0x2004)];
+/// 258A:01BB is a MCHOSE G98 Pro received on a SinoWealth-based dongle: it answers the same
+/// getBattery frame on ff02:0002 (verified on hardware here: 83 %, flags 0x00, checksum ok).
+const RECEIVERS: [(u16, u16); 5] = [
+    (0x3554, 0xFA09),
+    (0x3554, 0xFB40),
+    (0x41E4, 0x2001),
+    (0x41E4, 0x2004),
+    (0x258A, 0x01BB),
+];
 const REPORT: u8 = 0x13;
 const CMD_IDENTITY: u8 = 0x05;
 const CMD_BATTERY: u8 = 0x4A;
@@ -182,6 +190,9 @@ fn receiver_model(c: &HidColl, d: &HidDev, product: &str) -> Option<[u8; 6]> {
 }
 
 fn name(product: &str, id: (u16, u16), model: Option<[u8; 6]>) -> String {
+    if id == (0x258A, 0x01BB) {
+        return "MCHOSE G98 Pro".into();
+    }
     if let Some(m) = MODELS.iter().find(|m| m.0 == id && model == Some(m.2)) {
         return m.3.into();
     }
