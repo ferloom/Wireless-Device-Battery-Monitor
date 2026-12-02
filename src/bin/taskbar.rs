@@ -7,6 +7,8 @@
 
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
+#[path = "taskbar/codex_quota.rs"]
+mod codex_quota;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -68,6 +70,7 @@ const WM_FOREGROUND: u32 = WM_APP + 20;
 const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 /// A background DPI write (switch a stage, or change its value) finished.
 const WM_DPI_DONE: u32 = WM_APP + 33;
+const WM_CODEX_QUOTA: u32 = WM_APP + 34;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;
@@ -101,6 +104,11 @@ const TIMER_RING_CHARGE: usize = 29;
 const TIMER_VIBRATION: usize = 30;
 /// The hover card's relative measurement time is about to change.
 const TIMER_CARD_AGE: usize = 32;
+const TIMER_CODEX_QUOTA: usize = 33;
+const CODEX_REFRESH_MS: u32 = 5 * 60 * 1000;
+const CODEX_KEY: &str = "\u{0}codex";
+const CODEX_HIT: usize = usize::MAX - 1;
+const CODEX_WINDOWS: [&str; 2] = [n_("5-hour quota"), n_("Weekly quota")];
 /// Private memory the widget may keep resident; more is handed back to Windows at once.
 const KEEP_RESIDENT: usize = 700 * 1024;
 const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
@@ -318,6 +326,7 @@ const ID_VERSIONS: usize = 11;
 const ID_DASHBOARD: usize = 12;
 const ID_COMPACT: usize = 13;
 const ID_SYSTEM_STATS: usize = 14;
+const ID_CODEX_QUOTA: usize = 15;
 const ID_GPU_TEMPERATURE: usize = 16;
 const ID_TEMPERATURE_CELSIUS: usize = 17;
 const ID_TEMPERATURE_FAHRENHEIT: usize = 18;
@@ -504,6 +513,10 @@ struct App {
     order: Vec<String>,
     polling: bool,
     loaded: bool,
+    show_codex: bool,
+    codex_reading: bool,
+    codex_quota: Option<codex_quota::Quota>,
+    codex_error: Option<codex_quota::ReadError>,
     /// A refresh started from the menu: show the ↻ indicator until it finishes.
     manual: bool,
     /// "Refresh devices": forget every known device (no grace period) on the next result.
@@ -2297,6 +2310,9 @@ impl App {
         if self.loaded && !self.hide_empty && list.iter().all(|it| it.dev.is_none() && it.key != NONE_KEY) {
             list.insert(0, Item { key: NONE_KEY.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
         }
+        if self.show_codex {
+            list.push(Item { key: CODEX_KEY.into(), dev: None, vis: Some(CODEX_HIT), f: 1.0, p: 1.0 });
+        }
         list
     }
 
@@ -2309,6 +2325,9 @@ impl App {
 
     /// Device `i` of the widget in `strip` (its hit ranges count that way).
     fn strip_device(&self, strip: HWND, i: usize) -> Option<DeviceStatus> {
+        if i == CODEX_HIT {
+            return None;
+        }
         if self.is_sensor(strip) { self.sensor_list(self.bar_of(strip)).into_iter().nth(i) } else { self.visible_at(i).cloned() }
     }
 
@@ -2655,7 +2674,12 @@ impl App {
         let mut pieces: Vec<Piece> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
-                if it.key == REFRESH_KEY {
+                if it.key == CODEX_KEY {
+                    let size = px(21.0).max(1);
+                    let pixels = self.codex_icon(size);
+                    let m = Mask { w: size, h: size, a: Vec::new() };
+                    pieces.push(Piece { rgba: Some(pixels), whole: true, ..Piece::new(Some(i), m, fg, 255, 0) });
+                } else if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
                     pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
                 } else {
@@ -4618,13 +4642,21 @@ impl App {
         if wanted.is_empty() {
             wanted.push(("\u{0}none".into(), "-".into(), normal, -1, tr("BatteryHub: no devices found")));
         }
+        if self.show_codex {
+            let tip = CODEX_WINDOWS.into_iter().zip(self.codex_windows()).map(|(label, value)| {
+                let value = value.map_or_else(|| "—".into(), |window| format!("{}%", window.remaining));
+                format!("{}  {value}", tr(label))
+            }).collect::<Vec<_>>().join("\n");
+            wanted.push((CODEX_KEY.into(), String::new(), normal, -1, format!("Codex\n{tip}")));
+        }
         let keep: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
         let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k)).cloned().collect();
         for k in stale {
             self.remove_tray_icon(&k);
         }
         for (key, text, color, level, tip) in wanted {
-            let Some(icon) = ui::number_icon(&text, color, level, size, light) else {
+            let icon = if key == CODEX_KEY { ui::pixel_icon(size.max(1), &self.codex_icon(size.max(1))) } else { ui::number_icon(&text, color, level, size, light) };
+            let Some(icon) = icon else {
                 continue;
             };
             // The id comes from the device key, so a device keeps its icon id across restarts and
@@ -4664,7 +4696,7 @@ impl App {
     /// The app's own notification-area icon: shown while the strip has nothing to show because the
     /// empty-strip icon is turned off, so the menu stays a right-click away.
     fn sync_app_icon(&mut self) {
-        let want = self.hide_empty && self.loaded && !self.fallback && self.visible().is_empty();
+        let want = self.hide_empty && self.loaded && !self.fallback && !self.show_codex && self.visible().is_empty();
         unsafe {
             match (want, self.app_icon) {
                 (true, None) => {
@@ -5573,14 +5605,20 @@ impl App {
 
     /// Shows the card for device `i` above (or below) its part of `strip`.
     fn show_card(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
-        let Some(d) = self.strip_device(strip, i) else { return };
+        let device = self.strip_device(strip, i);
+        if device.is_none() && !(i == CODEX_HIT && self.show_codex) {
+            return;
+        }
         if self.card.0.is_null() {
             self.card = create_card(self.main);
         }
         if self.card.0.is_null() {
             return;
         }
-        let (content, next) = self.card_content(&d);
+        let (content, next) = match device {
+            Some(device) => self.card_content(&device),
+            None => (self.codex_card_content(), None),
+        };
         let (w, h) = (content.w, content.h);
         unsafe {
             if let Some(seconds) = next {
@@ -5611,7 +5649,7 @@ impl App {
             let was_shown = self.card_anim.visible && self.card_anim.showing;
             self.card_dpi_hover = None;
             let old_key = self.card_anim.content.as_ref().map(|c| c.key.clone());
-            let same = was_shown && old_key.as_deref() == Some(d.key.as_str());
+            let same = was_shown && old_key.as_deref() == Some(content.key.as_str());
             let old = std::mem::take(&mut self.card_anim);
             // Already open on another device: blend the old card into the new one. A switch while
             // another is still running starts from what is on screen now (no jump back), and the
@@ -5776,7 +5814,7 @@ impl App {
         }
         self.card_away = None;
         // A sensor's chart has no hours to pick.
-        if content.key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
+        if content.key == CODEX_KEY || content.key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
             return;
         }
         let (mut pt, mut rc) = (POINT::default(), RECT::default());
@@ -7243,7 +7281,9 @@ impl App {
         if self.is_sensor(strip) != sensor {
             return;
         }
-        let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)).copied());
+        let hit = self.view(strip).and_then(|v| {
+            v.hits.iter().find(|h| if key == CODEX_KEY { h.2 == CODEX_HIT } else { self.strip_device(strip, h.2).is_some_and(|d| d.key == key) }).copied()
+        });
         if let Some((from, to, i)) = hit {
             self.show_card(i, strip, from, to);
         } else if sensor && !self.sensors.iter().any(|s| s.status.key == key) {
@@ -7253,6 +7293,173 @@ impl App {
 }
 
 impl App {
+    fn set_codex_enabled(&mut self, enabled: bool) {
+        if self.show_codex == enabled {
+            return;
+        }
+        self.show_codex = enabled;
+        unsafe {
+            if enabled {
+                SetTimer(Some(self.main), TIMER_CODEX_QUOTA, CODEX_REFRESH_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.main), TIMER_CODEX_QUOTA);
+            }
+        }
+        if enabled {
+            self.start_codex_read();
+        } else {
+            if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) {
+                self.hide_tip();
+            }
+            self.codex_quota = None;
+            self.codex_error = None;
+        }
+        self.paint();
+        self.sync_app_icon();
+    }
+
+    fn start_codex_read(&mut self) {
+        if self.show_codex && !self.codex_reading {
+            self.codex_reading = true;
+            batteryhub::window_results::spawn(self.main, WM_CODEX_QUOTA, codex_quota::read);
+        }
+    }
+
+    fn on_codex_quota(&mut self, result: Result<codex_quota::Quota, codex_quota::ReadError>) {
+        self.codex_reading = false;
+        if !self.show_codex {
+            return;
+        }
+        match result {
+            Ok(quota) => {
+                self.codex_quota = Some(quota);
+                self.codex_error = None;
+            }
+            Err(error) => {
+                if matches!(error, codex_quota::ReadError::SignedOut) {
+                    self.codex_quota = None;
+                }
+                self.codex_error = Some(error);
+            }
+        }
+        self.paint();
+        self.refresh_open_card(false);
+    }
+
+    fn codex_windows(&self) -> [Option<codex_quota::Window>; 2] {
+        self.codex_quota.as_ref().map_or([None; 2], |quota| quota.windows)
+    }
+
+    fn codex_icon(&self, size: i32) -> Vec<u32> {
+        let levels = self.codex_windows().map(|value| value.map_or(0, |window| window.remaining));
+        let ink = if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) };
+        let mut track = Mask { w: size, h: size, a: Vec::with_capacity((size * size) as usize) };
+        let mut fill = track.clone();
+        for y in 0..size {
+            for x in 0..size {
+                let (base, active) = codex_quota::ring_pixel(x, y, size, levels);
+                track.a.push(base);
+                fill.a.push(active);
+            }
+        }
+        let mut pixels = rgba_mask(&track, ink, 92);
+        overlay_rgba(&mut pixels, size, &rgba_mask(&fill, ink, 255), size, 0, 0);
+        pixels
+    }
+
+    fn codex_status(&self) -> Option<String> {
+        match self.codex_error {
+            Some(codex_quota::ReadError::MissingCli) => Some(tr("Install Codex desktop or the Codex CLI.")),
+            Some(codex_quota::ReadError::SignedOut) => Some(tr("Sign in to Codex with ChatGPT.")),
+            Some(codex_quota::ReadError::Unavailable) => Some(tr("Could not refresh Codex quota.")),
+            None if self.codex_quota.is_none() => Some(tr("Reading Codex quota…")),
+            None => None,
+        }
+    }
+
+    fn codex_card_content(&mut self) -> Rc<CardContent> {
+        self.ensure_fonts();
+        let s = self.scale();
+        let px = |v: f32| (v * s).round() as i32;
+        let (w, pad) = (px(320.0), px(16.0));
+        let light = self.light;
+        let (fg, dim, track) = if light { (rgb(24, 24, 24), rgb(94, 94, 94), rgb(208, 208, 208)) } else { (rgb(247, 247, 247), rgb(182, 182, 182), rgb(72, 72, 72)) };
+        let fonts = self.fonts.as_ref().unwrap();
+        let (title, body, small) = (fonts.card_name, fonts.card_small, fonts.card_small);
+        let quota = self.codex_quota.as_ref();
+        let credits = quota.and_then(|q| q.credits.as_deref());
+        let status = self.codex_status();
+        let (mut y, bar_h) = (pad, px(5.0).max(2));
+        let h = px(140.0 + if credits.is_some() { 24.0 } else { 0.0 } + if status.is_some() && quota.is_some() { 20.0 } else { 0.0 });
+        let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
+        let icon_size = px(26.0).max(1);
+        cv.draw_rgba(&self.codex_icon(icon_size), icon_size, pad, y, 255);
+        let heading = mask("Codex", title, light);
+        let title_x = pad + icon_size + px(8.0);
+        cv.draw(&heading, title_x, y + px(3.0), fg, 255);
+        if let Some(mut plan) = quota.and_then(|q| q.plan.clone()).filter(|p| p != "unknown") {
+            if let Some(initial) = plan.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
+            cv.draw(&mask(&plan, title, light), title_x + heading.w + px(6.0), y + px(3.0), ui::charging_color(light), 255);
+        }
+        y += px(34.0);
+        let room = w - pad * 2;
+        let today = batteryhub::dashboard::local(batteryhub::history::now_secs());
+        let local_time = |at| {
+            let local = batteryhub::dashboard::local(at);
+            let clock = format!("{:02}:{:02}", local.hour, local.minute);
+            if local.year == today.year && local.month == today.month && local.day == today.day {
+                clock
+            } else {
+                format!("{:02}-{:02} {clock}", local.month, local.day)
+            }
+        };
+        for (label, window) in CODEX_WINDOWS.into_iter().zip(self.codex_windows()) {
+            let name = mask(&tr(label), body, light);
+            cv.draw(&name, pad, y, fg, 255);
+            let (value, color) = window.map_or_else(|| ("—".into(), dim), |window| {
+                let color = match window.remaining {
+                    0..=20 => ui::low_color(light),
+                    21..=50 => if light { rgb(145, 96, 0) } else { rgb(255, 228, 70) },
+                    _ => ui::charging_color(light),
+                };
+                (format!("{}%", window.remaining), color)
+            });
+            let value = mask(&value, body, light);
+            cv.draw(&value, w - pad - value.w, y, color, 255);
+            if let Some(reset) = window.and_then(|v| v.resets_at) {
+                let reset = mask(&trf("Resets at {time}", &[("time", &local_time(reset))]), small, light);
+                let reset_x = pad + name.w + px(8.0);
+                if reset_x + reset.w + px(6.0) <= w - pad - value.w {
+                    cv.draw(&reset, reset_x, y, dim, 255);
+                }
+            }
+            let bar_y = y + name.h.max(value.h) + px(3.0);
+            cv.draw(&bar_mask(room, bar_h), pad, bar_y, track, 255);
+            if let Some(window) = window.filter(|win| win.remaining > 0) {
+                let filled = (room * i32::from(window.remaining) + 50) / 100;
+                cv.draw(&bar_mask(filled.max(1), bar_h), pad, bar_y, color, 255);
+            }
+            y += px(31.0);
+        }
+        if let Some(balance) = credits {
+            let balance = mask(balance, body, light);
+            cv.draw(&mask(&tr("Codex credits"), body, light), pad, y, fg, 255);
+            cv.draw(&balance, w - pad - balance.w, y, fg, 255);
+            y += px(24.0);
+        }
+        if let Some(status) = status {
+            cv.draw(&mask(&status, small, light), pad, y, dim, 255);
+            y += px(20.0);
+        }
+        if let Some(quota) = quota {
+            let footer = mask(&trf("Last updated {time}", &[("time", &local_time(quota.updated_at))]), small, light);
+            cv.draw(&footer, w - pad - footer.w, y, dim, 255);
+        }
+        Rc::new(CardContent { sig: 0, key: CODEX_KEY.into(), w, h, px: cv.px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() })
+    }
+
     /// Re-reads the taskbar theme and TaskbarOffset (start-up and WM_SETTINGCHANGE only).
     fn refresh_settings(&mut self) {
         settings::forget_obsolete_merges(SETTINGS_KEY);
@@ -8215,6 +8422,8 @@ unsafe fn show_menu(from: Option<HWND>) {
                 icons.set(widget, ID_COMPACT as u32, false, ui::glyph::SHRINK);
                 let _ = AppendMenuW(widget, MF_STRING | check(look.sources.loads), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
                 icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
+                let show_codex = with_app(|a| a.show_codex).unwrap_or_default();
+                let _ = AppendMenuW(widget, MF_STRING | check(show_codex), ID_CODEX_QUOTA, &windows::core::HSTRING::from(tr("Show Codex quota")));
                 if let Ok(sub) = CreatePopupMenu() {
                     ui::MenuIcons::check_or_icon(sub);
                     for (id, label, on) in [(ID_GPU_TEMPERATURE, GPU_TEMPERATURE_LABEL, look.sources.gpu_temp)] {
@@ -8633,6 +8842,13 @@ unsafe fn show_menu(from: Option<HWND>) {
                 }
                 ID_SYSTEM_STATS => {
                     with_app(|a| a.set_look(target, None, |l| l.sources.loads = !l.sources.loads));
+                }
+                ID_CODEX_QUOTA => {
+                    with_app(|a| {
+                        let enabled = !a.show_codex;
+                        save_dword("ShowCodexQuota", u32::from(enabled));
+                        a.set_codex_enabled(enabled);
+                    });
                 }
                 ID_GPU_TEMPERATURE => {
                     with_app(|a| a.set_look(target, None, |l| l.sources.gpu_temp = !l.sources.gpu_temp));
@@ -9836,6 +10052,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
+            WM_CODEX_QUOTA => {
+                if let Some(result) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    with_app(|a| a.on_codex_quota(result));
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_CARD => {
                 with_app(|a| a.card_step());
                 LRESULT(0)
@@ -9848,6 +10070,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_TIMER => {
                 with_app(|a| match wp.0 {
                     TIMER_POLL => a.start_poll(),
+                    TIMER_CODEX_QUOTA => a.start_codex_read(),
                     TIMER_DEVCHANGE => {
                         let _ = KillTimer(Some(hwnd), TIMER_DEVCHANGE);
                         a.devchange = true;
@@ -10049,7 +10272,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(1)
             }
             WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC => {
-                with_app(|a| a.alerts_suspended = false);
+                with_app(|a| {
+                    a.alerts_suspended = false;
+                    a.start_codex_read();
+                });
                 if refresh_on_change() {
                     SetTimer(Some(hwnd), TIMER_DEVCHANGE, 5000, None);
                 }
@@ -10243,6 +10469,7 @@ fn main() {
             }
             a.bt_sig = batteryhub::drivers::bluetooth::connection_signature();
             a.start_poll();
+            a.set_codex_enabled(batteryhub::util::reg_get_dword(SETTINGS_KEY, "ShowCodexQuota").unwrap_or(0) != 0);
             batteryhub::sysmon::init(main, WM_SYS_DONE);
             a.sync_sensor_thread();
         });

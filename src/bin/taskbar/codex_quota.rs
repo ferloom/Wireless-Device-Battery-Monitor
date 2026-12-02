@@ -1,0 +1,216 @@
+//! Reads the signed-in account's usage through the local Codex app-server.
+use std::f32::consts::PI;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use windows::Data::Json::JsonObject;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub remaining: u8,
+    pub resets_at: Option<u64>,
+}
+
+pub(super) struct Quota {
+    pub windows: [Option<Window>; 2],
+    pub plan: Option<String>,
+    pub credits: Option<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadError {
+    MissingCli,
+    SignedOut,
+    Unavailable,
+}
+
+fn desktop_executable() -> Option<PathBuf> {
+    let family = w!("OpenAI.Codex_2p2nqsd0c76g0");
+    let (mut count, mut len) = (0, 0);
+    unsafe {
+        if GetPackagesByPackageFamily(family, &mut count, None, &mut len, None) != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let mut names = vec![PWSTR::null(); count as usize];
+        let mut buffer = vec![0u16; len as usize];
+        if GetPackagesByPackageFamily(family, &mut count, Some(names.as_mut_ptr()), &mut len, Some(PWSTR(buffer.as_mut_ptr()))) != ERROR_SUCCESS {
+            return None;
+        }
+        names.into_iter().take(count as usize).find_map(|name| {
+            let mut len = 0;
+            let name = PCWSTR(name.0);
+            if GetPackagePathByFullName(name, &mut len, None) != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+            let mut path = vec![0u16; len as usize];
+            if GetPackagePathByFullName(name, &mut len, Some(PWSTR(path.as_mut_ptr()))) != ERROR_SUCCESS {
+                return None;
+            }
+            let exe = PathBuf::from(batteryhub::util::from_wide(&path)).join("app/resources/codex.exe");
+            exe.is_file().then_some(exe)
+        })
+    }
+}
+
+fn executable() -> Option<PathBuf> {
+    desktop_executable().or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("codex.exe"))
+            .find(|p| p.is_file())
+    })
+}
+
+pub(super) fn read() -> Result<Quota, ReadError> {
+    let mut child = Command::new(executable().ok_or(ReadError::MissingCli)?)
+        .args(["app-server", "--listen", "stdio://"])
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ReadError::Unavailable)?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new().spawn(move || {
+        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+            let _ = tx.send(Err(ReadError::Unavailable));
+            return;
+        }
+        let mut request = |id, message: &str| -> Option<JsonObject> {
+            writeln!(input, "{message}").ok()?;
+            loop {
+                let mut line = String::new();
+                if output.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                if let Ok(reply) = JsonObject::Parse(&HSTRING::from(line.trim()))
+                    && reply.GetNamedNumber(&HSTRING::from("id")).ok() == Some(id)
+                {
+                    return object(&reply, "result");
+                }
+            }
+        };
+        let result = (|| {
+            request(1.0, r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"batteryhub","version":"1.0"}}}"#)
+                .ok_or(ReadError::Unavailable)?;
+            let account = request(
+                2.0,
+                concat!(r#"{"method":"initialized"}"#, "\n", r#"{"id":2,"method":"account/read","params":{"refreshToken":false}}"#),
+            ).ok_or(ReadError::Unavailable)?;
+            let account = object(&account, "account").ok_or(ReadError::SignedOut)?;
+            if string(&account, "type").as_deref() == Some("apiKey") {
+                return Err(ReadError::SignedOut);
+            }
+            let result = request(3.0, r#"{"id":3,"method":"account/rateLimits/read"}"#).ok_or(ReadError::Unavailable)?;
+            parse_quota(&result).ok_or(ReadError::Unavailable)
+        })();
+        unsafe { RoUninitialize() };
+        let _ = tx.send(result);
+    });
+    let result = match worker {
+        Ok(_) => rx.recv_timeout(Duration::from_secs(20)).unwrap_or(Err(ReadError::Unavailable)),
+        Err(_) => Err(ReadError::Unavailable),
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn object(json: &JsonObject, key: &str) -> Option<JsonObject> {
+    json.GetNamedObject(&HSTRING::from(key)).ok()
+}
+
+fn string(json: &JsonObject, key: &str) -> Option<String> {
+    json.GetNamedString(&HSTRING::from(key)).ok().map(|s| s.to_string())
+}
+
+fn parse_quota(result: &JsonObject) -> Option<Quota> {
+    let snapshot = object(result, "rateLimitsByLimitId")
+        .and_then(|limits| object(&limits, "codex"))
+        .or_else(|| object(result, "rateLimits").filter(|limits| string(limits, "limitId").is_none_or(|id| id == "codex")))?;
+    let mut windows = [None; 2];
+    for window in ["primary", "secondary"].into_iter().filter_map(|key| object(&snapshot, key)) {
+        let num = |key| window.GetNamedNumber(&HSTRING::from(key)).ok();
+        let slot = match num("windowDurationMins") {
+            Some(300.0) => 0,
+            Some(10080.0) => 1,
+            _ => continue,
+        };
+        if let Some(used) = num("usedPercent").filter(|v| (0.0..=100.0).contains(v)) {
+            windows[slot] = Some(Window {
+                remaining: (100.0 - used).round() as u8,
+                resets_at: num("resetsAt").filter(|v| (1.0..=253_402_300_799.0).contains(v)).map(|v| v as u64),
+            });
+        }
+    }
+    let credits = object(&snapshot, "credits").and_then(|value| string(&value, "balance"));
+    Some(Quota { windows, plan: string(&snapshot, "planType"), credits, updated_at: batteryhub::history::now_secs() })
+}
+
+/// Anti-aliased track and active arc coverage for one icon pixel. The halves start at opposite ends.
+pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> (u8, u8) {
+    let mut track = 0;
+    let mut fill = 0;
+    let radius = 0.40;
+    let thickness = 0.09;
+    let gap = 0.11;
+    for sy in [0.125, 0.375, 0.625, 0.875] {
+        for sx in [0.125, 0.375, 0.625, 0.875] {
+            let dx = (x as f32 + sx) / size as f32 - 0.5;
+            let dy = (y as f32 + sy) / size as f32 - 0.5;
+            if (dx.hypot(dy) - radius).abs() <= thickness / 2.0 {
+                let lower = usize::from(dy >= 0.0);
+                let angle = if lower == 0 { (-dy).atan2(-dx) } else { dy.atan2(dx) };
+                if (gap..=PI - gap).contains(&angle) {
+                    track += 1;
+                    if angle - gap < (PI - 2.0 * gap) * f32::from(levels[lower]) / 100.0 {
+                        fill += 1;
+                    }
+                }
+            } else if dx.abs() + dy.abs() <= 0.15 {
+                track += 1;
+            }
+        }
+    }
+    ((track * 255 / 16) as u8, (fill * 255 / 16) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_codex_windows_by_duration_and_converts_used_to_remaining() {
+        let json = JsonObject::Parse(&HSTRING::from(r#"{
+            "rateLimitsByLimitId": {"codex": {
+                "primary": {"windowDurationMins": 10080, "usedPercent": 56},
+                "secondary": {"windowDurationMins": 300, "usedPercent": 84, "resetsAt": 1700000000}
+            }}
+        }"#)).unwrap();
+        let quota = parse_quota(&json).unwrap();
+        assert_eq!(quota.windows.map(|w| w.map(|w| w.remaining)), [Some(16), Some(44)]);
+        assert_eq!(quota.windows[0].unwrap().resets_at, Some(1700000000));
+        assert!(quota.windows[1].unwrap().resets_at.is_none());
+    }
+
+    #[test]
+    fn halves_light_independently() {
+        let fill = |y, levels| ring_pixel(20, y, 40, levels).1;
+        assert_eq!(fill(4, [0, 100]), 0);
+        assert!(fill(35, [0, 100]) > 0);
+        assert!(fill(4, [100, 0]) > 0);
+        assert_eq!(fill(35, [100, 0]), 0);
+    }
+}

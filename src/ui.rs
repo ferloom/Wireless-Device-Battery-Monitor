@@ -188,6 +188,42 @@ pub fn number_icon(text: &str, color: COLORREF, level: i32, size: i32, light: bo
         SelectObject(dc, old);
         let _ = DeleteDC(dc);
 
+        bitmap_icon(size, bmp)
+    }
+}
+
+fn premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let m = |c: u8| (c as u32 * a as u32 / 255) & 0xFF;
+    (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b)
+}
+
+/// Creates a square tray icon from top-down, premultiplied ARGB pixels.
+pub fn pixel_icon(size: i32, pixels: &[u32]) -> Option<HICON> {
+    if size <= 0 || i64::from(size) * i64::from(size) != pixels.len() as i64 {
+        return None;
+    }
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixels.len()).copy_from_slice(pixels);
+        bitmap_icon(size, bmp)
+    }
+}
+
+fn bitmap_icon(size: i32, bmp: HBITMAP) -> Option<HICON> {
+    unsafe {
         let mask = CreateBitmap(size, size, 1, 1, None);
         let info = ICONINFO { fIcon: true.into(), hbmColor: bmp, hbmMask: mask, ..Default::default() };
         let icon = CreateIconIndirect(&info).ok();
@@ -195,11 +231,6 @@ pub fn number_icon(text: &str, color: COLORREF, level: i32, size: i32, light: bo
         let _ = DeleteObject(HGDIOBJ(mask.0));
         icon
     }
-}
-
-fn premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    let m = |c: u8| (c as u32 * a as u32 / 255) & 0xFF;
-    (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b)
 }
 
 // ---- dark / light menus and tooltips --------------------------------------------------------
