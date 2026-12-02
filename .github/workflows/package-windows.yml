@@ -4,8 +4,17 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - .cargo/**
       - .github/workflows/package-windows.yml
+      - Cargo.lock
+      - Cargo.toml
+      - VERSION
       - build-release.ps1
+      - build.rs
+      - installer/**
+      - lang/**
+      - res/**
+      - src/**
 
 permissions:
   contents: read
