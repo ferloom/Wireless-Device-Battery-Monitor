@@ -110,6 +110,7 @@ const TIMER_CARD_AGE: usize = 32;
 const TIMER_CODEX_QUOTA: usize = 33;
 const CODEX_REFRESH_MS: u32 = 5 * 60 * 1000;
 const CODEX_KEY: &str = "\u{0}codex";
+const CODEX_PREFERENCE_KEY: &str = "BatteryHub.CodexQuota";
 const CODEX_HIT: usize = usize::MAX - 1;
 const CODEX_WINDOWS: [&str; 2] = [n_("5-hour quota"), n_("Weekly quota")];
 /// Private memory the widget may keep resident; more is handed back to Windows at once.
@@ -367,6 +368,26 @@ const ID_CONNECTION_ICONS: usize = 216;
 const ID_LEVEL_COLORS: usize = 218;
 /// "PlayStation battery over Bluetooth": off unless chosen (drivers/playstation.rs, #906).
 const ID_PS_BLUETOOTH: usize = 219;
+const ID_CODEX_REFRESH: usize = 220;
+const ID_CODEX_RENAME: usize = 221;
+const ID_CODEX_RESET_NAME: usize = 222;
+const ID_CODEX_CUSTOM_ICON: usize = 223;
+const ID_CODEX_RESET_ICON: usize = 224;
+const ID_CODEX_GLOW: usize = 225;
+const ID_CODEX_HOVER_CARD: usize = 226;
+const ID_CODEX_HOVER_TIP: usize = 227;
+const ID_CODEX_HOVER_OFF: usize = 228;
+const ID_CODEX_CARD_CLICK: usize = 229;
+const ID_CODEX_CLOSE_AWAY: usize = 230;
+const ID_CODEX_CLOSE_CLICK: usize = 231;
+const ID_CODEX_POSITION_MOVE: usize = 232;
+const ID_CODEX_POSITION_LEFT: usize = 233;
+const ID_CODEX_POSITION_RIGHT: usize = 234;
+const ID_CODEX_POSITION_RESET: usize = 235;
+const ID_CODEX_COLOR_TASKBAR: usize = 236;
+const ID_CODEX_COLOR_CUSTOM: usize = 237;
+const ID_CODEX_COLOR_PRESET: usize = 240;
+const ID_CODEX_END: usize = ID_CODEX_COLOR_PRESET + settings::PRESETS.len();
 
 /// Widget positions (registry WidgetLeft): next to the clock, at the left end, right after the
 /// taskbar icons, right before them (centred icons), or where it was put with the mouse.
@@ -517,6 +538,7 @@ struct App {
     polling: bool,
     loaded: bool,
     show_codex: bool,
+    codex_prefs: CodexPreferences,
     codex_reading: bool,
     codex_quota: Option<codex_quota::Quota>,
     codex_error: Option<codex_quota::ReadError>,
@@ -805,6 +827,37 @@ struct DevLook {
     color: settings::IconColor,
     icon: Option<String>,
     buds: settings::BudsStyle,
+}
+
+struct CodexPreferences {
+    color: settings::IconColor,
+    icon: Option<String>,
+    glow: bool,
+    hover: settings::HoverMode,
+    click: bool,
+    dismiss: settings::CardDismiss,
+}
+
+impl Default for CodexPreferences {
+    fn default() -> Self {
+        Self {
+            color: settings::IconColor::Taskbar, icon: None, glow: false, hover: settings::HoverMode::Card,
+            click: true, dismiss: settings::CardDismiss::OutsideClick,
+        }
+    }
+}
+
+impl CodexPreferences {
+    fn read() -> Self {
+        Self {
+            color: settings::icon_color(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+            icon: settings::icon_file(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+            glow: settings::glow(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+            hover: hover_card_mode(settings::hover_mode(SETTINGS_KEY, CODEX_PREFERENCE_KEY)),
+            click: batteryhub::util::reg_get_dword(SETTINGS_KEY, "CodexCardOnClick").unwrap_or(1) != 0,
+            dismiss: settings::card_dismiss(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+        }
+    }
 }
 
 /// One taskbar's widget: what it shows, where its devices are, and how they move. Every taskbar's
@@ -1903,6 +1956,17 @@ struct CodexGrid {
     cell: i32,
 }
 
+fn codex_heatmap_cell(size: i32) -> Mask {
+    let mut mask = Mask { w: size, h: size, a: vec![255; (size * size) as usize] };
+    if size >= 5 {
+        let last = size as usize - 1;
+        for corner in [0, last, last * size as usize, mask.a.len() - 1] {
+            mask.a[corner] = 0;
+        }
+    }
+    mask
+}
+
 impl CodexGrid {
     fn day_at(self, point: POINT) -> Option<usize> {
         let (x, y) = (point.x - self.left, point.y - self.top);
@@ -2759,8 +2823,10 @@ impl App {
                 if it.key == CODEX_KEY {
                     let size = px(28.0).max(1);
                     let pixels = self.codex_icon(size);
-                    let m = Mask { w: size, h: size, a: Vec::new() };
-                    pieces.push(Piece { rgba: Some(pixels), whole: true, ..Piece::new(Some(i), m, fg, 255, 0) });
+                    let glow = self.codex_prefs.glow;
+                    let a = if glow { pixels.iter().map(|p| (p >> 24) as u8).collect() } else { Vec::new() };
+                    let m = Mask { w: size, h: size, a };
+                    pieces.push(Piece { rgba: Some(pixels), whole: true, glow, ..Piece::new(Some(i), m, self.codex_ring_color(), 255, 0) });
                 } else if it.key == REFRESH_KEY {
                     // Refresh started from the menu: a small refresh glyph until it finishes.
                     pieces.push(Piece::new(Some(i), mask("\u{E72C}", bolt, light), fg, 170, 0));
@@ -4761,11 +4827,7 @@ impl App {
             wanted.push(("\u{0}none".into(), "-".into(), normal, -1, tr("BatteryHub: no devices found")));
         }
         if self.show_codex {
-            let tip = CODEX_WINDOWS.into_iter().zip(self.codex_windows()).map(|(label, value)| {
-                let value = value.map_or_else(|| "—".into(), |window| format!("{}%", window.remaining));
-                format!("{}  {value}", tr(label))
-            }).collect::<Vec<_>>().join("\n");
-            wanted.push((CODEX_KEY.into(), String::new(), normal, -1, format!("Codex\n{tip}")));
+            wanted.push((CODEX_KEY.into(), String::new(), normal, -1, self.codex_tooltip()));
         }
         let keep: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
         let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k)).cloned().collect();
@@ -6193,7 +6255,8 @@ impl App {
                 (bx, bw) = (cx - ux0, cw);
             }
             (drawn_y, bh) = (cy, ch);
-            layers = vec![(old.clone(), 1.0 - e, ro), (content.clone(), e, rn)];
+            let blur = |item: &CardContent, radius| if item.key == CODEX_KEY { 0 } else { radius };
+            layers = vec![(old.clone(), 1.0 - e, blur(old, ro)), (content.clone(), e, blur(&content, rn))];
             alpha = 255;
             self.card_anim.drawn = (cx, cw);
         } else {
@@ -6206,7 +6269,8 @@ impl App {
             pos = if a.vertical { POINT { x: a.x + d, y: a.y } } else { POINT { x: a.x, y: a.y + d } };
             size = SIZE { cx: content.w, cy: h };
             (bx, bw) = (0, content.w);
-            layers = vec![(content.clone(), 1.0, (r * scale).round() as i32)];
+            let blur = if content.key == CODEX_KEY { 0 } else { (r * scale).round() as i32 };
+            layers = vec![(content.clone(), 1.0, blur)];
             alpha = (fade * 255.0).round() as u8;
             self.card_anim.drawn = (a.x, content.w);
         }
@@ -6312,7 +6376,11 @@ impl App {
         let x = if vertical { y } else { x };
         let hit = self.view(on).and_then(|v| v.hits.iter().find(|h| x >= h.0 && x < h.1).map(|h| (h.2, h.0, h.1)));
         let under = hit.and_then(|h| self.strip_device(on, h.0));
-        let mode = under.as_ref().map_or(settings::HoverMode::Card, |d| settings::hover_mode(SETTINGS_KEY, &d.key));
+        let mode = if hit.is_some_and(|h| h.0 == CODEX_HIT) {
+            self.codex_prefs.hover
+        } else {
+            under.as_ref().map_or(settings::HoverMode::Card, |d| settings::hover_mode(SETTINGS_KEY, &d.key))
+        };
         let mode = hover_card_mode(mode);
         // "Card on click": passing the mouse over the device must not open the card.
         let card_click = under.as_ref().is_some_and(|d| settings::card_on_click(SETTINGS_KEY, &d.key));
@@ -6385,7 +6453,7 @@ impl App {
             return;
         };
         let (key, on, dismiss) = if i == CODEX_HIT {
-            (CODEX_KEY.into(), true, settings::CardDismiss::OutsideClick)
+            (CODEX_KEY.into(), self.codex_prefs.click, self.codex_prefs.dismiss)
         } else {
             let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
             let on = settings::card_on_click(SETTINGS_KEY, &key);
@@ -6422,7 +6490,11 @@ impl App {
     fn tooltip_on(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
         unsafe {
             ui::set_tooltip_theme(self.tip, !self.light);
-            let text = self.strip_device(strip, i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(&d, self.temperature_unit));
+            let text = if i == CODEX_HIT {
+                self.codex_tooltip()
+            } else {
+                self.strip_device(strip, i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(&d, self.temperature_unit))
+            };
             let mut text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let mut ti = tool_info(self.main, &mut text);
             SendMessageW(self.tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&mut ti as *mut _ as isize)));
@@ -7107,6 +7179,9 @@ impl App {
         }
         self.card_cache.clear();
         self.paint();
+        if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) {
+            self.refresh_open_card(false);
+        }
         self.send_to_dashboards();
     }
 
@@ -7550,9 +7625,25 @@ impl App {
         self.codex_quota.as_ref().map_or([None; 2], |quota| quota.windows)
     }
 
+    fn codex_name(&self) -> &str {
+        self.names.get(CODEX_PREFERENCE_KEY).map_or("Codex", String::as_str)
+    }
+
+    fn codex_tooltip(&self) -> String {
+        let [session, week] = self.codex_windows().map(|value| value.map_or_else(|| "—".into(), |w| format!("{}%", w.remaining)));
+        format!("{}\n{}  {session}\n{}  {week}", self.codex_name(), tr(CODEX_WINDOWS[0]), tr(CODEX_WINDOWS[1]))
+    }
+
+    fn codex_ring_color(&self) -> COLORREF {
+        settings::icon_rgb(self.codex_prefs.color, 0).map_or_else(
+            || if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) },
+            |(r, g, b)| rgb(r, g, b),
+        )
+    }
+
     fn codex_icon(&self, size: i32) -> Vec<u32> {
         let levels = self.codex_windows().map(|value| value.map_or(0, |window| window.remaining));
-        let ink = if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) };
+        let ink = self.codex_ring_color();
         let mut track = Mask { w: size, h: size, a: Vec::with_capacity((size * size) as usize) };
         let mut fill = track.clone();
         for y in 0..size {
@@ -7575,7 +7666,8 @@ impl App {
 
     fn codex_mark(&self, size: i32) -> batteryhub::custom_icon::Sprite {
         let mark = self.codex_marks[usize::from(self.light)].as_deref();
-        if let Some(mark) = mark.and_then(|path| batteryhub::custom_icon::load(path, size as u32)) {
+        let load = |path| batteryhub::custom_icon::load(path, size as u32);
+        if let Some(mark) = self.codex_prefs.icon.as_deref().and_then(load).or_else(|| mark.and_then(load)) {
             return mark;
         }
         let ink = if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) };
@@ -7621,8 +7713,9 @@ impl App {
         let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
         let icon_size = px(30.0).max(1);
         let mark = self.codex_mark(icon_size);
-        let heading = mask("Codex", title, light);
         let title_x = pad + icon_size + px(8.0);
+        let max_name = w - px(69.0) - title_x;
+        let heading = card_age_mask(self.codex_name(), title, light, max_name * 2 / 3).unwrap_or_else(|| mask("Codex", title, light));
         let plan_x = title_x + heading.w + px(6.0);
         let plan = quota.and_then(|q| q.plan.clone()).filter(|p| p != "unknown").and_then(|mut plan| {
             if let Some(initial) = plan.get_mut(..1) {
@@ -7730,9 +7823,7 @@ impl App {
         let cell_size = (step - px(3.0)).max(1);
         let grid = CodexGrid { left: pad, top: y + title.h + px(10.0), step, cell: cell_size };
         self.codex_grid = Some(grid);
-        let mut square = Canvas { w: cell_size, h: cell_size, px: vec![0; (cell_size * cell_size) as usize] };
-        square.round_rect(0, px(3.0).min(cell_size / 2), rgb(255, 255, 255), 255);
-        let cell = Mask { w: cell_size, h: cell_size, a: square.px.into_iter().map(|p| (p >> 24) as u8).collect() };
+        let cell = codex_heatmap_cell(cell_size);
         let heatmap = self.codex_usage.as_ref();
         let max = heatmap.map_or(0, |grid| grid.counts.iter().copied().max().unwrap_or(0));
         let selected = heatmap.map(|grid| self.codex_day.filter(|&i| i <= grid.today).unwrap_or(grid.today));
@@ -7784,6 +7875,7 @@ impl App {
     fn refresh_settings(&mut self) {
         settings::forget_obsolete_merges(SETTINGS_KEY);
         self.light = ui::taskbar_is_light();
+        self.codex_prefs = CodexPreferences::read();
         self.offset = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffset").unwrap_or(0);
         let side = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft").unwrap_or(0);
         self.side = side.min(SIDE_FREE);
@@ -8613,6 +8705,116 @@ unsafe fn show_dpi_menu(owner: HWND) -> bool {
     }
 }
 
+impl App {
+    fn codex_menu_strip(&self) -> HWND {
+        let bar = self.bar_of(self.menu_on);
+        self.codex_strips.iter().find(|entry| entry.0 == bar).or_else(|| self.codex_strips.first()).map_or(HWND::default(), |entry| entry.1)
+    }
+
+    fn append_codex_menu(&self, menu: HMENU, icons: &mut ui::MenuIcons, strip: HWND) -> bool {
+        if !self.show_codex {
+            return false;
+        }
+        unsafe {
+            let Ok(sub) = CreatePopupMenu() else { return false };
+            let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+            let enabled = |on| if on { MF_ENABLED } else { MF_GRAYED };
+            let item = |parent, id, flags, text: &str| {
+                let _ = AppendMenuW(parent, MF_STRING | flags, id, &windows::core::HSTRING::from(text));
+            };
+            let separator = |parent| { let _ = AppendMenuW(parent, MF_SEPARATOR, 0, windows::core::PCWSTR::null()); };
+            let popup = |parent, child: HMENU, text: &str, flags, icon, icons: &mut ui::MenuIcons| {
+                ui::MenuIcons::check_or_icon(child);
+                let position = GetMenuItemCount(Some(parent));
+                item(parent, child.0 as usize, MF_POPUP | flags, text);
+                icons.set(parent, position as u32, true, icon);
+            };
+            let prefs = &self.codex_prefs;
+            for line in self.codex_tooltip().lines().skip(1) {
+                item(sub, 0, MF_GRAYED, line);
+            }
+            separator(sub);
+            for (id, label, flags, icon) in [
+                (ID_CODEX_REFRESH, n_("Refresh Codex quota"), enabled(!self.codex_reading), ui::glyph::REFRESH),
+                (ID_CODEX_QUOTA, n_("Show on the taskbar"), MF_CHECKED, ui::glyph::VIEW),
+                (ID_CODEX_RENAME, n_("Rename device..."), MF_ENABLED, ui::glyph::RENAME),
+                (ID_CODEX_RESET_NAME, n_("Use the device's own name"), enabled(self.names.contains_key(CODEX_PREFERENCE_KEY)), ui::glyph::RESET),
+            ] {
+                item(sub, id, flags, &tr(label));
+                icons.set(sub, id as u32, false, icon);
+            }
+            separator(sub);
+            if let Ok(colors) = CreatePopupMenu() {
+                item(colors, ID_CODEX_COLOR_TASKBAR, check(prefs.color == settings::IconColor::Taskbar), &tr("Taskbar colour"));
+                let custom = settings::icon_rgb(prefs.color, 0).is_some_and(|rgb| !settings::PRESETS.iter().any(|&(_, preset)| preset == rgb));
+                for (i, &(label, (r, g, b))) in settings::PRESETS.iter().enumerate() {
+                    item(colors, ID_CODEX_COLOR_PRESET + i, check(prefs.color == settings::IconColor::Rgb(r, g, b)), &tr(label));
+                }
+                item(colors, ID_CODEX_COLOR_CUSTOM, check(custom), &tr("Custom colour..."));
+                popup(sub, colors, &tr("Icon colour"), MF_ENABLED, ui::glyph::COLOR, icons);
+            }
+            for (id, label, flags, icon) in [
+                (ID_CODEX_CUSTOM_ICON, n_("Custom icon..."), MF_ENABLED, ui::glyph::PICTURE),
+                (ID_CODEX_RESET_ICON, n_("Use the built-in icon"), enabled(prefs.icon.is_some()), ui::glyph::RESET),
+                (ID_CODEX_GLOW, n_("Glowing icon"), check(prefs.glow), ui::glyph::GLOW),
+            ] {
+                item(sub, id, flags, &tr(label));
+                icons.set(sub, id as u32, false, icon);
+            }
+            separator(sub);
+            if let Ok(hover) = CreatePopupMenu() {
+                for (id, label, mode) in [
+                    (ID_CODEX_HOVER_CARD, n_("Card with details"), settings::HoverMode::Card),
+                    (ID_CODEX_HOVER_TIP, n_("Only the name and level (tooltip)"), settings::HoverMode::Tip),
+                    (ID_CODEX_HOVER_OFF, n_("Nothing"), settings::HoverMode::Off),
+                ] {
+                    item(hover, id, check(prefs.hover == mode), &tr(label));
+                }
+                popup(sub, hover, &tr("On hover"), MF_ENABLED, ui::glyph::INFO, icons);
+            }
+            item(sub, ID_CODEX_CARD_CLICK, check(prefs.click), &tr("Card on click"));
+            icons.set(sub, ID_CODEX_CARD_CLICK as u32, false, ui::glyph::TOUCH);
+            if let Ok(close) = CreatePopupMenu() {
+                item(close, ID_CODEX_CLOSE_AWAY, check(prefs.dismiss == settings::CardDismiss::Away), &tr("When the mouse leaves the card"));
+                item(close, ID_CODEX_CLOSE_CLICK, check(prefs.dismiss == settings::CardDismiss::OutsideClick), &tr("When I click elsewhere (like Control Center)"));
+                popup(sub, close, &tr("Close the card"), enabled(prefs.click), ui::glyph::SETTINGS, icons);
+            }
+            if let Ok(position) = CreatePopupMenu() {
+                let visible = !strip.0.is_null();
+                let vertical = visible && self.strip_vertical(strip);
+                let offset = self.layout_of(strip).offset;
+                item(position, ID_CODEX_POSITION_MOVE, enabled(visible && !vertical), &tr("Change position (move it, then click)"));
+                let (back, next) = if vertical { (tr("Move 10 px up"), tr("Move 10 px down")) } else { (tr("Move 10 px left"), tr("Move 10 px right")) };
+                item(position, ID_CODEX_POSITION_LEFT, enabled(visible && (!vertical || offset < POSITION_MAX)), &back);
+                item(position, ID_CODEX_POSITION_RIGHT, enabled(visible && (!vertical || offset > 0)), &next);
+                item(position, ID_CODEX_POSITION_RESET, enabled(visible), &tr("Next to the notification area"));
+                popup(sub, position, &tr("Position on the taskbar"), enabled(visible), ui::glyph::SETTINGS, icons);
+            }
+            let name = self.codex_name();
+            let label = if name == "Codex" { "Codex".into() } else { format!("{name} (Codex)") };
+            popup(menu, sub, &label, MF_ENABLED, ui::glyph::STATISTICS, icons);
+            true
+        }
+    }
+
+    fn step_codex_position(&mut self, strip: HWND, delta: i32) {
+        if self.strip_vertical(strip) {
+            self.change_layout(strip, true, |layout| layout.offset = layout.offset.saturating_add_signed(-delta).min(POSITION_MAX));
+            return;
+        }
+        let bar = self.bar_of(strip);
+        if let Some((left, _, _, _)) = self.widget_rect_on(bar, strip) {
+            let scale = self.view(strip).map_or(1.0, |view| view.scale.max(0.01));
+            let base = (left as f32 / scale).round() as i32;
+            self.change_layout(strip, true, |layout| {
+                layout.side = SIDE_FREE;
+                layout.free_x = (base + delta).max(0);
+                layout.dock = 0;
+            });
+        }
+    }
+}
+
 unsafe fn show_menu(from: Option<HWND>) {
     unsafe {
         // One menu at a time. While it is up, `MENU_OPEN` also keeps the widget from popping out
@@ -8651,7 +8853,11 @@ unsafe fn show_menu(from: Option<HWND>) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             // One submenu per device: dashboard, history, statistics, rename and its warnings.
             settings::append_device_menus(menu, &devices, &off, SETTINGS_KEY, &renamed, &hidden, vertical, units, &mut icons);
-            if !devices.is_empty() {
+            let (has_codex, codex_strip) = with_app(|a| {
+                let strip = a.codex_menu_strip();
+                (a.append_codex_menu(menu, &mut icons, strip), strip)
+            }).unwrap_or_default();
+            if !devices.is_empty() || has_codex {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
             let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH_DEVICES, &windows::core::HSTRING::from(tr("Refresh devices")));
@@ -9170,6 +9376,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                         a.set_codex_enabled(enabled);
                     });
                 }
+                id if (ID_CODEX_REFRESH..ID_CODEX_END).contains(&id) => codex_menu_action(main, codex_strip, id),
                 ID_GPU_TEMPERATURE => {
                     with_app(|a| a.set_look(target, None, |l| l.sources.gpu_temp = !l.sources.gpu_temp));
                 }
@@ -9444,6 +9651,98 @@ fn reset_icon(key: &str) {
         a.card_cache.clear();
         a.paint();
     });
+}
+
+fn codex_menu_action(main: HWND, strip: HWND, id: usize) {
+    use settings::{CardDismiss, HoverMode, IconColor};
+    let key = CODEX_PREFERENCE_KEY;
+    let changed = match id {
+        ID_CODEX_REFRESH => {
+            with_app(|a| a.start_codex_read());
+            return;
+        }
+        ID_CODEX_RENAME => {
+            if let Some(name) = with_app(|a| a.codex_name().to_owned()) {
+                let status = DeviceStatus { name, key: key.into(), ..Default::default() };
+                batteryhub::rename::open(&status, "Codex");
+            }
+            return;
+        }
+        ID_CODEX_RESET_NAME => {
+            if settings::set_name(SETTINGS_KEY, key, None) {
+                with_app(|a| a.reload_names());
+            }
+            return;
+        }
+        ID_CODEX_CUSTOM_ICON => {
+            let Some(path) = (unsafe { choose_icon(main) }) else { return };
+            batteryhub::custom_icon::forget(&path);
+            if batteryhub::custom_icon::load(&path, 64).is_none() {
+                message(main, &tr("The file could not be read as an image."), MB_ICONWARNING);
+                return;
+            }
+            let previous = settings::icon_file(SETTINGS_KEY, key);
+            let saved = settings::set_icon_file(SETTINGS_KEY, key, &path);
+            if saved && let Some(previous) = previous.filter(|old| *old != path) {
+                batteryhub::custom_icon::forget(&previous);
+            }
+            saved
+        }
+        ID_CODEX_RESET_ICON => {
+            let previous = settings::icon_file(SETTINGS_KEY, key);
+            let saved = settings::clear_icon_file(SETTINGS_KEY, key);
+            if saved && let Some(previous) = previous {
+                batteryhub::custom_icon::forget(&previous);
+            }
+            saved
+        }
+        ID_CODEX_GLOW => settings::set_glow(SETTINGS_KEY, key, !settings::glow(SETTINGS_KEY, key)),
+        ID_CODEX_HOVER_CARD => settings::set_hover_mode(SETTINGS_KEY, key, HoverMode::Card),
+        ID_CODEX_HOVER_TIP => settings::set_hover_mode(SETTINGS_KEY, key, HoverMode::Tip),
+        ID_CODEX_HOVER_OFF => settings::set_hover_mode(SETTINGS_KEY, key, HoverMode::Off),
+        ID_CODEX_CARD_CLICK => {
+            let on = with_app(|a| a.codex_prefs.click).unwrap_or(true);
+            save_dword("CodexCardOnClick", u32::from(!on));
+            true
+        }
+        ID_CODEX_CLOSE_AWAY => settings::set_card_dismiss(SETTINGS_KEY, key, CardDismiss::Away),
+        ID_CODEX_CLOSE_CLICK => settings::set_card_dismiss(SETTINGS_KEY, key, CardDismiss::OutsideClick),
+        ID_CODEX_POSITION_MOVE..=ID_CODEX_POSITION_RESET => {
+            with_app(|a| {
+                if !a.is_codex(strip) { return }
+                match id {
+                    ID_CODEX_POSITION_MOVE => a.begin_move(strip),
+                    ID_CODEX_POSITION_LEFT => a.step_codex_position(strip, -10),
+                    ID_CODEX_POSITION_RIGHT => a.step_codex_position(strip, 10),
+                    _ => a.change_layout(strip, true, |layout| {
+                        layout.side = SIDE_RIGHT;
+                        layout.offset = 0;
+                        layout.free_x = 0;
+                        layout.dock = 0;
+                    }),
+                }
+            });
+            return;
+        }
+        ID_CODEX_COLOR_TASKBAR => settings::set_icon_color(SETTINGS_KEY, key, IconColor::Taskbar),
+        ID_CODEX_COLOR_CUSTOM => {
+            let current = settings::icon_rgb(settings::icon_color(SETTINGS_KEY, key), 0);
+            let Some((r, g, b)) = (unsafe { choose_color(main, current) }) else { return };
+            settings::set_icon_color(SETTINGS_KEY, key, IconColor::Rgb(r, g, b))
+        }
+        ID_CODEX_COLOR_PRESET..ID_CODEX_END => {
+            let (r, g, b) = settings::PRESETS[id - ID_CODEX_COLOR_PRESET].1;
+            settings::set_icon_color(SETTINGS_KEY, key, IconColor::Rgb(r, g, b))
+        }
+        _ => false,
+    };
+    if changed {
+        with_app(|a| {
+            a.codex_prefs = CodexPreferences::read();
+            a.hide_tip();
+            a.paint();
+        });
+    }
 }
 
 fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[DeviceStatus]) {
@@ -10873,6 +11172,14 @@ mod tests {
         assert_eq!(grid.day_at(POINT { x: 35, y: 149 }), Some(9));
         assert_eq!(grid.day_at(POINT { x: 32, y: 149 }), None);
         assert_eq!(grid.day_at(POINT { x: 35, y: 119 }), None);
+    }
+
+    #[test]
+    fn codex_heatmap_cells_use_only_solid_pixels() {
+        let cell = codex_heatmap_cell(11);
+        assert_eq!([cell.a[0], cell.a[10], cell.a[110], cell.a[120]], [0; 4]);
+        assert!(cell.a[1..10].iter().all(|&alpha| alpha == 255));
+        assert_eq!(cell.a.iter().filter(|&&alpha| alpha == 255).count(), 117);
     }
 
     #[test]

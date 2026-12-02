@@ -143,6 +143,7 @@ Last updated {time} = Zuletzt aktualisiert {time}
 Reading Codex quota… = Codex-Kontingent wird abgerufen…
 Resets at {time} = Wird um {time} zurückgesetzt
 Show Codex quota = Codex-Kontingent anzeigen
+Refresh Codex quota = Codex-Kontingent aktualisieren
 Sign in to Codex with ChatGPT. = Melden Sie sich mit ChatGPT bei Codex an.
 Weekly quota = Wochenkontingent
 ~{rate}% per workday = Ca. {rate} % pro Arbeitstag

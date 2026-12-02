@@ -136,6 +136,7 @@ Show as notification-area icons (Windows arranges them) = 顯示為通知區域�
 Show connection icons = 顯示連線圖示
 Show CPU, GPU and RAM = 顯示 CPU、GPU 和 RAM
 Show Codex quota = 顯示 Codex 額度
+Refresh Codex quota = 重新整理 Codex 額度
 5-hour quota = 5 小時額度
 Weekly quota = 每週額度
 ~{rate}% per workday = 約 {rate}%／工作日

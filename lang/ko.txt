@@ -143,6 +143,7 @@ Last updated {time} = 마지막 업데이트 {time}
 Reading Codex quota… = Codex 한도를 확인하는 중…
 Resets at {time} = {time}에 초기화
 Show Codex quota = Codex 한도 표시
+Refresh Codex quota = Codex 한도 새로 고침
 Sign in to Codex with ChatGPT. = ChatGPT 계정으로 Codex에 로그인하세요.
 Weekly quota = 주간 한도
 ~{rate}% per workday = 근무일당 약 {rate}%

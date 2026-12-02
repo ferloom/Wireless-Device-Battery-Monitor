@@ -143,6 +143,7 @@ Last updated {time} = Ostatnia aktualizacja: {time}
 Reading Codex quota… = Pobieranie limitu Codex…
 Resets at {time} = Reset o {time}
 Show Codex quota = Pokaż limit Codex
+Refresh Codex quota = Odśwież limit Codex
 Sign in to Codex with ChatGPT. = Zaloguj się do Codex za pomocą konta ChatGPT.
 Weekly quota = Limit tygodniowy
 ~{rate}% per workday = Około {rate}% na dzień roboczy

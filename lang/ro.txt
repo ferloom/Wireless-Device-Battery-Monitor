@@ -348,6 +348,7 @@ Last updated {time} = Ultima actualizare la {time}
 Reading Codex quota… = Se citește cota Codex…
 Resets at {time} = Se resetează la {time}
 Show Codex quota = Afișează cota Codex
+Refresh Codex quota = Actualizează cota Codex
 Sign in to Codex with ChatGPT. = Conectați-vă la Codex cu contul ChatGPT.
 Weekly quota = Cotă săptămânală
 ~{rate}% per workday = Aproximativ {rate}% pe zi lucrătoare

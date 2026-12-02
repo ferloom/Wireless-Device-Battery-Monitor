@@ -143,6 +143,7 @@ Last updated {time} = อัปเดตล่าสุด {time}
 Reading Codex quota… = กำลังอ่านโควตา Codex…
 Resets at {time} = รีเซ็ตเวลา {time}
 Show Codex quota = แสดงโควตา Codex
+Refresh Codex quota = อัปเดตโควตา Codex
 Sign in to Codex with ChatGPT. = ลงชื่อเข้าใช้ Codex ด้วยบัญชี ChatGPT
 Weekly quota = โควตารายสัปดาห์
 ~{rate}% per workday = ประมาณ {rate}% ต่อวันทำงาน

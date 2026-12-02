@@ -142,6 +142,7 @@ Last updated {time} = সর্বশেষ হালনাগাদ {time}
 Reading Codex quota… = Codex কোটা পড়া হচ্ছে…
 Resets at {time} = {time}-এ রিসেট হবে
 Show Codex quota = Codex কোটা দেখান
+Refresh Codex quota = Codex কোটা হালনাগাদ করুন
 Sign in to Codex with ChatGPT. = ChatGPT দিয়ে Codex-এ সাইন ইন করুন।
 Weekly quota = সাপ্তাহিক কোটা
 ~{rate}% per workday = প্রতি কর্মদিবসে প্রায় {rate}%

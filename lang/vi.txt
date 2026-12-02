@@ -143,6 +143,7 @@ Last updated {time} = Cập nhật lần cuối lúc {time}
 Reading Codex quota… = Đang đọc hạn mức Codex…
 Resets at {time} = Đặt lại lúc {time}
 Show Codex quota = Hiển thị hạn mức Codex
+Refresh Codex quota = Làm mới hạn mức Codex
 Sign in to Codex with ChatGPT. = Đăng nhập vào Codex bằng tài khoản ChatGPT.
 Weekly quota = Hạn mức hằng tuần
 ~{rate}% per workday = Khoảng {rate}% mỗi ngày làm việc

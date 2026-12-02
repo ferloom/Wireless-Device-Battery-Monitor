@@ -143,6 +143,7 @@ Last updated {time} = Son güncelleme: {time}
 Reading Codex quota… = Codex kotası okunuyor…
 Resets at {time} = {time} zamanında sıfırlanır
 Show Codex quota = Codex kotasını göster
+Refresh Codex quota = Codex kotasını yenile
 Sign in to Codex with ChatGPT. = ChatGPT hesabınızla Codex’te oturum açın.
 Weekly quota = Haftalık kota
 ~{rate}% per workday = İş günü başına yaklaşık %{rate}

@@ -143,6 +143,7 @@ Last updated {time} = Utolsó frissítés: {time}
 Reading Codex quota… = A Codex-keret lekérése…
 Resets at {time} = Visszaállítás ideje: {time}
 Show Codex quota = Codex-keret megjelenítése
+Refresh Codex quota = Codex-keret frissítése
 Sign in to Codex with ChatGPT. = Jelentkezzen be a Codexbe a ChatGPT-fiókjával.
 Weekly quota = Heti keret
 ~{rate}% per workday = Munkanaponként kb. {rate}%

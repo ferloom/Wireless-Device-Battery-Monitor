@@ -137,6 +137,7 @@ Show as notification-area icons (Windows arranges them) = Show as notification-a
 Show connection icons = Show connection icons
 Show CPU, GPU and RAM = Show CPU, GPU and RAM
 Show Codex quota = Show Codex quota
+Refresh Codex quota = Refresh Codex quota
 5-hour quota = 5-hour quota
 Weekly quota = Weekly quota
 ~{rate}% per workday = ~{rate}% per workday

@@ -143,6 +143,7 @@ Last updated {time} = Senast uppdaterad {time}
 Reading Codex quota… = Hämtar Codex-kvoten…
 Resets at {time} = Återställs {time}
 Show Codex quota = Visa Codex-kvot
+Refresh Codex quota = Uppdatera Codex-kvoten
 Sign in to Codex with ChatGPT. = Logga in i Codex med ditt ChatGPT-konto.
 Weekly quota = Veckokvot
 ~{rate}% per workday = Cirka {rate} % per arbetsdag
