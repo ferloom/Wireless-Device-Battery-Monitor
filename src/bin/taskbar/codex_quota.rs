@@ -210,26 +210,36 @@ fn parse_quota(result: &JsonObject) -> Option<Quota> {
 }
 
 /// Anti-aliased track and active arc coverage for one icon pixel.
-/// Both arcs start on the left. The session arc has a shorter full sweep than the weekly arc.
+/// Both arcs start on the left, with their two separators above the center of the ring.
 pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> ([u8; 2], [u8; 2]) {
     let mut track = [0; 2];
     let mut fill = [0; 2];
     let radius = 0.40;
     let thickness = 0.09;
-    const START: f32 = 8.0 * PI / 180.0;
-    const END: [f32; 2] = [152.0 * PI / 180.0, 172.0 * PI / 180.0];
+    const SPLIT: f32 = 25.0 * PI / 180.0;
+    const HALF_SEPARATOR: f32 = 7.5 * PI / 180.0;
+    const UPPER_RIGHT: f32 = SPLIT + HALF_SEPARATOR;
+    const UPPER_LEFT: f32 = PI - UPPER_RIGHT;
+    const LOWER_LEFT: f32 = PI - SPLIT + HALF_SEPARATOR;
+    const SWEEP: [f32; 2] = [PI - 2.0 * UPPER_RIGHT, PI + 2.0 * (SPLIT - HALF_SEPARATOR)];
     for sy in [0.125, 0.375, 0.625, 0.875] {
         for sx in [0.125, 0.375, 0.625, 0.875] {
             let dx = (x as f32 + sx) / size as f32 - 0.5;
             let dy = (y as f32 + sy) / size as f32 - 0.5;
             if (dx.hypot(dy) - radius).abs() <= thickness / 2.0 {
-                let lower = usize::from(dy >= 0.0);
-                let angle = dy.abs().atan2(-dx);
-                if (START..END[lower]).contains(&angle) {
-                    track[lower] += 1;
-                    if angle - START < (END[lower] - START) * f32::from(levels[lower]) / 100.0 {
-                        fill[lower] += 1;
+                let angle = (-dy).atan2(dx);
+                let (half, distance) = if (UPPER_RIGHT..=UPPER_LEFT).contains(&angle) {
+                    (0, UPPER_LEFT - angle)
+                } else {
+                    let distance = (angle - LOWER_LEFT).rem_euclid(2.0 * PI);
+                    if distance > SWEEP[1] {
+                        continue;
                     }
+                    (1, distance)
+                };
+                track[half] += 1;
+                if levels[half] == 100 || distance < SWEEP[half] * f32::from(levels[half]) / 100.0 {
+                    fill[half] += 1;
                 }
             }
         }
@@ -281,12 +291,26 @@ mod tests {
     }
 
     #[test]
-    fn the_five_hour_arc_ends_sooner_than_the_weekly_arc() {
-        let (upper_track, _) = ring_pixel(34, 14, 40, [100, 100]);
-        let (lower_track, lower_fill) = ring_pixel(34, 25, 40, [100, 100]);
-        assert_eq!(upper_track[0], 0);
+    fn the_raised_boundaries_leave_more_of_the_ring_for_the_weekly_arc() {
+        let full = [100, 100];
+        let (upper_track, upper_fill) = ring_pixel(32, 10, 40, full);
+        assert!(upper_track[0] > 0);
+        assert_eq!(upper_fill[0], upper_track[0]);
+
+        let (lower_track, lower_fill) = ring_pixel(35, 16, 40, full);
+        assert_eq!(lower_track[0], 0);
         assert!(lower_track[1] > 0);
         assert_eq!(lower_fill[1], lower_track[1]);
+    }
+
+    #[test]
+    fn equally_sized_separators_sit_above_both_sides() {
+        for x in [5, 34] {
+            assert_eq!(ring_pixel(x, 13, 40, [100, 100]).0, [0, 0]);
+            let (track, fill) = ring_pixel(x, 19, 40, [100, 100]);
+            assert!(track[1] > 0);
+            assert_eq!(fill, track);
+        }
     }
 
     #[test]
