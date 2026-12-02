@@ -9,6 +9,8 @@
 mod tray_space;
 #[path = "taskbar/codex_quota.rs"]
 mod codex_quota;
+#[path = "taskbar/codex_usage.rs"]
+mod codex_usage;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -71,6 +73,7 @@ const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 /// A background DPI write (switch a stage, or change its value) finished.
 const WM_DPI_DONE: u32 = WM_APP + 33;
 const WM_CODEX_QUOTA: u32 = WM_APP + 34;
+const WM_CODEX_USAGE: u32 = WM_APP + 35;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;
@@ -109,6 +112,8 @@ const CODEX_REFRESH_MS: u32 = 5 * 60 * 1000;
 const CODEX_KEY: &str = "\u{0}codex";
 const CODEX_HIT: usize = usize::MAX - 1;
 const CODEX_WINDOWS: [&str; 2] = [n_("5-hour quota"), n_("Weekly quota")];
+const CODEX_GRID_Y: f32 = 195.0;
+const CODEX_CARD_PAD: f32 = 16.0;
 /// Private memory the widget may keep resident; more is handed back to Windows at once.
 const KEEP_RESIDENT: usize = 700 * 1024;
 const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
@@ -517,6 +522,11 @@ struct App {
     codex_reading: bool,
     codex_quota: Option<codex_quota::Quota>,
     codex_error: Option<codex_quota::ReadError>,
+    codex_marks: [Option<String>; 2],
+    codex_usage_cache: codex_usage::Cache,
+    codex_usage_pending: bool,
+    codex_usage: Option<codex_usage::Heatmap>,
+    codex_day: Option<usize>,
     /// A refresh started from the menu: show the ↻ indicator until it finishes.
     manual: bool,
     /// "Refresh devices": forget every known device (no grace period) on the next result.
@@ -723,8 +733,9 @@ struct App {
     digit_values: HashMap<String, i32>,
     /// The sensors' widgets, one per taskbar that shows them: (taskbar, popup).
     sensor_strips: Vec<(HWND, HWND)>,
-    /// Their places (registry key -> layout), read once.
-    sensor_lays: RefCell<HashMap<String, Layout>>,
+    /// The Codex widgets use their own windows and saved placements.
+    codex_strips: Vec<(HWND, HWND)>,
+    aux_lays: RefCell<HashMap<String, Layout>>,
     /// Devices no shown widget has: left out of the strip's list altogether.
     pool_hidden: HashSet<String>,
     app_icon: Option<HICON>,
@@ -2242,8 +2253,8 @@ impl App {
         }
         // Every copy on another monitor: rendered for its own taskbar.
         let copies: Vec<(HWND, HWND)> = self.mirrors.iter().chain(self.parked.iter()).copied().collect();
-        let sensors = self.sensor_strips.clone();
-        self.views.retain(|k, _| copies.iter().chain(sensors.iter()).any(|c| c.1.0 as isize == *k));
+        let auxiliary: Vec<_> = self.aux_strips().collect();
+        self.views.retain(|k, _| copies.iter().chain(&auxiliary).any(|c| c.1.0 as isize == *k));
         let mut grown = Vec::new();
         for (bar, strip) in copies {
             let key = strip.0 as isize;
@@ -2278,6 +2289,7 @@ impl App {
             }
         }
         self.paint_sensors();
+        self.paint_codex();
         self.sync_slide_timer();
         self.sync_charge_timer();
         self.prune_ring_charge();
@@ -2297,7 +2309,7 @@ impl App {
         }
         // A devices' widget that changed size moves the sensors' one beside it at once.
         if (resized || !grown.is_empty()) && self.drag.is_none() {
-            for (bar, strip) in self.sensor_strips.clone() {
+            for (bar, strip) in auxiliary {
                 self.place_widget(bar, strip);
             }
         }
@@ -2309,9 +2321,6 @@ impl App {
         let mut list: Vec<Item> = items.iter().filter(|it| it.dev.is_none() || !hidden.contains(&it.key)).cloned().collect();
         if self.loaded && !self.hide_empty && list.iter().all(|it| it.dev.is_none() && it.key != NONE_KEY) {
             list.insert(0, Item { key: NONE_KEY.into(), dev: None, vis: None, f: 1.0, p: 1.0 });
-        }
-        if self.show_codex {
-            list.push(Item { key: CODEX_KEY.into(), dev: None, vis: Some(CODEX_HIT), f: 1.0, p: 1.0 });
         }
         list
     }
@@ -2371,6 +2380,26 @@ impl App {
         self.sync_ring_charge_timer();
     }
 
+    fn paint_codex(&mut self) {
+        let items = [Item { key: CODEX_KEY.into(), dev: None, vis: Some(CODEX_HIT), f: 1.0, p: 1.0 }];
+        for (bar, strip) in self.codex_strips.clone() {
+            let key = strip.0 as isize;
+            let mut view = self.views.remove(&key).unwrap_or_default();
+            let before = view.size;
+            let mut target = self.bar_target(bar);
+            target.shift_y = self.layout_of(strip).offset_y as f32;
+            let look = self.look_for_bar(bar);
+            self.with_look(&look, |a| a.render(&mut view, &items, target, strip));
+            let resized = before != view.size;
+            self.views.insert(key, view);
+            if resized {
+                self.place_widget(bar, strip);
+            } else if !self.popping(strip) {
+                self.push(strip);
+            }
+        }
+    }
+
     /// Some sensor is appearing or leaving.
     fn appearing(&self) -> bool {
         self.views.values().any(|v| !v.presence.is_empty())
@@ -2412,43 +2441,58 @@ impl App {
                 bars.push(self.taskbar);
             }
             bars.extend(self.mirrors.iter().map(|m| m.0));
-            // One turned off stays until its sensors have popped out.
-            bars.retain(|&b| {
-                self.look_for_bar(b).sources.any() || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
-            });
         }
+        let codex_bars = if self.show_codex { bars.clone() } else { Vec::new() };
+        // A sensor strip stays until its last sensor has popped out.
+        bars.retain(|&b| {
+            self.look_for_bar(b).sources.any() || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
+        });
+        let sensors = std::mem::take(&mut self.sensor_strips);
+        let codex = std::mem::take(&mut self.codex_strips);
+        let (sensors, sensors_added) = self.sync_aux_strips(sensors, &bars);
+        let (codex, codex_added) = self.sync_aux_strips(codex, &codex_bars);
+        self.sensor_strips = sensors;
+        self.codex_strips = codex;
+        self.sync_sensor_thread();
+        if sensors_added {
+            self.paint_sensors();
+        }
+        if codex_added {
+            self.paint_codex();
+        }
+        for (bar, strip) in self.aux_strips().collect::<Vec<_>>() {
+            self.place_widget(bar, strip);
+        }
+    }
+
+    fn sync_aux_strips(&mut self, previous: Vec<(HWND, HWND)>, bars: &[HWND]) -> (Vec<(HWND, HWND)>, bool) {
         // On the main taskbar a child of it, like the devices' widget: it goes behind a game with
         // the taskbar and comes back with it. As a window of its own it flashed over the game and
         // stayed away when the taskbar came up. A segmented taskbar would cut a child off. On the
         // others only while they hide themselves, like the devices' copies there.
         let (taskbar, popup, hides) = (self.taskbar, self.strip_popup, taskbar_autohides());
         let child = |bar: HWND| (if bar == taskbar { !popup } else { hides }) && !segmented(bar);
-        for (bar, strip) in std::mem::take(&mut self.sensor_strips) {
+        let mut strips = Vec::new();
+        for (bar, strip) in previous {
             if bars.contains(&bar) && (strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar))) {
-                self.sensor_strips.push((bar, strip));
+                strips.push((bar, strip));
             } else {
-                self.drop_sensor_strip(strip);
+                self.drop_aux_strip(strip);
             }
         }
         let mut added = false;
-        for bar in bars {
-            if !self.sensor_strips.iter().any(|m| m.0 == bar)
+        for &bar in bars {
+            if !strips.iter().any(|m| m.0 == bar)
                 && let Some(strip) = (if child(bar) { create_strip(bar) } else { create_copy(bar) })
             {
-                self.sensor_strips.push((bar, strip));
+                strips.push((bar, strip));
                 added = true;
             }
         }
-        self.sync_sensor_thread();
-        if added {
-            self.paint_sensors();
-        }
-        for (bar, strip) in self.sensor_strips.clone() {
-            self.place_widget(bar, strip);
-        }
+        (strips, added)
     }
 
-    fn drop_sensor_strip(&mut self, strip: HWND) {
+    fn drop_aux_strip(&mut self, strip: HWND) {
         if self.tip_on == strip || self.card_pinned.as_ref().is_some_and(|p| p.1 == strip) {
             self.hide_tip();
         }
@@ -2675,7 +2719,7 @@ impl App {
         for (i, it) in items.iter().enumerate() {
             let Some(d) = &it.dev else {
                 if it.key == CODEX_KEY {
-                    let size = px(21.0).max(1);
+                    let size = px(28.0).max(1);
                     let pixels = self.codex_icon(size);
                     let m = Mask { w: size, h: size, a: Vec::new() };
                     pieces.push(Piece { rgba: Some(pixels), whole: true, ..Piece::new(Some(i), m, fg, 255, 0) });
@@ -3426,7 +3470,7 @@ impl App {
     fn pop_changed(&mut self, strip: HWND) {
         let bar = self.bar_of(strip);
         let widgets: Vec<(HWND, HWND)> =
-            std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied()).collect();
+            std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().copied()).chain(self.aux_strips()).collect();
         for (b, w) in widgets {
             if (self.mirroring || b == bar) && !w.0.is_null() && unsafe { IsWindowVisible(w).as_bool() } {
                 self.start_pop(w, false);
@@ -3457,19 +3501,36 @@ impl App {
         self.sensor_strips.iter().any(|m| m.1 == strip)
     }
 
+    fn is_codex(&self, strip: HWND) -> bool {
+        self.codex_strips.iter().any(|m| m.1 == strip)
+    }
+
+    fn aux_strips(&self) -> impl Iterator<Item = (HWND, HWND)> + '_ {
+        self.sensor_strips.iter().chain(&self.codex_strips).copied()
+    }
+
+    fn is_aux_strip(&self, strip: HWND) -> bool {
+        self.aux_strips().any(|m| m.1 == strip)
+    }
+
     /// Registry key of the place of the sensors' widget on `bar`.
-    fn sensor_key(&self, bar: HWND) -> String {
-        if self.own_bar(bar) { format!("{}\\Sensors", widget_key(bar)) } else { format!("{SETTINGS_KEY}\\Sensors") }
+    fn aux_layout_key(&self, bar: HWND, codex: bool) -> String {
+        let name = if codex { "Codex" } else { "Sensors" };
+        if self.own_bar(bar) { format!("{}\\{name}", widget_key(bar)) } else { format!("{SETTINGS_KEY}\\{name}") }
     }
 
     /// Place and order of the sensors' widget on `bar` (next to the clock until moved).
     fn sensor_layout(&self, bar: HWND) -> Layout {
-        let key = self.sensor_key(bar);
-        if let Some(lay) = self.sensor_lays.borrow().get(&key) {
+        self.aux_layout(bar, false)
+    }
+
+    fn aux_layout(&self, bar: HWND, codex: bool) -> Layout {
+        let key = self.aux_layout_key(bar, codex);
+        if let Some(lay) = self.aux_lays.borrow().get(&key) {
             return lay.clone();
         }
         let lay = load_layout_at(&key, &self.main_look()).unwrap_or_default();
-        self.sensor_lays.borrow_mut().insert(key, lay.clone());
+        self.aux_lays.borrow_mut().insert(key, lay.clone());
         lay
     }
 
@@ -3480,8 +3541,8 @@ impl App {
 
     /// Place and order of the widget in `strip`.
     fn layout_of(&self, strip: HWND) -> Layout {
-        if self.is_sensor(strip) {
-            return self.sensor_layout(self.bar_of(strip));
+        if self.is_aux_strip(strip) {
+            return self.aux_layout(self.bar_of(strip), self.is_codex(strip));
         }
         if self.own_layout(strip)
             && let Some(lay) = self.view(strip).and_then(|v| v.lay.clone())
@@ -3496,7 +3557,7 @@ impl App {
 
     /// Taskbar of `strip` (the main one for the main strip or an unknown window).
     fn bar_of(&self, strip: HWND) -> HWND {
-        self.mirrors.iter().chain(self.parked.iter()).chain(self.sensor_strips.iter()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
+        self.mirrors.iter().chain(&self.parked).copied().chain(self.aux_strips()).find(|m| m.1 == strip).map_or(self.taskbar, |m| m.0)
     }
 
     /// Changes the place and order of the widget in `strip` (every widget's while they mirror the
@@ -3505,14 +3566,14 @@ impl App {
         let before = self.layout_of(strip);
         let mut lay = before.clone();
         f(&mut lay);
-        if self.is_sensor(strip) {
-            let key = self.sensor_key(self.bar_of(strip));
+        if self.is_aux_strip(strip) {
+            let key = self.aux_layout_key(self.bar_of(strip), self.is_codex(strip));
             if save {
                 save_layout(&key, &lay);
                 settings::set_order(&key, &lay.order);
             }
             let reorder = lay.order != before.order;
-            self.sensor_lays.borrow_mut().insert(key, lay.clone());
+            self.aux_lays.borrow_mut().insert(key, lay.clone());
             if let Some(v) = self.view_mut(strip) {
                 v.reordered |= reorder;
             }
@@ -3617,7 +3678,7 @@ impl App {
         let mut now = self.layout_of(strip);
         let bar = self.bar_of(strip);
         if keep
-            && self.is_sensor(strip)
+            && self.is_aux_strip(strip)
             && let Some((from, _, to, _)) = self.device_widget_on(bar)
         {
             let mut r = RECT::default();
@@ -3681,15 +3742,22 @@ impl App {
     /// sensors' widget clear of the devices' one (beside it, away from the end it is placed from).
     #[allow(clippy::too_many_arguments)]
     fn spot_left(&self, strip: HWND, bar: HWND, br: RECT, right: i32, w: i32, s: f32, lay: &Layout) -> Option<i32> {
-        let left = self.widget_left(bar, br, right, w, s, lay)?;
-        if self.is_sensor(strip)
-            && let Some((from, _, to, _)) = self.device_widget_on(bar)
-        {
+        let mut left = self.widget_left(bar, br, right, w, s, lay)?;
+        if self.is_aux_strip(strip) {
             let mut end = POINT { x: right, y: br.top };
             unsafe {
                 let _ = ScreenToClient(bar, &mut end);
             }
-            return Some(clear_of_devices(left, w, (from, to), (4.0 * s) as i32, lay, end.x));
+            let gap = (4.0 * s) as i32;
+            if let Some((from, _, to, _)) = self.device_widget_on(bar) {
+                left = clear_of_devices(left, w, (from, to), gap, lay, end.x);
+            }
+            if self.is_codex(strip)
+                && let Some((_, sensor)) = self.sensor_strips.iter().find(|m| m.0 == bar)
+                && let Some((from, _, to, _)) = self.widget_rect_on(bar, *sensor)
+            {
+                left = clear_of_devices(left, w, (from, to), gap, &Layout { dock: 0, ..lay.clone() }, end.x);
+            }
         }
         Some(left)
     }
@@ -3884,7 +3952,7 @@ impl App {
                     break;
                 }
                 after = Some(h);
-                if h != self.strip && !self.is_sensor(h) && is_our_strip(h) {
+                if h != self.strip && !self.is_aux_strip(h) && is_our_strip(h) {
                     dbg_log(&format!("removing orphaned strip {h:?}"));
                     let _ = DestroyWindow(h);
                 }
@@ -3971,7 +4039,7 @@ impl App {
     /// Every widget leaves an auto-hiding taskbar's screen edge to the taskbar.
     fn keep_reveal_edges(&self) {
         let hides = taskbar_autohides();
-        for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.parked).chain(&self.sensor_strips) {
+        for (bar, strip) in std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.parked).copied()).chain(self.aux_strips()) {
             if !strip.0.is_null() {
                 keep_reveal_edge(bar, strip, hides);
             }
@@ -4079,7 +4147,7 @@ impl App {
             }
         }
         // Drop copies whose taskbar is gone or no longer wanted.
-        let sensors = self.sensor_strips.clone();
+        let auxiliary: Vec<_> = self.aux_strips().collect();
         let all_bars = secondary_taskbars();
         // A taskbar that hides itself moves its children with its animation; a popup over it came up
         // late and lingered (#901, PR #902).
@@ -4158,8 +4226,8 @@ impl App {
                     if h != self.strip
                         && !self.mirrors.iter().any(|m| m.1 == h)
                         && !self.parked.iter().any(|m| m.1 == h)
-                        && !sensors.iter().any(|m| m.1 == h)
-                        && !self.sensor_strips.iter().any(|m| m.1 == h)
+                        && !auxiliary.iter().any(|m| m.1 == h)
+                        && !self.is_aux_strip(h)
                         && !self.popping(h)
                         && is_our_strip(h)
                     {
@@ -4245,8 +4313,10 @@ impl App {
     }
 
     fn drop_mirrors(&mut self) {
-        for (_, strip) in std::mem::take(&mut self.sensor_strips) {
-            self.drop_sensor_strip(strip);
+        let mut auxiliary = std::mem::take(&mut self.sensor_strips);
+        auxiliary.append(&mut self.codex_strips);
+        for (_, strip) in auxiliary {
+            self.drop_aux_strip(strip);
         }
         self.set_primary_hidden(false);
         self.mirror_in.retain(|(h, _, _)| *h == self.strip);
@@ -4372,7 +4442,7 @@ impl App {
             } else if leaving {
                 unsafe {
                     // The main strip, a parked copy and a copy hidden for lack of room wait hidden.
-                    if strip == self.strip || self.parked.iter().chain(self.sensor_strips.iter()).any(|m| m.1 == strip) || self.mirrors.iter().any(|m| m.1 == strip) {
+                    if strip == self.strip || self.parked.iter().any(|m| m.1 == strip) || self.is_aux_strip(strip) || self.mirrors.iter().any(|m| m.1 == strip) {
                         let _ = ShowWindow(strip, SW_HIDE);
                         self.push(strip); // full content again for its next appearance
                     } else if is_our_strip(strip) && !self.mirrors.iter().any(|m| m.1 == strip) {
@@ -4393,7 +4463,7 @@ impl App {
     /// first notification-area item that UI Automation reports (see tray_probe).
     /// Returns true while the copy is hidden because its place is not known yet.
     fn place_mirror(&self, bar: HWND, strip: HWND) -> bool {
-        let sensor = self.is_sensor(strip);
+        let sensor = self.is_aux_strip(strip);
         // The sensors' widget says nothing about the devices' room.
         let forget = |a: &Self| {
             if !sensor {
@@ -4449,6 +4519,12 @@ impl App {
                 let mut top = p.y - size.cy - (2.0 * s) as i32;
                 // The sensors' widget goes above the devices' one.
                 if sensor && let Some((_, above, _, _)) = self.device_widget_on(bar) {
+                    top = top.min(above - size.cy - (4.0 * s) as i32);
+                }
+                if self.is_codex(strip)
+                    && let Some((_, sensor)) = self.sensor_strips.iter().find(|m| m.0 == bar)
+                    && let Some((_, above, _, _)) = self.widget_rect_on(bar, *sensor)
+                {
                     top = top.min(above - size.cy - (4.0 * s) as i32);
                 }
                 let gap = self.layout_of(strip).offset;
@@ -4540,6 +4616,10 @@ impl App {
     /// Where the devices' widget shows on `bar`: (left, top, right, bottom), client coordinates.
     fn device_widget_on(&self, bar: HWND) -> Option<(i32, i32, i32, i32)> {
         let strip = if bar == self.taskbar { self.strip } else { self.mirrors.iter().find(|m| m.0 == bar)?.1 };
+        self.widget_rect_on(bar, strip)
+    }
+
+    fn widget_rect_on(&self, bar: HWND, strip: HWND) -> Option<(i32, i32, i32, i32)> {
         unsafe {
             if strip.0.is_null() || !IsWindowVisible(strip).as_bool() {
                 return None;
@@ -4963,7 +5043,7 @@ impl App {
         let glides = std::mem::take(&mut *self.mirror_glides.borrow_mut());
         let mut going = Vec::new();
         for (strip, from, to, t0) in glides {
-            if !self.mirrors.iter().chain(&self.sensor_strips).any(|m| m.1 == strip) || unsafe { !IsWindowVisible(strip).as_bool() } {
+            if (!self.mirrors.iter().any(|m| m.1 == strip) && !self.is_aux_strip(strip)) || unsafe { !IsWindowVisible(strip).as_bool() } {
                 continue;
             }
             let e = glide_ease(t0);
@@ -5617,7 +5697,13 @@ impl App {
         }
         let (content, next) = match device {
             Some(device) => self.card_content(&device),
-            None => (self.codex_card_content(), None),
+            None => {
+                if !self.card_anim.showing || self.card_anim.content.as_ref().is_none_or(|c| c.key != CODEX_KEY) {
+                    self.codex_day = None;
+                    self.start_codex_usage();
+                }
+                (self.codex_card_content(), None)
+            }
         };
         let (w, h) = (content.w, content.h);
         unsafe {
@@ -5754,7 +5840,7 @@ impl App {
             return;
         }
         let mut strips = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).map(|m| m.1));
+            .chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1)).chain(self.aux_strips().map(|m| m.1));
         if Self::point_in_window(self.card, pt) || strips.any(|s| Self::point_in_window(s, pt)) {
             return;
         }
@@ -5814,7 +5900,25 @@ impl App {
         }
         self.card_away = None;
         // A sensor's chart has no hours to pick.
-        if content.key == CODEX_KEY || content.key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
+        if content.key == CODEX_KEY {
+            let selected = self.card_point().and_then(|point| {
+                let s = self.card_anim.scale;
+                let pad = (CODEX_CARD_PAD * s).round() as i32;
+                let stride = (content.w - 2 * pad) / codex_usage::WEEKS as i32;
+                let (x, y) = (point.x - pad, point.y - (CODEX_GRID_Y * s).round() as i32);
+                if x < 0 || y < 0 || x >= stride * codex_usage::WEEKS as i32 || y >= stride * 7 {
+                    return None;
+                }
+                let day = (x / stride * 7 + y / stride) as usize;
+                self.codex_usage.as_ref().filter(|map| day <= map.today).map(|_| day)
+            });
+            if selected != self.codex_day {
+                self.codex_day = selected;
+                self.refresh_open_card(false);
+            }
+            return;
+        }
+        if content.key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
             return;
         }
         let (mut pt, mut rc) = (POINT::default(), RECT::default());
@@ -5903,6 +6007,14 @@ impl App {
     /// Left click on a DPI chip: the mouse switches to that stage.
     fn card_click(&mut self) {
         let Some(content) = self.card_anim.content.clone() else { return };
+        if content.key == CODEX_KEY {
+            match self.codex_card_button() {
+                Some(true) => self.hide_tip(),
+                Some(false) => self.start_codex_read(),
+                None => {}
+            }
+            return;
+        }
         let Some((slot, _)) = self.card_dpi_slot(&content) else { return };
         let Some(d) = self.devices.get(&content.key) else { return };
         if d.status.dpi.as_ref().map(|s| s.active) == Some(slot) {
@@ -5919,6 +6031,32 @@ impl App {
             batteryhub::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });
+    }
+
+    fn card_point(&self) -> Option<POINT> {
+        let (mut p, mut rect) = (POINT::default(), RECT::default());
+        unsafe {
+            GetCursorPos(&mut p).ok()?;
+            GetWindowRect(self.card, &mut rect).ok()?;
+        }
+        Some(POINT { x: p.x - rect.left, y: p.y - rect.top })
+    }
+
+    /// True for Close, false for Refresh, None outside the two controls.
+    fn codex_card_button(&self) -> Option<bool> {
+        let content = self.card_anim.content.as_ref().filter(|c| c.key == CODEX_KEY && self.card_anim.showing)?;
+        let point = self.card_point()?;
+        let scale = self.card_anim.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        let from_right = content.w - point.x;
+        if !(px(10.0)..=px(39.0)).contains(&point.y) {
+            return None;
+        }
+        match from_right {
+            x if (px(10.0)..px(39.0)).contains(&x) => Some(true),
+            x if (px(39.0)..px(67.0)).contains(&x) => Some(false),
+            _ => None,
+        }
     }
 
     /// Right click on a DPI chip: its menu ("Modify DPI") opens at the cursor, and choosing it puts
@@ -6216,8 +6354,14 @@ impl App {
             }
             return;
         };
-        let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
-        let on = settings::card_on_click(SETTINGS_KEY, &key);
+        let (key, on, dismiss) = if i == CODEX_HIT {
+            (CODEX_KEY.into(), true, settings::CardDismiss::OutsideClick)
+        } else {
+            let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
+            let on = settings::card_on_click(SETTINGS_KEY, &key);
+            let dismiss = settings::card_dismiss(SETTINGS_KEY, &key);
+            (key, on, dismiss)
+        };
         dbg_log(&format!("click: {key} card_on_click={on}"));
         if !on {
             // Clicking a device that does not use a click card is still an interaction elsewhere.
@@ -6233,8 +6377,8 @@ impl App {
         }
         self.tooltip_off();
         self.show_card(i, strip, from, to);
-        self.card_pinned = Some((key.clone(), strip));
-        self.card_dismiss = settings::card_dismiss(SETTINGS_KEY, &key);
+        self.card_pinned = Some((key, strip));
+        self.card_dismiss = dismiss;
         if self.card_dismiss == settings::CardDismiss::OutsideClick {
             self.watch_outside_click();
         } else {
@@ -6312,7 +6456,7 @@ impl App {
             return;
         }
         let strips: Vec<HWND> = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).map(|m| m.1))
+            .chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1)).chain(self.aux_strips().map(|m| m.1))
             .collect();
         for strip in strips {
             if strip.0.is_null() || !unsafe { IsWindow(Some(strip)) }.as_bool() {
@@ -7306,6 +7450,7 @@ impl App {
             }
         }
         if enabled {
+            self.codex_marks = codex_quota::desktop_marks();
             self.start_codex_read();
         } else {
             if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) {
@@ -7313,7 +7458,11 @@ impl App {
             }
             self.codex_quota = None;
             self.codex_error = None;
+            self.codex_usage = None;
+            self.codex_usage_cache = codex_usage::Cache::default();
+            self.codex_day = None;
         }
+        self.sync_sensor_strips();
         self.paint();
         self.sync_app_icon();
     }
@@ -7322,6 +7471,26 @@ impl App {
         if self.show_codex && !self.codex_reading {
             self.codex_reading = true;
             batteryhub::window_results::spawn(self.main, WM_CODEX_QUOTA, codex_quota::read);
+        }
+        if self.card_anim.content.as_ref().is_some_and(|c| c.key == CODEX_KEY) && self.card_anim.showing {
+            self.start_codex_usage();
+        }
+    }
+
+    fn start_codex_usage(&mut self) {
+        if self.show_codex && !self.codex_usage_pending {
+            self.codex_usage_pending = true;
+            let cache = std::mem::take(&mut self.codex_usage_cache);
+            batteryhub::window_results::spawn(self.main, WM_CODEX_USAGE, move || cache.read());
+        }
+    }
+
+    fn on_codex_usage(&mut self, (cache, usage): (codex_usage::Cache, Option<codex_usage::Heatmap>)) {
+        self.codex_usage_pending = false;
+        if self.show_codex {
+            self.codex_usage_cache = cache;
+            self.codex_usage = usage;
+            self.refresh_open_card(false);
         }
     }
 
@@ -7364,7 +7533,29 @@ impl App {
         }
         let mut pixels = rgba_mask(&track, ink, 92);
         overlay_rgba(&mut pixels, size, &rgba_mask(&fill, ink, 255), size, 0, 0);
+        let center = self.codex_mark((size as f32 * 0.55).round().max(1.0) as i32);
+        overlay_rgba(&mut pixels, size, &center.px, center.w, (size - center.w) / 2, (size - center.h) / 2);
         pixels
+    }
+
+    fn codex_mark(&self, size: i32) -> batteryhub::custom_icon::Sprite {
+        let mark = self.codex_marks[usize::from(self.light)].as_deref();
+        if let Some(mark) = mark.and_then(|path| batteryhub::custom_icon::load(path, size as u32)) {
+            return mark;
+        }
+        let ink = if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) };
+        let mut a = Vec::with_capacity((size * size) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let dx = (x as f32 + 0.5) / size as f32;
+                let dy = (y as f32 + 0.5) / size as f32;
+                let arrow = (0.13..=0.48).contains(&dx) && (dx - (0.46 - (dy - 0.44).abs())).abs() < 0.065;
+                let underscore = (0.54..=0.85).contains(&dx) && (0.63..=0.76).contains(&dy);
+                a.push(if arrow || underscore { 255 } else { 0 });
+            }
+        }
+        let px = rgba_mask(&Mask { w: size, h: size, a }, ink, 255);
+        batteryhub::custom_icon::Sprite { w: size, h: size, px }
     }
 
     fn codex_status(&self) -> Option<String> {
@@ -7381,31 +7572,45 @@ impl App {
         self.ensure_fonts();
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
-        let (w, pad) = (px(320.0), px(16.0));
+        let (w, pad) = (px(356.0), px(CODEX_CARD_PAD));
         let light = self.light;
         let (fg, dim, track) = if light { (rgb(24, 24, 24), rgb(94, 94, 94), rgb(208, 208, 208)) } else { (rgb(247, 247, 247), rgb(182, 182, 182), rgb(72, 72, 72)) };
         let fonts = self.fonts.as_ref().unwrap();
-        let (title, body, small) = (fonts.card_name, fonts.card_small, fonts.card_small);
+        let (title, body, small, icon_font) = (fonts.card_name, fonts.card_small, fonts.card_small, fonts.card_icon);
         let quota = self.codex_quota.as_ref();
-        let credits = quota.and_then(|q| q.credits.as_deref());
+        let credits = quota.and_then(|q| q.credits.as_deref()).unwrap_or("—");
         let status = self.codex_status();
-        let (mut y, bar_h) = (pad, px(5.0).max(2));
-        let h = px(140.0 + if credits.is_some() { 24.0 } else { 0.0 } + if status.is_some() && quota.is_some() { 20.0 } else { 0.0 });
+        let bar_h = px(5.0).max(2);
+        let h = px(if status.is_some() { 352.0 } else { 332.0 });
         let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
-        let icon_size = px(26.0).max(1);
-        cv.draw_rgba(&self.codex_icon(icon_size), icon_size, pad, y, 255);
+        let icon_size = px(30.0).max(1);
+        let mark = self.codex_mark(icon_size);
+        cv.draw_rgba(&mark.px, mark.w, pad + (icon_size - mark.w) / 2, pad + (icon_size - mark.h) / 2, 255);
         let heading = mask("Codex", title, light);
         let title_x = pad + icon_size + px(8.0);
-        cv.draw(&heading, title_x, y + px(3.0), fg, 255);
+        cv.draw(&heading, title_x, pad, fg, 255);
         if let Some(mut plan) = quota.and_then(|q| q.plan.clone()).filter(|p| p != "unknown") {
             if let Some(initial) = plan.get_mut(..1) {
                 initial.make_ascii_uppercase();
             }
-            cv.draw(&mask(&plan, title, light), title_x + heading.w + px(6.0), y + px(3.0), ui::charging_color(light), 255);
+            let left = title_x + heading.w + px(6.0);
+            if let Some(plan) = card_age_mask(&plan, title, light, w - px(69.0) - left) {
+                cv.draw(&plan, left, pad, ui::charging_color(light), 255);
+            }
         }
-        y += px(34.0);
+        if let Some(email) = quota.and_then(|q| q.email.as_deref())
+            && let Some(email) = card_age_mask(email, small, light, w - pad - title_x)
+        {
+            cv.draw(&email, title_x, pad + heading.h + px(2.0), dim, 255);
+        }
+        for (icon, right) in [(ui::glyph::REFRESH, 53.0), ('\u{E711}', 24.0)] {
+            let button = mask(&icon.to_string(), icon_font, light);
+            cv.draw(&button, w - px(right) - button.w / 2, px(24.0) - button.h / 2, dim, 255);
+        }
+        let mut y = px(58.0);
         let room = w - pad * 2;
-        let today = batteryhub::dashboard::local(batteryhub::history::now_secs());
+        let now = batteryhub::history::now_secs();
+        let today = batteryhub::dashboard::local(now);
         let local_time = |at| {
             let local = batteryhub::dashboard::local(at);
             let clock = format!("{:02}:{:02}", local.hour, local.minute);
@@ -7441,21 +7646,63 @@ impl App {
                 let filled = (room * i32::from(window.remaining) + 50) / 100;
                 cv.draw(&bar_mask(filled.max(1), bar_h), pad, bar_y, color, 255);
             }
-            y += px(31.0);
+            y += px(35.0);
         }
-        if let Some(balance) = credits {
-            let balance = mask(balance, body, light);
-            cv.draw(&mask(&tr("Codex credits"), body, light), pad, y, fg, 255);
-            cv.draw(&balance, w - pad - balance.w, y, fg, 255);
-            y += px(24.0);
+        let balance = mask(credits, body, light);
+        cv.draw(&mask(&tr("Codex credits"), body, light), pad, y, fg, 255);
+        cv.draw(&balance, w - pad - balance.w, y, fg, 255);
+        if let Some((pace, eta)) = self.codex_windows()[1].and_then(|week| codex_quota::pace(week, now)) {
+            let rate = batteryhub::i18n::decimal(pace, 0);
+            let pace = trf("~{rate}% per day", &[("rate", &rate)]);
+            let label = eta.map_or_else(|| pace.clone(), |at| format!("{pace}  ·  {}", trf("Estimated limit {time}", &[("time", &local_time(at))])));
+            if let Some(line) = card_age_mask(&label, small, light, room) {
+                cv.draw(&line, pad, px(151.0), dim, 255);
+            }
         }
-        if let Some(status) = status {
-            cv.draw(&mask(&status, small, light), pad, y, dim, 255);
-            y += px(20.0);
+        cv.draw(&mask(&tr("Local token usage"), body, light), pad, px(173.0), fg, 255);
+        let stride = (room / codex_usage::WEEKS as i32).max(1);
+        let cell_size = (stride - px(2.0)).max(1);
+        let cell = bar_mask(cell_size, cell_size);
+        let grid_y = px(CODEX_GRID_Y);
+        let heatmap = self.codex_usage.as_ref();
+        let max = heatmap.map_or(0, |grid| grid.counts.iter().copied().max().unwrap_or(0));
+        let selected = heatmap.map(|grid| self.codex_day.filter(|&i| i <= grid.today).unwrap_or(grid.today));
+        for i in 0..codex_usage::WEEKS * 7 {
+            if heatmap.is_some_and(|grid| i > grid.today) {
+                break;
+            }
+            let tokens = heatmap.map_or(0, |grid| grid.counts[i]);
+            let color = if tokens > 0 {
+                let strength = ((tokens as f64).log10() / (max as f64).log10().max(1.0)).powi(3) as f32;
+                mix_color(track, ui::charging_color(light), (0.35 + strength * 0.65).min(1.0))
+            } else { track };
+            let (x, y) = (pad + (i / 7) as i32 * stride, grid_y + (i % 7) as i32 * stride);
+            cv.draw(&cell, x, y, color, 255);
+            if selected == Some(i) && self.codex_day.is_some() {
+                let line = bar_mask(cell_size, px(1.0).max(1));
+                cv.draw(&line, x, y, fg, 150);
+            }
+        }
+        let details = match (heatmap, selected) {
+            (Some(grid), Some(index)) => {
+                let tokens = grid.counts[index];
+                let value = [(1_000_000_000, "B"), (1_000_000, "M"), (1000, "K")].into_iter().find(|&(unit, _)| tokens >= unit)
+                    .map_or_else(|| tokens.to_string(), |(unit, suffix)| format!("{}{suffix}", batteryhub::i18n::decimal(tokens as f64 / unit as f64, 1)));
+                let day = codex_usage::date_label(grid.starts_on + index as u64);
+                format!("{day}  ·  {}", trf("{count} tokens", &[("count", &value)]))
+            }
+            _ if self.codex_usage_pending => tr("Reading local token usage…"),
+            _ => tr("No local token usage"),
+        };
+        if let Some(details) = card_age_mask(&details, small, light, room) {
+            cv.draw(&details, pad, grid_y + stride * 7 + px(2.0), dim, 255);
         }
         if let Some(quota) = quota {
             let footer = mask(&trf("Last updated {time}", &[("time", &local_time(quota.updated_at))]), small, light);
-            cv.draw(&footer, w - pad - footer.w, y, dim, 255);
+            cv.draw(&footer, w - pad - footer.w, px(314.0), dim, 255);
+        }
+        if let Some(status) = status.and_then(|text| card_age_mask(&text, small, light, room)) {
+            cv.draw(&status, pad, px(334.0), dim, 255);
         }
         Rc::new(CardContent { sig: 0, key: CODEX_KEY.into(), w, h, px: cv.px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() })
     }
@@ -8798,7 +9045,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                         }
                         a.mirroring = on;
                         save_dword("MirrorWidgets", on as u32);
-                        a.sensor_lays.borrow_mut().clear();
+                        a.aux_lays.borrow_mut().clear();
                         for v in a.views.values_mut() {
                             v.lay = None;
                             v.reordered = true;
@@ -9877,7 +10124,7 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-                let hand = with_app(|a| a.card_dpi_cursor()).unwrap_or(false);
+                let hand = with_app(|a| a.card_dpi_cursor() || a.codex_card_button().is_some()).unwrap_or(false);
                 SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
                 LRESULT(1)
             }
@@ -10058,6 +10305,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
+            WM_CODEX_USAGE => {
+                if let Some(result) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    with_app(|a| a.on_codex_usage(result));
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_CARD => {
                 with_app(|a| a.card_step());
                 LRESULT(0)
@@ -10097,7 +10350,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         for i in 0..a.mirrors.len() {
                             a.place_mirror_at(i);
                         }
-                        for (bar, strip) in a.sensor_strips.clone() {
+                        for (bar, strip) in a.aux_strips().collect::<Vec<_>>() {
                             a.place_widget(bar, strip);
                         }
                     }
@@ -10161,7 +10414,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     if a.strip_popup {
                         a.place();
                     }
-                    if !a.mirrors.is_empty() || !a.sensor_strips.is_empty() {
+                    if !a.mirrors.is_empty() || a.aux_strips().next().is_some() {
                         a.sync_mirrors();
                     }
                 });
@@ -10325,7 +10578,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                                 // times. Next to the clock the buttons matter only if they reach
                                 // it: one look, once the new one has animated in.
                                 let follows = std::iter::once(a.strip)
-                                    .chain(a.mirrors.iter().chain(&a.sensor_strips).map(|m| m.1))
+                                    .chain(a.mirrors.iter().map(|m| m.1)).chain(a.aux_strips().map(|m| m.1))
                                     .any(|strip| a.layout_of(strip).side != SIDE_RIGHT);
                                 let (looks, every) = if follows { (LEFT_PROBES, 200) } else { (1, 900) };
                                 a.left_probes = looks;

@@ -19,8 +19,23 @@ pub(super) struct Window {
     pub resets_at: Option<u64>,
 }
 
+/// Estimate the weekly pace from the usage and elapsed portion of the current window.
+pub(super) fn pace(week: Window, now: u64) -> Option<(f64, Option<u64>)> {
+    const DAY: u64 = 86_400;
+    let reset = week.resets_at?;
+    let starts = reset.checked_sub(7 * DAY)?;
+    let elapsed = now.checked_sub(starts)?;
+    if elapsed < 900 || now >= reset {
+        return None;
+    }
+    let per_day = f64::from(100 - week.remaining) * DAY as f64 / elapsed as f64;
+    let eta = (per_day > 0.0).then(|| now.saturating_add((f64::from(week.remaining) / per_day * DAY as f64).round() as u64));
+    Some((per_day, eta.filter(|&at| at < reset)))
+}
+
 pub(super) struct Quota {
     pub windows: [Option<Window>; 2],
+    pub email: Option<String>,
     pub plan: Option<String>,
     pub credits: Option<String>,
     pub updated_at: u64,
@@ -33,7 +48,7 @@ pub(super) enum ReadError {
     Unavailable,
 }
 
-fn desktop_executable() -> Option<PathBuf> {
+fn desktop_package() -> Option<PathBuf> {
     let family = w!("OpenAI.Codex_2p2nqsd0c76g0");
     let (mut count, mut len) = (0, 0);
     unsafe {
@@ -55,14 +70,23 @@ fn desktop_executable() -> Option<PathBuf> {
             if GetPackagePathByFullName(name, &mut len, Some(PWSTR(path.as_mut_ptr()))) != ERROR_SUCCESS {
                 return None;
             }
-            let exe = PathBuf::from(batteryhub::util::from_wide(&path)).join("app/resources/codex.exe");
-            exe.is_file().then_some(exe)
+            let root = PathBuf::from(batteryhub::util::from_wide(&path));
+            root.join("app/resources/codex.exe").is_file().then_some(root)
         })
     }
 }
 
+pub(super) fn desktop_marks() -> [Option<String>; 2] {
+    let Some(root) = desktop_package() else { return [None, None] };
+    ["unplated", "lightunplated"].map(|form| {
+        let image = root.join(format!("assets/Square44x44Logo.targetsize-32_altform-{form}.png"));
+        let image = if image.is_file() { image } else { root.join("assets/Square44x44Logo.png") };
+        image.is_file().then(|| image.to_string_lossy().into_owned())
+    })
+}
+
 fn executable() -> Option<PathBuf> {
-    desktop_executable().or_else(|| {
+    desktop_package().map(|root| root.join("app/resources/codex.exe")).or_else(|| {
         std::env::split_paths(&std::env::var_os("PATH")?)
             .filter(|p| p.is_absolute())
             .map(|p| p.join("codex.exe"))
@@ -114,7 +138,12 @@ pub(super) fn read() -> Result<Quota, ReadError> {
                 return Err(ReadError::SignedOut);
             }
             let result = request(3.0, r#"{"id":3,"method":"account/rateLimits/read"}"#).ok_or(ReadError::Unavailable)?;
-            parse_quota(&result).ok_or(ReadError::Unavailable)
+            let mut quota = parse_quota(&result).ok_or(ReadError::Unavailable)?;
+            quota.email = string(&account, "email");
+            if quota.plan.is_none() {
+                quota.plan = string(&account, "planType");
+            }
+            Ok(quota)
         })();
         unsafe { RoUninitialize() };
         let _ = tx.send(result);
@@ -128,11 +157,11 @@ pub(super) fn read() -> Result<Quota, ReadError> {
     result
 }
 
-fn object(json: &JsonObject, key: &str) -> Option<JsonObject> {
+pub(super) fn object(json: &JsonObject, key: &str) -> Option<JsonObject> {
     json.GetNamedObject(&HSTRING::from(key)).ok()
 }
 
-fn string(json: &JsonObject, key: &str) -> Option<String> {
+pub(super) fn string(json: &JsonObject, key: &str) -> Option<String> {
     json.GetNamedString(&HSTRING::from(key)).ok().map(|s| s.to_string())
 }
 
@@ -155,8 +184,13 @@ fn parse_quota(result: &JsonObject) -> Option<Quota> {
             });
         }
     }
-    let credits = object(&snapshot, "credits").and_then(|value| string(&value, "balance"));
-    Some(Quota { windows, plan: string(&snapshot, "planType"), credits, updated_at: batteryhub::history::now_secs() })
+    let credits = object(&snapshot, "credits").and_then(|value| {
+        if value.GetNamedBoolean(&HSTRING::from("unlimited")).ok() == Some(true) {
+            return Some("∞".into());
+        }
+        string(&value, "balance").or_else(|| (value.GetNamedBoolean(&HSTRING::from("hasCredits")).ok() == Some(false)).then(|| "0".into()))
+    });
+    Some(Quota { windows, email: None, plan: string(&snapshot, "planType"), credits, updated_at: batteryhub::history::now_secs() })
 }
 
 /// Anti-aliased track and active arc coverage for one icon pixel. The halves start at opposite ends.
@@ -179,8 +213,6 @@ pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> (u8, u8)
                         fill += 1;
                     }
                 }
-            } else if dx.abs() + dy.abs() <= 0.15 {
-                track += 1;
             }
         }
     }
@@ -212,5 +244,16 @@ mod tests {
         assert!(fill(35, [0, 100]) > 0);
         assert!(fill(4, [100, 0]) > 0);
         assert_eq!(fill(35, [100, 0]), 0);
+    }
+
+    #[test]
+    fn weekly_pace_projects_exhaustion_only_before_the_reset() {
+        let day = 86_400;
+        let now = 11 * day;
+        let mut week = Window { remaining: 70, resets_at: Some(17 * day) };
+        assert_eq!(pace(week, now), Some((30.0, Some(now + 201_600))));
+        week.remaining = 90;
+        assert_eq!(pace(week, now), Some((10.0, None)));
+        assert!(pace(week, 17 * day).is_none());
     }
 }
