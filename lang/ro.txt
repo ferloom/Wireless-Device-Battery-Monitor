@@ -121,6 +121,7 @@ History = Istoric
 History since = Istoric începând cu
 How these figures are made = Cum sunt calculate aceste valori
 Icon colour = Culoarea pictogramei
+Colour by quota = Culoare după cotă
 Icons above percentages (narrower) = Pictograme deasupra procentelor (mai îngust)
 Install another version... = Instalează altă versiune...
 Install updates silently = Instalează actualizările în fundal

@@ -253,6 +253,7 @@ Wireless adapter = Bezdrátový adaptér
 Case {level} = Pouzdro {level}
 Red icon at the warning level = Červená ikona na úrovni varování
 Icon colour = Barva ikony
+Colour by quota = Barva podle limitu
 Taskbar colour = Barva hlavního panelu
 Brand colour = Barva značky
 Custom colour... = Vlastní barva...

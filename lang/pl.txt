@@ -253,6 +253,7 @@ Wireless adapter = Adapter bezprzewodowy
 Case {level} = Etui {level}
 Red icon at the warning level = Czerwona ikona przy poziomie ostrzeżenia
 Icon colour = Kolor ikony
+Colour by quota = Kolor według limitu
 Taskbar colour = Kolor paska zadań
 Brand colour = Kolor marki
 Custom colour... = Własny kolor...

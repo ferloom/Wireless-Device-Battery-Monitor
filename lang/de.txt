@@ -253,6 +253,7 @@ Wireless adapter = Funkadapter
 Case {level} = Etui {level}
 Red icon at the warning level = Rotes Symbol ab der Warnstufe
 Icon colour = Symbolfarbe
+Colour by quota = Farbe nach Kontingent
 Taskbar colour = Farbe der Taskleiste
 Brand colour = Markenfarbe
 Custom colour... = Eigene Farbe...

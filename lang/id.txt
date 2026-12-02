@@ -253,6 +253,7 @@ Wireless adapter = Adaptor nirkabel
 Case {level} = Casing {level}
 Red icon at the warning level = Ikon merah pada level peringatan
 Icon colour = Warna ikon
+Colour by quota = Warna sesuai kuota
 Taskbar colour = Warna taskbar
 Brand colour = Warna merek
 Custom colour... = Warna kustom...

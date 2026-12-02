@@ -253,6 +253,7 @@ Wireless adapter = Adaptador sem fio
 Case {level} = Estojo {level}
 Red icon at the warning level = Ícone vermelho no nível de alerta
 Icon colour = Cor do ícone
+Colour by quota = Cor pela cota
 Taskbar colour = Cor da barra de tarefas
 Brand colour = Cor da marca
 Custom colour... = Cor personalizada...

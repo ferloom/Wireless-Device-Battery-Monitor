@@ -253,6 +253,7 @@ Wireless adapter = 无线适配器
 Case {level} = 充电盒 {level}
 Red icon at the warning level = 达到警告电量时图标变红
 Icon colour = 图标颜色
+Colour by quota = 按额度着色
 Taskbar colour = 任务栏颜色
 Brand colour = 品牌颜色
 Custom colour... = 自定义颜色...

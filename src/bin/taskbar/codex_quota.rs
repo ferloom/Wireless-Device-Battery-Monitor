@@ -210,9 +210,9 @@ fn parse_quota(result: &JsonObject) -> Option<Quota> {
 }
 
 /// Anti-aliased track and active arc coverage for one icon pixel. The halves start at opposite ends.
-pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> (u8, u8) {
-    let mut track = 0;
-    let mut fill = 0;
+pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> ([u8; 2], [u8; 2]) {
+    let mut track = [0; 2];
+    let mut fill = [0; 2];
     let radius = 0.40;
     let thickness = 0.09;
     let gap = 0.11;
@@ -224,15 +224,16 @@ pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> (u8, u8)
                 let lower = usize::from(dy >= 0.0);
                 let angle = if lower == 0 { (-dy).atan2(-dx) } else { dy.atan2(dx) };
                 if (gap..=PI - gap).contains(&angle) {
-                    track += 1;
+                    track[lower] += 1;
                     if angle - gap < (PI - 2.0 * gap) * f32::from(levels[lower]) / 100.0 {
-                        fill += 1;
+                        fill[lower] += 1;
                     }
                 }
             }
         }
     }
-    ((track * 255 / 16) as u8, (fill * 255 / 16) as u8)
+    let coverage = |samples| (samples * 255 / 16) as u8;
+    (track.map(coverage), fill.map(coverage))
 }
 
 #[cfg(test)]
@@ -258,10 +259,12 @@ mod tests {
     #[test]
     fn halves_light_independently() {
         let fill = |y, levels| ring_pixel(20, y, 40, levels).1;
-        assert_eq!(fill(4, [0, 100]), 0);
-        assert!(fill(35, [0, 100]) > 0);
-        assert!(fill(4, [100, 0]) > 0);
-        assert_eq!(fill(35, [100, 0]), 0);
+        assert_eq!(fill(4, [0, 100]), [0; 2]);
+        assert!(fill(35, [0, 100])[1] > 0);
+        assert!(fill(4, [100, 0])[0] > 0);
+        assert_eq!(fill(35, [100, 0]), [0; 2]);
+        assert_eq!(fill(4, [100, 100])[1], 0);
+        assert_eq!(fill(35, [100, 100])[0], 0);
     }
 
     #[test]

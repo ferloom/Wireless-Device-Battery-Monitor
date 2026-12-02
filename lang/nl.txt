@@ -253,6 +253,7 @@ Wireless adapter = Draadloze adapter
 Case {level} = Oplaadcase {level}
 Red icon at the warning level = Rood pictogram op het waarschuwingsniveau
 Icon colour = Pictogramkleur
+Colour by quota = Kleur naar quotum
 Taskbar colour = Kleur van de taakbalk
 Brand colour = Merkkleur
 Custom colour... = Eigen kleur...

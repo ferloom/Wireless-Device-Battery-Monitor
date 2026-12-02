@@ -253,6 +253,7 @@ Wireless adapter = Kablosuz adaptör
 Case {level} = Kutu {level}
 Red icon at the warning level = Uyarı seviyesinde kırmızı simge
 Icon colour = Simge rengi
+Colour by quota = Kotaya göre renk
 Taskbar colour = Görev çubuğu rengi
 Brand colour = Marka rengi
 Custom colour... = Özel renk...

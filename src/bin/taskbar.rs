@@ -386,6 +386,7 @@ const ID_CODEX_POSITION_RIGHT: usize = 234;
 const ID_CODEX_POSITION_RESET: usize = 235;
 const ID_CODEX_COLOR_TASKBAR: usize = 236;
 const ID_CODEX_COLOR_CUSTOM: usize = 237;
+const ID_CODEX_COLOR_BY_QUOTA: usize = 238;
 const ID_CODEX_COLOR_PRESET: usize = 240;
 const ID_CODEX_END: usize = ID_CODEX_COLOR_PRESET + settings::PRESETS.len();
 
@@ -831,6 +832,7 @@ struct DevLook {
 
 struct CodexPreferences {
     color: settings::IconColor,
+    by_quota: bool,
     icon: Option<String>,
     glow: bool,
     hover: settings::HoverMode,
@@ -841,7 +843,7 @@ struct CodexPreferences {
 impl Default for CodexPreferences {
     fn default() -> Self {
         Self {
-            color: settings::IconColor::Taskbar, icon: None, glow: false, hover: settings::HoverMode::Card,
+            color: settings::IconColor::Taskbar, by_quota: true, icon: None, glow: false, hover: settings::HoverMode::Card,
             click: true, dismiss: settings::CardDismiss::OutsideClick,
         }
     }
@@ -849,8 +851,13 @@ impl Default for CodexPreferences {
 
 impl CodexPreferences {
     fn read() -> Self {
+        let color = settings::icon_color(SETTINGS_KEY, CODEX_PREFERENCE_KEY);
         Self {
-            color: settings::icon_color(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
+            color,
+            // Unset: follow the quota, unless the icon already has a colour of its own.
+            by_quota: batteryhub::util::reg_get_dword(SETTINGS_KEY, "CodexColourByQuota")
+                .unwrap_or(u32::from(color == settings::IconColor::Taskbar))
+                != 0,
             icon: settings::icon_file(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
             glow: settings::glow(SETTINGS_KEY, CODEX_PREFERENCE_KEY),
             hover: hover_card_mode(settings::hover_mode(SETTINGS_KEY, CODEX_PREFERENCE_KEY)),
@@ -1965,6 +1972,15 @@ fn codex_heatmap_cell(size: i32) -> Mask {
         }
     }
     mask
+}
+
+fn codex_level_color(remaining: u8, light: bool) -> COLORREF {
+    match remaining {
+        0..=20 => ui::low_color(light),
+        21..=50 if light => rgb(145, 96, 0),
+        21..=50 => rgb(255, 228, 70),
+        _ => ui::charging_color(light),
+    }
 }
 
 impl CodexGrid {
@@ -7642,19 +7658,30 @@ impl App {
     }
 
     fn codex_icon(&self, size: i32) -> Vec<u32> {
-        let levels = self.codex_windows().map(|value| value.map_or(0, |window| window.remaining));
+        let windows = self.codex_windows();
+        let levels = windows.map(|value| value.map_or(0, |window| window.remaining));
         let ink = self.codex_ring_color();
-        let mut track = Mask { w: size, h: size, a: Vec::with_capacity((size * size) as usize) };
-        let mut fill = track.clone();
+        let mask = || Mask { w: size, h: size, a: Vec::with_capacity((size * size) as usize) };
+        let mut track = [mask(), mask()];
+        let mut fill = [mask(), mask()];
         for y in 0..size {
             for x in 0..size {
                 let (base, active) = codex_quota::ring_pixel(x, y, size, levels);
-                track.a.push(base);
-                fill.a.push(active);
+                for half in 0..2 {
+                    track[half].a.push(base[half]);
+                    fill[half].a.push(active[half]);
+                }
             }
         }
-        let mut pixels = rgba_mask(&track, ink, 92);
-        overlay_rgba(&mut pixels, size, &rgba_mask(&fill, ink, 255), size, 0, 0);
+        let mut pixels = vec![0; (size * size) as usize];
+        for half in 0..2 {
+            let level = windows[half].filter(|_| self.codex_prefs.by_quota).map(|window| window.remaining);
+            let color = level.map_or(ink, |remaining| codex_level_color(remaining, self.light));
+            // A known empty window keeps a red track with no filled arc. Unknown stays neutral.
+            let (track_color, track_alpha) = if level == Some(0) { (color, 150) } else { (ink, 92) };
+            overlay_rgba(&mut pixels, size, &rgba_mask(&track[half], track_color, track_alpha), size, 0, 0);
+            overlay_rgba(&mut pixels, size, &rgba_mask(&fill[half], color, 255), size, 0, 0);
+        }
         let mark_size = (size as f32 * 0.55).round().max(1.0) as i32;
         // Matching pixel parity keeps the mark and the ring on the same pixel center.
         let mark_size = mark_size + (size - mark_size) % 2;
@@ -7756,11 +7783,7 @@ impl App {
         for (label, window) in CODEX_WINDOWS.into_iter().zip(self.codex_windows()) {
             let name = mask(&tr(label), body, light);
             let (value, color) = window.map_or_else(|| ("—".into(), dim), |window| {
-                let color = match window.remaining {
-                    0..=20 => ui::low_color(light),
-                    21..=50 => if light { rgb(145, 96, 0) } else { rgb(255, 228, 70) },
-                    _ => ui::charging_color(light),
-                };
+                let color = codex_level_color(window.remaining, light);
                 (format!("{}%", window.remaining), color)
             });
             let value = mask(&value, body, light);
@@ -8745,12 +8768,15 @@ impl App {
             }
             separator(sub);
             if let Ok(colors) = CreatePopupMenu() {
-                item(colors, ID_CODEX_COLOR_TASKBAR, check(prefs.color == settings::IconColor::Taskbar), &tr("Taskbar colour"));
+                item(colors, ID_CODEX_COLOR_BY_QUOTA, check(prefs.by_quota), &tr("Colour by quota"));
+                separator(colors);
+                let fixed = |on| check(!prefs.by_quota && on);
+                item(colors, ID_CODEX_COLOR_TASKBAR, fixed(prefs.color == settings::IconColor::Taskbar), &tr("Taskbar colour"));
                 let custom = settings::icon_rgb(prefs.color, 0).is_some_and(|rgb| !settings::PRESETS.iter().any(|&(_, preset)| preset == rgb));
                 for (i, &(label, (r, g, b))) in settings::PRESETS.iter().enumerate() {
-                    item(colors, ID_CODEX_COLOR_PRESET + i, check(prefs.color == settings::IconColor::Rgb(r, g, b)), &tr(label));
+                    item(colors, ID_CODEX_COLOR_PRESET + i, fixed(prefs.color == settings::IconColor::Rgb(r, g, b)), &tr(label));
                 }
-                item(colors, ID_CODEX_COLOR_CUSTOM, check(custom), &tr("Custom colour..."));
+                item(colors, ID_CODEX_COLOR_CUSTOM, fixed(custom), &tr("Custom colour..."));
                 popup(sub, colors, &tr("Icon colour"), MF_ENABLED, ui::glyph::COLOR, icons);
             }
             for (id, label, flags, icon) in [
@@ -9656,6 +9682,13 @@ fn reset_icon(key: &str) {
 fn codex_menu_action(main: HWND, strip: HWND, id: usize) {
     use settings::{CardDismiss, HoverMode, IconColor};
     let key = CODEX_PREFERENCE_KEY;
+    let fixed_color = |color| {
+        let saved = settings::set_icon_color(SETTINGS_KEY, key, color);
+        if saved {
+            save_dword("CodexColourByQuota", 0);
+        }
+        saved
+    };
     let changed = match id {
         ID_CODEX_REFRESH => {
             with_app(|a| a.start_codex_read());
@@ -9724,15 +9757,19 @@ fn codex_menu_action(main: HWND, strip: HWND, id: usize) {
             });
             return;
         }
-        ID_CODEX_COLOR_TASKBAR => settings::set_icon_color(SETTINGS_KEY, key, IconColor::Taskbar),
+        ID_CODEX_COLOR_BY_QUOTA => {
+            save_dword("CodexColourByQuota", 1);
+            true
+        }
+        ID_CODEX_COLOR_TASKBAR => fixed_color(IconColor::Taskbar),
         ID_CODEX_COLOR_CUSTOM => {
             let current = settings::icon_rgb(settings::icon_color(SETTINGS_KEY, key), 0);
             let Some((r, g, b)) = (unsafe { choose_color(main, current) }) else { return };
-            settings::set_icon_color(SETTINGS_KEY, key, IconColor::Rgb(r, g, b))
+            fixed_color(IconColor::Rgb(r, g, b))
         }
         ID_CODEX_COLOR_PRESET..ID_CODEX_END => {
             let (r, g, b) = settings::PRESETS[id - ID_CODEX_COLOR_PRESET].1;
-            settings::set_icon_color(SETTINGS_KEY, key, IconColor::Rgb(r, g, b))
+            fixed_color(IconColor::Rgb(r, g, b))
         }
         _ => false,
     };
@@ -11180,6 +11217,17 @@ mod tests {
         assert_eq!([cell.a[0], cell.a[10], cell.a[110], cell.a[120]], [0; 4]);
         assert!(cell.a[1..10].iter().all(|&alpha| alpha == 255));
         assert_eq!(cell.a.iter().filter(|&&alpha| alpha == 255).count(), 117);
+    }
+
+    #[test]
+    fn codex_colors_change_at_the_same_thresholds_in_both_themes() {
+        for light in [false, true] {
+            assert_eq!(codex_level_color(0, light), ui::low_color(light));
+            assert_eq!(codex_level_color(20, light), ui::low_color(light));
+            assert_ne!(codex_level_color(21, light), ui::low_color(light));
+            assert_eq!(codex_level_color(21, light), codex_level_color(50, light));
+            assert_eq!(codex_level_color(51, light), ui::charging_color(light));
+        }
     }
 
     #[test]

@@ -253,6 +253,7 @@ Wireless adapter = Vezeték nélküli adapter
 Case {level} = Tok {level}
 Red icon at the warning level = Piros ikon a figyelmeztetési szintnél
 Icon colour = Ikon színe
+Colour by quota = Szín a keret szerint
 Taskbar colour = Tálca színe
 Brand colour = Márka színe
 Custom colour... = Egyéni szín...

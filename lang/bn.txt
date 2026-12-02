@@ -250,6 +250,7 @@ Wireless adapter = ওয়্যারলেস অ্যাডাপ্টা
 Case {level} = কেস {level}
 Red icon at the warning level = সতর্কতার লেভেলে লাল আইকন
 Icon colour = আইকনের রঙ
+Colour by quota = কোটা অনুযায়ী রঙ
 Taskbar colour = টাস্কবারের রঙ
 Brand colour = ব্র্যান্ডের রঙ
 Custom colour... = কাস্টম রঙ...

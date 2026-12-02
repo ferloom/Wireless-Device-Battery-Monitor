@@ -254,6 +254,7 @@ Wireless adapter = Wireless adapter
 Case {level} = Case {level}
 Red icon at the warning level = Red icon at the warning level
 Icon colour = Icon colour
+Colour by quota = Colour by quota
 Taskbar colour = Taskbar colour
 Brand colour = Brand colour
 Custom colour... = Custom colour...

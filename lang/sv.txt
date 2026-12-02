@@ -253,6 +253,7 @@ Wireless adapter = Trådlös adapter
 Case {level} = Fodral {level}
 Red icon at the warning level = Röd ikon vid varningsnivån
 Icon colour = Ikonfärg
+Colour by quota = Färg efter kvot
 Taskbar colour = Aktivitetsfältets färg
 Brand colour = Varumärkets färg
 Custom colour... = Egen färg...

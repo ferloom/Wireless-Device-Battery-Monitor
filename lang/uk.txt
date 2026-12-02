@@ -253,6 +253,7 @@ Wireless adapter = Бездротовий адаптер
 Case {level} = Кейс {level}
 Red icon at the warning level = Червоний значок на рівні попередження
 Icon colour = Колір значка
+Colour by quota = Колір за лімітом
 Taskbar colour = Колір панелі завдань
 Brand colour = Колір бренду
 Custom colour... = Власний колір...

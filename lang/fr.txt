@@ -253,6 +253,7 @@ Wireless adapter = Adaptateur sans fil
 Case {level} = Boîtier {level}
 Red icon at the warning level = Icône rouge au niveau d'alerte
 Icon colour = Couleur de l'icône
+Colour by quota = Couleur selon le quota
 Taskbar colour = Couleur de la barre des tâches
 Brand colour = Couleur de la marque
 Custom colour... = Couleur personnalisée...
