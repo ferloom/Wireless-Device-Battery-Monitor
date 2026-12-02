@@ -209,23 +209,25 @@ fn parse_quota(result: &JsonObject) -> Option<Quota> {
     Some(Quota { windows, email: None, plan: string(&snapshot, "planType"), credits, reset_credits, updated_at: batteryhub::history::now_secs() })
 }
 
-/// Anti-aliased track and active arc coverage for one icon pixel. The halves start at opposite ends.
+/// Anti-aliased track and active arc coverage for one icon pixel.
+/// Both arcs start on the left. The session arc has a shorter full sweep than the weekly arc.
 pub(super) fn ring_pixel(x: i32, y: i32, size: i32, levels: [u8; 2]) -> ([u8; 2], [u8; 2]) {
     let mut track = [0; 2];
     let mut fill = [0; 2];
     let radius = 0.40;
     let thickness = 0.09;
-    let gap = 0.11;
+    const START: f32 = 8.0 * PI / 180.0;
+    const END: [f32; 2] = [152.0 * PI / 180.0, 172.0 * PI / 180.0];
     for sy in [0.125, 0.375, 0.625, 0.875] {
         for sx in [0.125, 0.375, 0.625, 0.875] {
             let dx = (x as f32 + sx) / size as f32 - 0.5;
             let dy = (y as f32 + sy) / size as f32 - 0.5;
             if (dx.hypot(dy) - radius).abs() <= thickness / 2.0 {
                 let lower = usize::from(dy >= 0.0);
-                let angle = if lower == 0 { (-dy).atan2(-dx) } else { dy.atan2(dx) };
-                if (gap..=PI - gap).contains(&angle) {
+                let angle = dy.abs().atan2(-dx);
+                if (START..END[lower]).contains(&angle) {
                     track[lower] += 1;
-                    if angle - gap < (PI - 2.0 * gap) * f32::from(levels[lower]) / 100.0 {
+                    if angle - START < (END[lower] - START) * f32::from(levels[lower]) / 100.0 {
                         fill[lower] += 1;
                     }
                 }
@@ -265,6 +267,26 @@ mod tests {
         assert_eq!(fill(35, [100, 0]), [0; 2]);
         assert_eq!(fill(4, [100, 100])[1], 0);
         assert_eq!(fill(35, [100, 100])[0], 0);
+    }
+
+    #[test]
+    fn both_arcs_lose_fill_from_the_right() {
+        for (half, y) in [9, 30].into_iter().enumerate() {
+            let (left_track, left_fill) = ring_pixel(8, y, 40, [50, 50]);
+            let (right_track, right_fill) = ring_pixel(31, y, 40, [50, 50]);
+            assert!(left_track[half] > 0 && right_track[half] > 0);
+            assert_eq!(left_fill[half], left_track[half]);
+            assert_eq!(right_fill[half], 0);
+        }
+    }
+
+    #[test]
+    fn the_five_hour_arc_ends_sooner_than_the_weekly_arc() {
+        let (upper_track, _) = ring_pixel(34, 14, 40, [100, 100]);
+        let (lower_track, lower_fill) = ring_pixel(34, 25, 40, [100, 100]);
+        assert_eq!(upper_track[0], 0);
+        assert!(lower_track[1] > 0);
+        assert_eq!(lower_fill[1], lower_track[1]);
     }
 
     #[test]
