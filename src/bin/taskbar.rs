@@ -5839,9 +5839,10 @@ impl App {
         if self.card_pinned.is_none() || self.card_dismiss != settings::CardDismiss::OutsideClick {
             return;
         }
-        let mut strips = std::iter::once(self.strip)
-            .chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1)).chain(self.aux_strips().map(|m| m.1));
-        if Self::point_in_window(self.card, pt) || strips.any(|s| Self::point_in_window(s, pt)) {
+        if Self::point_in_window(self.card, pt)
+            || std::iter::once(self.strip).chain(self.mirrors.iter().chain(&self.parked).map(|m| m.1))
+                .chain(self.aux_strips().map(|m| m.1)).any(|s| Self::point_in_window(s, pt))
+        {
             return;
         }
         dbg_log("click outside the card");
@@ -5905,7 +5906,7 @@ impl App {
                 let s = self.card_anim.scale;
                 let pad = (CODEX_CARD_PAD * s).round() as i32;
                 let stride = (content.w - 2 * pad) / codex_usage::WEEKS as i32;
-                let (x, y) = (point.x - pad, point.y - (CODEX_GRID_Y * s).round() as i32);
+                let (x, y) = (point.x - pad, point.y - ((CODEX_GRID_Y + self.codex_credit_height()) * s).round() as i32);
                 if x < 0 || y < 0 || x >= stride * codex_usage::WEEKS as i32 || y >= stride * 7 {
                     return None;
                 }
@@ -7568,11 +7569,15 @@ impl App {
         }
     }
 
+    fn codex_credit_height(&self) -> f32 {
+        if self.codex_quota.as_ref().is_some_and(|q| q.reset_credits.is_some_and(|(count, _)| count > 0)) { 21.0 } else { 0.0 }
+    }
+
     fn codex_card_content(&mut self) -> Rc<CardContent> {
         self.ensure_fonts();
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
-        let (w, pad) = (px(356.0), px(CODEX_CARD_PAD));
+        let (w, pad) = (px(360.0), px(CODEX_CARD_PAD));
         let light = self.light;
         let (fg, dim, track) = if light { (rgb(24, 24, 24), rgb(94, 94, 94), rgb(208, 208, 208)) } else { (rgb(247, 247, 247), rgb(182, 182, 182), rgb(72, 72, 72)) };
         let fonts = self.fonts.as_ref().unwrap();
@@ -7581,7 +7586,8 @@ impl App {
         let credits = quota.and_then(|q| q.credits.as_deref()).unwrap_or("—");
         let status = self.codex_status();
         let bar_h = px(5.0).max(2);
-        let h = px(if status.is_some() { 352.0 } else { 332.0 });
+        let credit_height = self.codex_credit_height();
+        let h = px(credit_height + if status.is_some() { 352.0 } else { 332.0 });
         let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
         let icon_size = px(30.0).max(1);
         let mark = self.codex_mark(icon_size);
@@ -7633,8 +7639,13 @@ impl App {
             });
             let value = mask(&value, body, light);
             cv.draw(&value, w - pad - value.w, y, color, 255);
-            if let Some(reset) = window.and_then(|v| v.resets_at) {
-                let reset = mask(&trf("Resets at {time}", &[("time", &local_time(reset))]), small, light);
+            if let Some(reset) = window.and_then(|v| v.resets_at).filter(|&at| at > now) {
+                let label = if reset - now >= 86_400 {
+                    trf("Resets in {time}", &[("time", &fmt_hours((reset - now) as f64 / 3600.0))])
+                } else {
+                    trf("Resets at {time}", &[("time", &local_time(reset))])
+                };
+                let reset = mask(&label, small, light);
                 let reset_x = pad + name.w + px(8.0);
                 if reset_x + reset.w + px(6.0) <= w - pad - value.w {
                     cv.draw(&reset, reset_x, y, dim, 255);
@@ -7651,19 +7662,28 @@ impl App {
         let balance = mask(credits, body, light);
         cv.draw(&mask(&tr("Codex credits"), body, light), pad, y, fg, 255);
         cv.draw(&balance, w - pad - balance.w, y, fg, 255);
-        if let Some((pace, eta)) = self.codex_windows()[1].and_then(|week| codex_quota::pace(week, now)) {
-            let rate = batteryhub::i18n::decimal(pace, 0);
-            let pace = trf("~{rate}% per day", &[("rate", &rate)]);
-            let label = eta.map_or_else(|| pace.clone(), |at| format!("{pace}  ·  {}", trf("Estimated limit {time}", &[("time", &local_time(at))])));
+        if let Some((count, expiry)) = quota.and_then(|q| q.reset_credits).filter(|&(count, _)| count > 0) {
+            let count = trf("{count} reset credits", &[("count", &count.to_string())]);
+            let label = expiry.map_or_else(|| count.clone(), |at| format!("{count}  ·  {}", trf("Earliest expiry {time}", &[("time", &local_time(at))])));
             if let Some(line) = card_age_mask(&label, small, light, room) {
                 cv.draw(&line, pad, px(151.0), dim, 255);
             }
         }
-        cv.draw(&mask(&tr("Local token usage"), body, light), pad, px(173.0), fg, 255);
+        if let Some((pace, eta)) = self.codex_windows()[1].and_then(|week| codex_quota::pace(week, now)) {
+            let digits = if pace >= 10.0 { 0 } else if pace >= 1.0 { 1 } else { 2 };
+            let rate = batteryhub::i18n::decimal(pace, digits);
+            let pace = trf("~{rate}% per workday", &[("rate", &rate)]);
+            let label = eta.map_or_else(|| pace.clone(), |at| format!("{pace}  ·  {}", trf("Estimated limit {time}", &[("time", &local_time(at))])));
+            if let Some(line) = card_age_mask(&label, small, light, room) {
+                let color = if eta.is_some() { if light { rgb(145, 96, 0) } else { rgb(255, 228, 70) } } else { dim };
+                cv.draw(&line, pad, px(151.0 + credit_height), color, 255);
+            }
+        }
+        cv.draw(&mask(&tr("Local token usage"), body, light), pad, px(173.0 + credit_height), fg, 255);
         let stride = (room / codex_usage::WEEKS as i32).max(1);
         let cell_size = (stride - px(2.0)).max(1);
         let cell = bar_mask(cell_size, cell_size);
-        let grid_y = px(CODEX_GRID_Y);
+        let grid_y = px(CODEX_GRID_Y + credit_height);
         let heatmap = self.codex_usage.as_ref();
         let max = heatmap.map_or(0, |grid| grid.counts.iter().copied().max().unwrap_or(0));
         let selected = heatmap.map(|grid| self.codex_day.filter(|&i| i <= grid.today).unwrap_or(grid.today));
@@ -7699,10 +7719,10 @@ impl App {
         }
         if let Some(quota) = quota {
             let footer = mask(&trf("Last updated {time}", &[("time", &local_time(quota.updated_at))]), small, light);
-            cv.draw(&footer, w - pad - footer.w, px(314.0), dim, 255);
+            cv.draw(&footer, w - pad - footer.w, px(314.0 + credit_height), dim, 255);
         }
         if let Some(status) = status.and_then(|text| card_age_mask(&text, small, light, room)) {
-            cv.draw(&status, pad, px(334.0), dim, 255);
+            cv.draw(&status, pad, px(334.0 + credit_height), dim, 255);
         }
         Rc::new(CardContent { sig: 0, key: CODEX_KEY.into(), w, h, px: cv.px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() })
     }

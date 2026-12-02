@@ -22,15 +22,19 @@ pub(super) struct Window {
 /// Estimate the weekly pace from the usage and elapsed portion of the current window.
 pub(super) fn pace(week: Window, now: u64) -> Option<(f64, Option<u64>)> {
     const DAY: u64 = 86_400;
+    const WORKDAY: f64 = 8.0 * 3600.0;
     let reset = week.resets_at?;
     let starts = reset.checked_sub(7 * DAY)?;
     let elapsed = now.checked_sub(starts)?;
-    if elapsed < 900 || now >= reset {
+    if elapsed < 900 || now >= reset || week.remaining == 100 {
         return None;
     }
-    let per_day = f64::from(100 - week.remaining) * DAY as f64 / elapsed as f64;
-    let eta = (per_day > 0.0).then(|| now.saturating_add((f64::from(week.remaining) / per_day * DAY as f64).round() as u64));
-    Some((per_day, eta.filter(|&at| at < reset)))
+    let elapsed_workdays = (elapsed / DAY) as f64 + ((elapsed % DAY) as f64 / WORKDAY).min(1.0);
+    let used = f64::from(100 - week.remaining);
+    let per_workday = used / elapsed_workdays;
+    let ahead = used > elapsed_workdays * 100.0 / 7.0 + 2.0;
+    let eta = (ahead || week.remaining == 0).then(|| now.saturating_add((f64::from(week.remaining) / per_workday * DAY as f64).round() as u64));
+    Some((per_workday, eta.filter(|&at| at < reset)))
 }
 
 pub(super) struct Quota {
@@ -38,6 +42,7 @@ pub(super) struct Quota {
     pub email: Option<String>,
     pub plan: Option<String>,
     pub credits: Option<String>,
+    pub reset_credits: Option<(u64, Option<u64>)>,
     pub updated_at: u64,
 }
 
@@ -190,7 +195,18 @@ fn parse_quota(result: &JsonObject) -> Option<Quota> {
         }
         string(&value, "balance").or_else(|| (value.GetNamedBoolean(&HSTRING::from("hasCredits")).ok() == Some(false)).then(|| "0".into()))
     });
-    Some(Quota { windows, email: None, plan: string(&snapshot, "planType"), credits, updated_at: batteryhub::history::now_secs() })
+    let reset_credits = object(result, "rateLimitResetCredits").and_then(|summary| {
+        let number = |o: &JsonObject, field, max| o.GetNamedNumber(&HSTRING::from(field)).ok().filter(|v| (0.0..=max).contains(v)).map(|v| v as u64);
+        let count = number(&summary, "availableCount", 1_000_000.0)?;
+        let earliest = summary.GetNamedArray(&HSTRING::from("credits")).ok().and_then(|rows| {
+            (0..rows.Size().ok()?).filter_map(|i| {
+                let row = rows.GetObjectAt(i).ok()?;
+                number(&row, "expiresAt", 253_402_300_799.0).filter(|&t| t > 0)
+            }).min()
+        });
+        Some((count, earliest))
+    });
+    Some(Quota { windows, email: None, plan: string(&snapshot, "planType"), credits, reset_credits, updated_at: batteryhub::history::now_secs() })
 }
 
 /// Anti-aliased track and active arc coverage for one icon pixel. The halves start at opposite ends.
@@ -229,12 +245,14 @@ mod tests {
             "rateLimitsByLimitId": {"codex": {
                 "primary": {"windowDurationMins": 10080, "usedPercent": 56},
                 "secondary": {"windowDurationMins": 300, "usedPercent": 84, "resetsAt": 1700000000}
-            }}
+            }},
+            "rateLimitResetCredits": {"availableCount": 2, "credits": [{"expiresAt": 1700000200}, {"expiresAt": 1700000100}]}
         }"#)).unwrap();
         let quota = parse_quota(&json).unwrap();
         assert_eq!(quota.windows.map(|w| w.map(|w| w.remaining)), [Some(16), Some(44)]);
         assert_eq!(quota.windows[0].unwrap().resets_at, Some(1700000000));
         assert!(quota.windows[1].unwrap().resets_at.is_none());
+        assert_eq!(quota.reset_credits, Some((2, Some(1_700_000_100))));
     }
 
     #[test]
