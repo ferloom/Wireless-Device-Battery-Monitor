@@ -112,6 +112,7 @@ const CODEX_REFRESH_MS: u32 = 5 * 60 * 1000;
 const CODEX_KEY: &str = "\u{0}codex";
 const CODEX_PREFERENCE_KEY: &str = "BatteryHub.CodexQuota";
 const CODEX_HIT: usize = usize::MAX - 1;
+const CODEX_LOW_QUOTA: u8 = 20;
 const CODEX_WINDOWS: [&str; 2] = [n_("5-hour quota"), n_("Weekly quota")];
 /// Private memory the widget may keep resident; more is handed back to Windows at once.
 const KEEP_RESIDENT: usize = 700 * 1024;
@@ -1976,11 +1977,15 @@ fn codex_heatmap_cell(size: i32) -> Mask {
 
 fn codex_level_color(remaining: u8, light: bool) -> COLORREF {
     match remaining {
-        0..=20 => ui::low_color(light),
+        0..=CODEX_LOW_QUOTA => ui::low_color(light),
         21..=50 if light => rgb(145, 96, 0),
         21..=50 => rgb(255, 228, 70),
         _ => ui::charging_color(light),
     }
+}
+
+fn codex_arc_color(remaining: u8, light: bool) -> COLORREF {
+    if remaining <= CODEX_LOW_QUOTA { ui::low_color(light) } else { rgb(255, 255, 255) }
 }
 
 impl CodexGrid {
@@ -7651,7 +7656,8 @@ impl App {
     }
 
     fn codex_ring_color(&self) -> COLORREF {
-        settings::icon_rgb(self.codex_prefs.color, 0).map_or_else(
+        let fixed = if self.codex_prefs.by_quota { None } else { settings::icon_rgb(self.codex_prefs.color, 0) };
+        fixed.map_or_else(
             || if self.light { rgb(20, 20, 20) } else { rgb(245, 245, 245) },
             |(r, g, b)| rgb(r, g, b),
         )
@@ -7676,7 +7682,7 @@ impl App {
         let mut pixels = vec![0; (size * size) as usize];
         for half in 0..2 {
             let level = windows[half].filter(|_| self.codex_prefs.by_quota).map(|window| window.remaining);
-            let color = level.map_or(ink, |remaining| codex_level_color(remaining, self.light));
+            let color = level.map_or(ink, |remaining| codex_arc_color(remaining, self.light));
             // A known empty window keeps a red track with no filled arc. Unknown stays neutral.
             let (track_color, track_alpha) = if level == Some(0) { (color, 150) } else { (ink, 92) };
             overlay_rgba(&mut pixels, size, &rgba_mask(&track[half], track_color, track_alpha), size, 0, 0);
@@ -11227,6 +11233,17 @@ mod tests {
             assert_ne!(codex_level_color(21, light), ui::low_color(light));
             assert_eq!(codex_level_color(21, light), codex_level_color(50, light));
             assert_eq!(codex_level_color(51, light), ui::charging_color(light));
+        }
+    }
+
+    #[test]
+    fn codex_arc_is_white_unless_its_quota_is_low() {
+        for light in [false, true] {
+            assert_eq!(codex_arc_color(0, light), ui::low_color(light));
+            assert_eq!(codex_arc_color(20, light), ui::low_color(light));
+            for remaining in [21, 50, 51, 100] {
+                assert_eq!(codex_arc_color(remaining, light), rgb(255, 255, 255));
+            }
         }
     }
 
