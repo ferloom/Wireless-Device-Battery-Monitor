@@ -112,8 +112,6 @@ const CODEX_REFRESH_MS: u32 = 5 * 60 * 1000;
 const CODEX_KEY: &str = "\u{0}codex";
 const CODEX_HIT: usize = usize::MAX - 1;
 const CODEX_WINDOWS: [&str; 2] = [n_("5-hour quota"), n_("Weekly quota")];
-const CODEX_GRID_Y: f32 = 195.0;
-const CODEX_CARD_PAD: f32 = 16.0;
 /// Private memory the widget may keep resident; more is handed back to Windows at once.
 const KEEP_RESIDENT: usize = 700 * 1024;
 const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
@@ -527,6 +525,7 @@ struct App {
     codex_usage_pending: bool,
     codex_usage: Option<codex_usage::Heatmap>,
     codex_day: Option<usize>,
+    codex_grid: Option<CodexGrid>,
     /// A refresh started from the menu: show the ↻ indicator until it finishes.
     manual: bool,
     /// "Refresh devices": forget every known device (no grace period) on the next result.
@@ -1759,6 +1758,24 @@ fn overlay_rgba(base: &mut [u32], w: i32, src: &[u32], sw: i32, x: i32, y: i32) 
     }
 }
 
+fn codex_mark_origin(mark: &batteryhub::custom_icon::Sprite, width: i32, height: i32) -> (i32, i32) {
+    let (mut left, mut top, mut right, mut bottom) = (mark.w, mark.h, 0, 0);
+    for (index, pixel) in mark.px.iter().enumerate() {
+        if pixel >> 24 > 16 {
+            let (x, y) = (index as i32 % mark.w, index as i32 / mark.w);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if left >= right || top >= bottom {
+        return ((width - mark.w) / 2, (height - mark.h) / 2);
+    }
+    let half = |v: i32| (v as f32 / 2.0).round() as i32;
+    (half(width - left - right), half(height - top - bottom))
+}
+
 /// The pixels of a ring with a user's icon in its middle, fully opaque: the piece's own alpha
 /// dims them once (asleep devices).
 fn compose_ring(base: &Mask, arc: &Mask, sprite: &batteryhub::custom_icon::Sprite, base_color: COLORREF, arc_color: COLORREF) -> Vec<u32> {
@@ -1876,6 +1893,27 @@ fn bar_mask(w: i32, h: i32) -> Mask {
         })
         .collect();
     Mask { w, h, a }
+}
+
+#[derive(Clone, Copy)]
+struct CodexGrid {
+    left: i32,
+    top: i32,
+    step: i32,
+    cell: i32,
+}
+
+impl CodexGrid {
+    fn day_at(self, point: POINT) -> Option<usize> {
+        let (x, y) = (point.x - self.left, point.y - self.top);
+        if x < 0 || y < 0 || x >= self.step * codex_usage::WEEKS as i32 || y >= self.step * 7 {
+            return None;
+        }
+        if x % self.step >= self.cell || y % self.step >= self.cell {
+            return None;
+        }
+        Some((x / self.step * 7 + y / self.step) as usize)
+    }
 }
 
 impl Piece {
@@ -5902,17 +5940,8 @@ impl App {
         self.card_away = None;
         // A sensor's chart has no hours to pick.
         if content.key == CODEX_KEY {
-            let selected = self.card_point().and_then(|point| {
-                let s = self.card_anim.scale;
-                let pad = (CODEX_CARD_PAD * s).round() as i32;
-                let stride = (content.w - 2 * pad) / codex_usage::WEEKS as i32;
-                let (x, y) = (point.x - pad, point.y - ((CODEX_GRID_Y + self.codex_credit_height()) * s).round() as i32);
-                if x < 0 || y < 0 || x >= stride * codex_usage::WEEKS as i32 || y >= stride * 7 {
-                    return None;
-                }
-                let day = (x / stride * 7 + y / stride) as usize;
-                self.codex_usage.as_ref().filter(|map| day <= map.today).map(|_| day)
-            });
+            let selected = self.card_point().and_then(|point| self.codex_grid?.day_at(point))
+                .filter(|&day| self.codex_usage.as_ref().is_some_and(|map| day <= map.today));
             if selected != self.codex_day {
                 self.codex_day = selected;
                 self.refresh_open_card(false);
@@ -7462,6 +7491,7 @@ impl App {
             self.codex_usage = None;
             self.codex_usage_cache = codex_usage::Cache::default();
             self.codex_day = None;
+            self.codex_grid = None;
         }
         self.sync_sensor_strips();
         self.paint();
@@ -7534,8 +7564,12 @@ impl App {
         }
         let mut pixels = rgba_mask(&track, ink, 92);
         overlay_rgba(&mut pixels, size, &rgba_mask(&fill, ink, 255), size, 0, 0);
-        let center = self.codex_mark((size as f32 * 0.55).round().max(1.0) as i32);
-        overlay_rgba(&mut pixels, size, &center.px, center.w, (size - center.w) / 2, (size - center.h) / 2);
+        let mark_size = (size as f32 * 0.55).round().max(1.0) as i32;
+        // Matching pixel parity keeps the mark and the ring on the same pixel center.
+        let mark_size = mark_size + (size - mark_size) % 2;
+        let center = self.codex_mark(mark_size);
+        let (x, y) = codex_mark_origin(&center, size, size);
+        overlay_rgba(&mut pixels, size, &center.px, center.w, x, y);
         pixels
     }
 
@@ -7569,15 +7603,12 @@ impl App {
         }
     }
 
-    fn codex_credit_height(&self) -> f32 {
-        if self.codex_quota.as_ref().is_some_and(|q| q.reset_credits.is_some_and(|(count, _)| count > 0)) { 21.0 } else { 0.0 }
-    }
-
     fn codex_card_content(&mut self) -> Rc<CardContent> {
         self.ensure_fonts();
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
-        let (w, pad) = (px(360.0), px(CODEX_CARD_PAD));
+        let (w, pad) = (px(360.0), px(18.0));
+        let room = w - pad * 2;
         let light = self.light;
         let (fg, dim, track) = if light { (rgb(24, 24, 24), rgb(94, 94, 94), rgb(208, 208, 208)) } else { (rgb(247, 247, 247), rgb(182, 182, 182), rgb(72, 72, 72)) };
         let fonts = self.fonts.as_ref().unwrap();
@@ -7586,35 +7617,38 @@ impl App {
         let credits = quota.and_then(|q| q.credits.as_deref()).unwrap_or("—");
         let status = self.codex_status();
         let bar_h = px(5.0).max(2);
-        let credit_height = self.codex_credit_height();
-        let h = px(credit_height + if status.is_some() { 352.0 } else { 332.0 });
+        let h = px(500.0);
         let mut cv = Canvas { w, h, px: vec![0; (w * h) as usize] };
         let icon_size = px(30.0).max(1);
         let mark = self.codex_mark(icon_size);
-        cv.draw_rgba(&mark.px, mark.w, pad + (icon_size - mark.w) / 2, pad + (icon_size - mark.h) / 2, 255);
         let heading = mask("Codex", title, light);
         let title_x = pad + icon_size + px(8.0);
-        cv.draw(&heading, title_x, pad, fg, 255);
-        if let Some(mut plan) = quota.and_then(|q| q.plan.clone()).filter(|p| p != "unknown") {
+        let plan_x = title_x + heading.w + px(6.0);
+        let plan = quota.and_then(|q| q.plan.clone()).filter(|p| p != "unknown").and_then(|mut plan| {
             if let Some(initial) = plan.get_mut(..1) {
                 initial.make_ascii_uppercase();
             }
-            let left = title_x + heading.w + px(6.0);
-            if let Some(plan) = card_age_mask(&plan, title, light, w - px(69.0) - left) {
-                cv.draw(&plan, left, pad, ui::charging_color(light), 255);
-            }
+            card_age_mask(&plan, title, light, w - px(69.0) - plan_x)
+        });
+        let title_h = heading.h.max(plan.as_ref().map_or(0, |m| m.h));
+        let email = quota.and_then(|q| q.email.as_deref()).and_then(|s| card_age_mask(s, small, light, w - pad - title_x));
+        let text_h = title_h + email.as_ref().map_or(0, |m| px(6.0) + m.h);
+        let header_h = text_h.max(icon_size);
+        let header_y = pad + (header_h - text_h) / 2;
+        let (mark_x, mark_y) = codex_mark_origin(&mark, icon_size, header_h);
+        cv.draw_rgba(&mark.px, mark.w, pad + mark_x, pad + mark_y, 255);
+        cv.draw(&heading, title_x, header_y + (title_h - heading.h) / 2, fg, 255);
+        if let Some(plan) = plan {
+            cv.draw(&plan, plan_x, header_y + (title_h - plan.h) / 2, ui::charging_color(light), 255);
         }
-        if let Some(email) = quota.and_then(|q| q.email.as_deref())
-            && let Some(email) = card_age_mask(email, small, light, w - pad - title_x)
-        {
-            cv.draw(&email, title_x, pad + heading.h + px(2.0), dim, 255);
+        if let Some(email) = email {
+            cv.draw(&email, title_x, header_y + title_h + px(6.0), dim, 255);
         }
         for (icon, right) in [(ui::glyph::REFRESH, 53.0), ('\u{E711}', 24.0)] {
             let button = mask(&icon.to_string(), icon_font, light);
             cv.draw(&button, w - px(right) - button.w / 2, px(24.0) - button.h / 2, dim, 255);
         }
-        let mut y = px(58.0);
-        let room = w - pad * 2;
+        let mut y = pad + header_h + px(21.0);
         let now = batteryhub::history::now_secs();
         let today = batteryhub::dashboard::local(now);
         let local_time = |at| {
@@ -7628,7 +7662,6 @@ impl App {
         };
         for (label, window) in CODEX_WINDOWS.into_iter().zip(self.codex_windows()) {
             let name = mask(&tr(label), body, light);
-            cv.draw(&name, pad, y, fg, 255);
             let (value, color) = window.map_or_else(|| ("—".into(), dim), |window| {
                 let color = match window.remaining {
                     0..=20 => ui::low_color(light),
@@ -7638,35 +7671,44 @@ impl App {
                 (format!("{}%", window.remaining), color)
             });
             let value = mask(&value, body, light);
-            cv.draw(&value, w - pad - value.w, y, color, 255);
-            if let Some(reset) = window.and_then(|v| v.resets_at).filter(|&at| at > now) {
+            let value_x = w - pad - value.w;
+            let reset_x = pad + name.w + px(10.0);
+            let reset = window.and_then(|v| v.resets_at).filter(|&at| at > now).and_then(|reset| {
                 let label = if reset - now >= 86_400 {
                     trf("Resets in {time}", &[("time", &fmt_hours((reset - now) as f64 / 3600.0))])
                 } else {
                     trf("Resets at {time}", &[("time", &local_time(reset))])
                 };
-                let reset = mask(&label, small, light);
-                let reset_x = pad + name.w + px(8.0);
-                if reset_x + reset.w + px(6.0) <= w - pad - value.w {
-                    cv.draw(&reset, reset_x, y, dim, 255);
-                }
+                card_age_mask(&label, small, light, value_x - reset_x - px(8.0))
+            });
+            let row_h = name.h.max(value.h).max(reset.as_ref().map_or(0, |m| m.h));
+            cv.draw(&name, pad, y + (row_h - name.h) / 2, fg, 255);
+            cv.draw(&value, value_x, y + (row_h - value.h) / 2, color, 255);
+            if let Some(reset) = reset {
+                cv.draw(&reset, reset_x, y + (row_h - reset.h) / 2, dim, 255);
             }
-            let bar_y = y + name.h.max(value.h) + px(3.0);
+            let bar_y = y + row_h + px(7.0);
             cv.draw(&bar_mask(room, bar_h), pad, bar_y, track, 255);
             if let Some(window) = window.filter(|win| win.remaining > 0) {
                 let filled = (room * i32::from(window.remaining) + 50) / 100;
                 cv.draw(&bar_mask(filled.max(1), bar_h), pad, bar_y, color, 255);
             }
-            y += px(35.0);
+            y = bar_y + bar_h + px(17.0);
         }
+        y += px(4.0);
+        let credit_label = mask(&tr("Codex credits"), body, light);
         let balance = mask(credits, body, light);
-        cv.draw(&mask(&tr("Codex credits"), body, light), pad, y, fg, 255);
-        cv.draw(&balance, w - pad - balance.w, y, fg, 255);
+        let credit_row_h = balance.h.max(credit_label.h);
+        cv.draw(&credit_label, pad, y + (credit_row_h - credit_label.h) / 2, fg, 255);
+        cv.draw(&balance, w - pad - balance.w, y + (credit_row_h - balance.h) / 2, fg, 255);
+        y += credit_row_h;
         if let Some((count, expiry)) = quota.and_then(|q| q.reset_credits).filter(|&(count, _)| count > 0) {
             let count = trf("{count} reset credits", &[("count", &count.to_string())]);
             let label = expiry.map_or_else(|| count.clone(), |at| format!("{count}  ·  {}", trf("Earliest expiry {time}", &[("time", &local_time(at))])));
             if let Some(line) = card_age_mask(&label, small, light, room) {
-                cv.draw(&line, pad, px(151.0), dim, 255);
+                y += px(10.0);
+                cv.draw(&line, pad, y, dim, 255);
+                y += line.h;
             }
         }
         if let Some((pace, eta)) = self.codex_windows()[1].and_then(|week| codex_quota::pace(week, now)) {
@@ -7676,14 +7718,21 @@ impl App {
             let label = eta.map_or_else(|| pace.clone(), |at| format!("{pace}  ·  {}", trf("Estimated limit {time}", &[("time", &local_time(at))])));
             if let Some(line) = card_age_mask(&label, small, light, room) {
                 let color = if eta.is_some() { if light { rgb(145, 96, 0) } else { rgb(255, 228, 70) } } else { dim };
-                cv.draw(&line, pad, px(151.0 + credit_height), color, 255);
+                y += px(10.0);
+                cv.draw(&line, pad, y, color, 255);
+                y += line.h;
             }
         }
-        cv.draw(&mask(&tr("Local token usage"), body, light), pad, px(173.0 + credit_height), fg, 255);
-        let stride = (room / codex_usage::WEEKS as i32).max(1);
-        let cell_size = (stride - px(2.0)).max(1);
-        let cell = bar_mask(cell_size, cell_size);
-        let grid_y = px(CODEX_GRID_Y + credit_height);
+        y += px(18.0);
+        let title = mask(&tr("Local token usage"), body, light);
+        cv.draw(&title, pad, y, fg, 255);
+        let step = (room / codex_usage::WEEKS as i32).max(1);
+        let cell_size = (step - px(3.0)).max(1);
+        let grid = CodexGrid { left: pad, top: y + title.h + px(10.0), step, cell: cell_size };
+        self.codex_grid = Some(grid);
+        let mut square = Canvas { w: cell_size, h: cell_size, px: vec![0; (cell_size * cell_size) as usize] };
+        square.round_rect(0, px(3.0).min(cell_size / 2), rgb(255, 255, 255), 255);
+        let cell = Mask { w: cell_size, h: cell_size, a: square.px.into_iter().map(|p| (p >> 24) as u8).collect() };
         let heatmap = self.codex_usage.as_ref();
         let max = heatmap.map_or(0, |grid| grid.counts.iter().copied().max().unwrap_or(0));
         let selected = heatmap.map(|grid| self.codex_day.filter(|&i| i <= grid.today).unwrap_or(grid.today));
@@ -7696,12 +7745,8 @@ impl App {
                 let strength = ((tokens as f64).log10() / (max as f64).log10().max(1.0)).powi(3) as f32;
                 mix_color(track, ui::charging_color(light), (0.35 + strength * 0.65).min(1.0))
             } else { track };
-            let (x, y) = (pad + (i / 7) as i32 * stride, grid_y + (i % 7) as i32 * stride);
+            let (x, y) = (grid.left + (i / 7) as i32 * grid.step, grid.top + (i % 7) as i32 * grid.step);
             cv.draw(&cell, x, y, color, 255);
-            if selected == Some(i) && self.codex_day.is_some() {
-                let line = bar_mask(cell_size, px(1.0).max(1));
-                cv.draw(&line, x, y, fg, 150);
-            }
         }
         let details = match (heatmap, selected) {
             (Some(grid), Some(index)) => {
@@ -7714,16 +7759,24 @@ impl App {
             _ if self.codex_usage_pending => tr("Reading local token usage…"),
             _ => tr("No local token usage"),
         };
+        y = grid.top + grid.step * 6 + grid.cell + px(10.0);
         if let Some(details) = card_age_mask(&details, small, light, room) {
-            cv.draw(&details, pad, grid_y + stride * 7 + px(2.0), dim, 255);
+            cv.draw(&details, pad, y, dim, 255);
         }
+        y += px(15.0);
         if let Some(quota) = quota {
             let footer = mask(&trf("Last updated {time}", &[("time", &local_time(quota.updated_at))]), small, light);
-            cv.draw(&footer, w - pad - footer.w, px(314.0 + credit_height), dim, 255);
+            y += px(7.0);
+            cv.draw(&footer, w - pad - footer.w, y, dim, 255);
+            y += footer.h;
         }
         if let Some(status) = status.and_then(|text| card_age_mask(&text, small, light, room)) {
-            cv.draw(&status, pad, px(334.0 + credit_height), dim, 255);
+            y += px(10.0);
+            cv.draw(&status, pad, y, dim, 255);
+            y += status.h;
         }
+        let h = (y + pad).min(cv.h);
+        cv.px.truncate((w * h) as usize);
         Rc::new(CardContent { sig: 0, key: CODEX_KEY.into(), w, h, px: cv.px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() })
     }
 
@@ -10801,6 +10854,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_mark_centres_its_visible_bounds() {
+        let mut mark = batteryhub::custom_icon::Sprite { w: 6, h: 6, px: vec![0; 36] };
+        for y in 0..4 {
+            for x in 3..5 {
+                mark.px[y * 6 + x] = 0xFFFF_FFFF;
+            }
+        }
+        mark.px[30] = 0x0100_0000;
+        assert_eq!(codex_mark_origin(&mark, 12, 14), (2, 5));
+    }
+
+    #[test]
+    fn codex_grid_hover_uses_the_rendered_cells() {
+        let grid = CodexGrid { left: 20, top: 120, step: 14, cell: 11 };
+        assert_eq!(grid.day_at(POINT { x: 35, y: 149 }), Some(9));
+        assert_eq!(grid.day_at(POINT { x: 32, y: 149 }), None);
+        assert_eq!(grid.day_at(POINT { x: 35, y: 119 }), None);
+    }
 
     #[test]
     fn stored_releases() {
