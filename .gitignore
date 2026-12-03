@@ -1,4 +1,7 @@
 /target/
 /installer/target/
+/.build-temp/
+/.build-target/
+/.build-codex/
 # Built setup files: upload them to a GitHub release instead of committing them.
 /release/
