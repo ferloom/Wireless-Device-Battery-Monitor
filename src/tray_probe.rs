@@ -103,7 +103,7 @@ pub fn tray_left(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32) -> TrayEdge 
         let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let c = g.get_or_insert_with(Cache::default);
         match c.known.get(&key) {
-            Some(e) => (e.from_right.map_or(TrayEdge::Unknown, |d| TrayEdge::Known(hi - d)), e.dirty || e.bar != r || e.at.elapsed() >= REFRESH),
+            Some(e) => (cached_edge(e, r, hi), e.dirty || e.bar != r || e.at.elapsed() >= REFRESH),
             None => {
                 let since = *c.asked.entry(key).or_insert_with(Instant::now);
                 (if since.elapsed() < FIRST_WAIT { TrayEdge::Pending } else { TrayEdge::Unknown }, true)
@@ -131,7 +131,7 @@ pub fn tray_left(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32) -> TrayEdge 
 }
 
 /// The main taskbar's notification area changed size (e.g. the notification bell appeared or the
-/// date got longer): check every taskbar again, keeping the current answers until then.
+/// date got longer): check every taskbar again. Callers see `Pending` until the new edge answers.
 pub fn taskbars_changed() {
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = g.as_mut() {
@@ -253,6 +253,20 @@ pub fn left_refresh_soon() {
     LEFT_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Whether the taskbar's item snapshot belongs to the current layout generation. A cache entry
+/// may still be useful during ordinary periodic refreshes, but it must not be used while Explorer
+/// is rearranging the taskbar and the worker has not answered for the new generation yet.
+pub fn items_ready(bar: HWND, bar_rect: RECT) -> bool {
+    let key = bar.0 as isize;
+    let r = (bar_rect.left, bar_rect.top, bar_rect.right, bar_rect.bottom);
+    let generation = LEFT_GEN.load(Ordering::SeqCst);
+    LEFT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+        .is_some_and(|e| same_bar(e.bar, r) && e.generation == generation)
+}
+
 /// Screen x right after the items that start at the taskbar's left end: Start, search, task view
 /// and the task buttons when they are aligned left, or the widgets (weather) button when the task
 /// buttons are centred; the taskbar's own left edge when nothing starts there. None until the
@@ -335,9 +349,9 @@ pub fn last_item_end(items: &[(i32, i32)], bar_left: i32, limit: i32, exclude: &
 /// first answer. Checked again after `max_age`, and after `left_refresh_soon` (a window opened or
 /// closed). Horizontal taskbars only.
 ///
-/// `shown`: the widget is on this taskbar now. It is then hidden only on a fresh answer: an
-/// older one is checked again first (the widget got wider, or an item was there only for a
-/// moment), and the widget stays meanwhile, instead of being hidden until `max_age` is up.
+/// `shown`: the widget is on this taskbar now. During an ordinary age refresh, an older answer is
+/// checked again first and the widget stays meanwhile. A layout generation change returns `None`
+/// until the new answer is ready, so placement cannot use coordinates from before the transition.
 #[allow(clippy::too_many_arguments)]
 pub fn room(bar: HWND, bar_rect: RECT, x0: i32, x1: i32, notify: HWND, msg: u32, max_age: Duration, shown: bool) -> Option<bool> {
     let v = items(bar, bar_rect, notify, msg, max_age)?;
@@ -357,7 +371,7 @@ pub fn room(bar: HWND, bar_rect: RECT, x0: i32, x1: i32, notify: HWND, msg: u32,
                 left_refresh_soon();
                 let _ = items(bar, bar_rect, notify, msg, max_age);
             }
-            return Some(true);
+            return None;
         }
     }
     crate::util::debug_log(|| format!("room {x0}..{x1}: no room (shown={shown}), covers {blockers:?}"));
@@ -399,7 +413,7 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
         let mut g = LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
         match m.get(&key) {
-            Some(e) if same_bar(e.bar, r) => (Some(e.items.clone()), e.at.elapsed() >= max_age || e.generation != generation),
+            Some(e) if same_bar(e.bar, r) => (cached_items(e, r, generation), e.at.elapsed() >= max_age || e.generation != generation),
             _ => (None, true),
         }
     };
@@ -420,7 +434,8 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
                 let widgets = if blind { old.map(|o| o.1).unwrap_or_default() } else { widgets };
                 let old = m.insert(key, LeftEntry { bar: r, items: items.clone(), widgets, at: Instant::now(), generation });
                 m.retain(|_, e| e.at.elapsed() < Duration::from_secs(600));
-                old.is_none_or(|o| o.items != items || !same_bar(o.bar, r))
+                // A caller waiting for this generation must wake even if the coordinates match.
+                old.is_none_or(|o| o.items != items || !same_bar(o.bar, r) || o.generation != generation)
             };
             // A microphone / location / camera icon can appear without any task button changing.
             // Every cached tray edge is then out of date, including the other monitors'. An answer
@@ -446,6 +461,22 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
         });
     }
     known
+}
+
+/// Return a cached item snapshot only after the worker has answered for this taskbar's current
+/// generation. Returning `None` while stale keeps callers from placing a widget with coordinates
+/// from before Explorer's layout transition.
+fn cached_items(entry: &LeftEntry, bar: (i32, i32, i32, i32), generation: u32) -> Option<Vec<(i32, i32)>> {
+    (same_bar(entry.bar, bar) && entry.generation == generation).then(|| entry.items.clone())
+}
+
+/// A dirty tray cache is an in-flight layout transition. Keep the old edge out of placement until
+/// the background UI Automation probe has answered.
+fn cached_edge(entry: &Entry, bar: (i32, i32, i32, i32), hi: i32) -> TrayEdge {
+    if entry.dirty || entry.bar != bar {
+        return TrayEdge::Pending;
+    }
+    entry.from_right.map_or(TrayEdge::Unknown, |d| TrayEdge::Known(hi - d))
 }
 
 /// The same taskbar (left, top, right, bottom) as far as its items' x go: same width and height,
@@ -483,6 +514,14 @@ pub fn left_chain_end(items: &[(i32, i32)], bar_left: i32, bar_h: i32) -> i32 {
     end
 }
 
+/// Flyout content may cross the taskbar edge during an animation; it does not occupy a button slot.
+fn horizontal_taskbar_item(b: RECT, bar: RECT) -> bool {
+    b.right > b.left && b.bottom > b.top
+        && (b.right - b.left) * 3 <= bar.right - bar.left
+        && b.right > bar.left && b.left < bar.right
+        && b.top >= bar.top - EDGE_TOLERANCE && b.bottom <= bar.bottom + EDGE_TOLERANCE
+}
+
 /// The taskbar's own items (buttons), as (left, right) in screen x: not the notification area,
 /// not containers spanning a large part of the taskbar, and not BatteryHub's own windows.
 /// Returns (the items, the notification-area icons, the Windows Widgets button).
@@ -494,7 +533,6 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>, 
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let mut rb = RECT::default();
             GetWindowRect(HWND(bar as *mut _), &mut rb)?;
-            let width = rb.right - rb.left;
             let mut props = vec![UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ProcessIdPropertyId];
             if crate::util::debug_on() {
                 props.push(UIA_NamePropertyId);
@@ -505,17 +543,12 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>, 
             let mut widgets = Vec::new();
             for e in all {
                 let b = e.CachedBoundingRectangle()?;
-                if b.right <= b.left || b.bottom <= b.top || (b.right - b.left) * 3 > width {
+                if !horizontal_taskbar_item(b, rb) {
                     continue;
                 }
                 // A collapsed or clipped item still reports a rectangle. It is not on the
                 // taskbar, so it must not make us think there is no room for the widget.
                 if e.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(false) {
-                    continue;
-                }
-                // UI Automation also exposes XAML elements reaching outside the taskbar window.
-                // They are not buttons competing for the widget's place.
-                if b.right <= rb.left || b.left >= rb.right || b.bottom <= rb.top || b.top >= rb.bottom {
                     continue;
                 }
                 let id = e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default();
@@ -548,7 +581,7 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>, 
             }
             if island {
                 for b in foreign_windows(HWND(bar as *mut _)) {
-                    if b.right > b.left && b.bottom > b.top && (b.right - b.left) * 3 <= width && b.right > rb.left && b.left < rb.right && b.bottom > rb.top && b.top < rb.bottom {
+                    if b.right > b.left && b.bottom > b.top && (b.right - b.left) * 3 <= rb.right - rb.left && b.right > rb.left && b.left < rb.right && b.bottom > rb.top && b.top < rb.bottom {
                         out.push((b.left, b.right, if crate::util::debug_on() { "window//".into() } else { String::new() }));
                     }
                 }
@@ -573,6 +606,19 @@ fn drop_inside_tray(items: &mut Vec<(i32, i32, String)>, tray: &[(i32, i32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_flyout_content_crossing_the_taskbar_is_not_a_task_button() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        for x in [0, -1920] {
+            let bar = rect(x, 1032, x + 1920, 1080);
+            assert!(horizontal_taskbar_item(rect(x + 700, 1036, x + 744, 1076), bar));
+            assert!(horizontal_taskbar_item(rect(x + 700, 1030, x + 744, 1082), bar));
+            assert!(!horizontal_taskbar_item(rect(x + 1400, 800, x + 1700, 1040), bar));
+            assert!(!horizontal_taskbar_item(rect(x + 1400, 1060, x + 1700, 1200), bar));
+            assert!(!horizontal_taskbar_item(rect(x + 700, 900, x + 744, 1000), bar));
+        }
+    }
 
     #[test]
     fn pictures_inside_tray_icons_are_not_items() {
@@ -654,6 +700,24 @@ mod tests {
         // Taller (other icon size or DPI) or wider: its items moved.
         assert!(!same_bar(shown, (0, 1020, 1920, 1080)));
         assert!(!same_bar(shown, (0, 1032, 1910, 1080)));
+    }
+
+    #[test]
+    fn an_old_item_snapshot_is_not_used_for_a_new_layout_generation() {
+        let bar = (0, 1032, 1920, 1080);
+        let entry = LeftEntry { bar, items: vec![(0, 55), (700, 744)], widgets: Vec::new(), at: Instant::now(), generation: 7 };
+        assert_eq!(cached_items(&entry, bar, 7), Some(vec![(0, 55), (700, 744)]));
+        assert_eq!(cached_items(&entry, bar, 8), None);
+        assert_eq!(cached_items(&entry, (0, 1032, 1910, 1080), 7), None);
+    }
+
+    #[test]
+    fn a_dirty_tray_edge_stays_pending_until_the_probe_answers() {
+        let bar = (0, 1032, 1920, 1080);
+        let entry = Entry { bar, from_right: Some(120), at: Instant::now(), dirty: true };
+        assert_eq!(cached_edge(&entry, bar, 1920), TrayEdge::Pending);
+        let clean = Entry { dirty: false, ..entry };
+        assert_eq!(cached_edge(&clean, bar, 1920), TrayEdge::Known(1800));
     }
 
     #[test]
