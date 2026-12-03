@@ -7,6 +7,8 @@
 
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
+#[path = "taskbar/native_space.rs"]
+mod native_space;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -58,6 +60,8 @@ const WM_SAME_NAME_PROMPT: u32 = WM_APP + 10;
 const REDRAW_EVERY: std::time::Duration = std::time::Duration::from_millis(2_900);
 /// A widget drawn as rings for lack of room stays so at least this long.
 const REGROW_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+/// Explorer's popup animation is not evidence that the user's style no longer fits.
+const SQUEEZE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Opens the menu a notification-area icon asked for (see WM_TRAY).
 const WM_TRAY_MENU: u32 = WM_APP + 32;
@@ -70,6 +74,8 @@ const WM_FOREGROUND: u32 = WM_APP + 20;
 const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 /// A background DPI write (switch a stage, or change its value) finished.
 const WM_DPI_DONE: u32 = WM_APP + 33;
+/// Explorer showed, hid or moved a taskbar/tray window (including an existing overflow popup).
+const WM_TASKBAR_LAYOUT: u32 = WM_APP + 34;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;
@@ -92,8 +98,8 @@ const TIMER_SLIDE: usize = 23;
 const TIMER_MIRROR_IN: usize = 24;
 /// Frames of the widget gliding to a new place or height (GLIDE_MS).
 const TIMER_GLIDE: usize = 25;
-/// The taskbar's items checked again soon after a window opens or closes (its task button comes
-/// or goes): LEFT_PROBES times beside the icons, once next to the clock.
+/// The taskbar layout checked again soon after a window opens or closes: several times while
+/// the widget follows the icons or while the notification-area overflow settles.
 const TIMER_LEFT_PROBE: usize = 26;
 /// Frames of the charging animation (green light passing over charging devices).
 const TIMER_CHARGE: usize = 27;
@@ -103,6 +109,8 @@ const TIMER_RING_CHARGE: usize = 29;
 const TIMER_VIBRATION: usize = 30;
 /// The hover card's relative measurement time is about to change.
 const TIMER_CARD_AGE: usize = 32;
+/// Apply a completed layout probe without starting another probe from its own result.
+const TIMER_LAYOUT_SETTLE: usize = 33;
 /// Private memory the widget may keep resident; more is handed back to Windows at the next look.
 const KEEP_RESIDENT: usize = 1536 * 1024;
 /// Not more often: memory handed back and used again at once costs page faults and CPU spikes
@@ -119,6 +127,10 @@ const RING_GAP: f32 = 0.2;
 /// One pass of the charging animation over a device.
 const CHARGE_SWEEP_MS: f32 = 1800.0;
 const LEFT_PROBES: u8 = 4;
+/// The notification-area overflow window makes Explorer rearrange the tray in several short
+/// steps. Recheck the widget at a higher rate while that layout settles.
+const TRAY_LAYOUT_PROBES: u8 = 8;
+const TRAY_LAYOUT_PROBE_MS: u32 = 75;
 /// Checks of the taskbar's items after its icons were aligned anew: Explorer moves them (and the
 /// weather button) over a second or two.
 const ALIGN_PROBES: u8 = 12;
@@ -264,6 +276,8 @@ const AUTO_UPDATE_RETRIES: u32 = 8;
 /// answer used to hide the owner, which dismissed the menu and left the widget seemingly dead
 /// until the next placement tick put it back.
 static MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Coalesce Explorer's layout events; the callback never borrows App or calls UI Automation.
+static TASKBAR_LAYOUT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Guards `MENU_OPEN` for the whole life of one menu: ignores a second right-click while a menu is
 /// already up (nested menus also confused the owner-drawn menu style) and always clears the flag,
@@ -296,8 +310,6 @@ const CROWDED_CONFIRM_TICKS: u32 = 3;
 /// Ticks without room before the widget gives way to notification-area icons: Windows' own tray
 /// indicators come and go for several seconds, which must not switch modes and back (#609).
 const CROWDED_ENTER_TICKS: u32 = 15;
-/// A shown widget without room stays that long (following the notification area) before it hides.
-const NO_ROOM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// Seconds without room before a notification says so: Windows' own indicators (microphone,
 /// location) take the space for a short while.
 const ROOM_SAID_TICKS: u32 = 30;
@@ -674,6 +686,7 @@ struct App {
     taskbar_created: u32,
     use_tray_space: bool,
     tray_space: tray_space::Reservation,
+    native_space: RefCell<native_space::Reservations>,
     /// (taskbar client height, DPI, light theme) the strip was last rendered for; a change (e.g.
     /// after leaving full screen, a DPI or theme change) triggers a fresh render.
     painted_for: (i32, u32, bool),
@@ -706,7 +719,10 @@ struct App {
     glide: Option<(POINT, POINT, Instant)>,
     /// Copies on other monitors gliding to a new place (screen coordinates): (copy, from, to, when).
     mirror_glides: RefCell<Vec<(HWND, POINT, POINT, Instant)>>,
-    /// Checks of the taskbar's left end left after a window opened or closed.
+    /// Explorer is rearranging the taskbar. During this short transition, widgets must snap to
+    /// their latest coordinates instead of gliding through task buttons.
+    snap_layout: bool,
+    /// Short-lived placement checks after Explorer starts rearranging the taskbar.
     left_probes: u8,
     /// The taskbar icons' alignment last seen (centred), to look at the items again when it changes.
     centred: Option<bool>,
@@ -717,8 +733,6 @@ struct App {
     crowded: bool,
     /// Consecutive ticks with the opposite room answer, before switching modes (#609).
     crowded_ticks: u32,
-    /// Since when the main widget has had no room.
-    no_room_since: Option<Instant>,
     /// Devices whose last reading dropped to 0 % at once, not yet confirmed (see doubt_zero).
     zero_once: HashSet<String>,
     /// Phones with "Rising level means charging": (last level, charging as worked out, when the
@@ -783,9 +797,8 @@ struct App {
     level_frame: bool,
     /// When each popup widget was last drawn again just in case (see place_widget).
     redrawn: HashMap<isize, Instant>,
-    /// Widgets drawn in the ring style (narrower) because their own style has no room, each with
-    /// the moment it became so.
-    squeezed: RefCell<HashMap<isize, Instant>>,
+    /// Per-widget confirmation of a lasting shortage and temporary ring compression.
+    squeezed: RefCell<HashMap<isize, Squeeze>>,
     /// Widgets that just changed between the two: they pop in once drawn (WM_RESQUEEZE).
     resqueezed: RefCell<Vec<HWND>>,
     /// Width a squeezed widget would have in the style the user chose.
@@ -1299,9 +1312,24 @@ struct Mask {
 
 /// Reserve the width of the digits currently displayed, keeping the text against the icon.
 fn sensor_mask(m: Mask, label: &str, font: HFONT, light: bool) -> Mask {
-    let sample: String = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
-    let template = mask(&sample, font, light);
-    let (w, h) = (m.w.max(template.w), m.h.max(template.h));
+    // Cropped ink is not tabular even when the font's digit advances are. In particular,
+    // "9" can be a pixel wider than "8". Reserve the widest combination at each digit position
+    // so changing a reading cannot resize the widget and move its neighbours.
+    let sample: Vec<char> = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
+    let template = mask(&sample.iter().collect::<String>(), font, light);
+    let (mut w, mut h) = (template.w, template.h);
+    for (index, _) in label.chars().enumerate().filter(|(_, c)| c.is_ascii_digit()) {
+        let mut variant = sample.clone();
+        let mut widest = template.w;
+        for digit in '0'..='9' {
+            variant[index] = digit;
+            let probe = mask(&variant.iter().collect::<String>(), font, light);
+            widest = widest.max(probe.w);
+            h = h.max(probe.h);
+        }
+        w += widest - template.w;
+    }
+    let (w, h) = (m.w.max(w), m.h.max(h));
     if (w, h) == (m.w, m.h) {
         return m;
     }
@@ -2428,7 +2456,8 @@ impl App {
             // A new size: its placement below gives it the image together with its new place.
             if resized && self.mirrors.iter().any(|m| m.1 == strip) {
                 grown.push(strip);
-            } else if !self.popping(strip) {
+            }
+            if !self.popping(strip) {
                 self.push(strip);
             }
         }
@@ -2456,6 +2485,7 @@ impl App {
                 self.place_widget(bar, strip);
             }
         }
+        self.protect_native_widgets();
     }
 
     /// The items of one widget: all but its hidden devices, and the "no devices found" glyph
@@ -2510,9 +2540,10 @@ impl App {
             let resized = before != v.size;
             self.views.insert(key, v);
             // A new size: its placement gives it the image together with its new place.
-            if !resized && !self.popping(strip) {
+            if !self.popping(strip) {
                 self.push(strip);
-            } else if self.drag.is_none() {
+            }
+            if resized && self.drag.is_none() {
                 self.place_widget(bar, strip);
             }
         }
@@ -3125,7 +3156,7 @@ impl App {
         let key = strip.0 as isize;
         let (own_ring, own_ring_percent, own_show_bar) = (self.ring, self.ring_percent, self.show_bar);
         let known = self.level_frame && self.full_w.contains_key(&key) && self.levels_changing();
-        if !(own_ring && !own_ring_percent && !own_show_bar) && !t.vertical && self.squeezed.borrow().contains_key(&key) {
+        if (!own_ring || own_ring_percent || own_show_bar) && !t.vertical && self.squeezed.borrow().get(&key).is_some_and(Squeeze::active) {
             // How wide it would be as chosen (it goes back to that as soon as that fits).
             if !known {
                 let pieces = self.pieces(items, t.s, false);
@@ -3160,47 +3191,139 @@ impl App {
 
     /// Whether the widget in `strip` fits at client `left`, `top` of `bar`, `w` wide.
     #[allow(clippy::too_many_arguments)]
-    fn fits_at(&self, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, lay: &Layout, shown: bool) -> bool {
+    fn fits_at(&self, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, lay: &Layout, shown: bool) -> Option<bool> {
         let mut x0 = POINT { x: left, y: top };
         unsafe {
             let _ = ClientToScreen(bar, &mut x0);
         }
         // Put there with the mouse: stays there.
         let age = if lay.side != SIDE_RIGHT { ROOM_LEFT_AGE } else { ROOM_AGE };
-        lay.side == SIDE_FREE
-            || batteryhub::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown).is_none_or(|r| r) && x0.x + w <= right
+        if lay.side == SIDE_FREE {
+            return Some(true);
+        }
+        if x0.x < br.left || x0.x + w > right {
+            return Some(false);
+        }
+        if let Some(room) = self.native_room_at(bar, br, left, w, right, lay) {
+            return Some(room);
+        }
+        batteryhub::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown)
+            .map(|room| room && x0.x + w <= right)
+    }
+
+    /// Classic taskbars clip their task buttons to a real child window. Reserve the strip's
+    /// space before waiting on UI Automation, whose answer may still contain the unshrunk buttons.
+    #[allow(clippy::too_many_arguments)]
+    fn native_room_at(&self, bar: HWND, br: RECT, left: i32, w: i32, right: i32, lay: &Layout) -> Option<bool> {
+        if lay.side != SIDE_RIGHT {
+            return None;
+        }
+        let buttons = native_task_buttons(bar)?;
+        let mut at = POINT { x: left, y: 0 };
+        unsafe {
+            if !ClientToScreen(bar, &mut at).as_bool() {
+                return Some(false);
+            }
+        }
+        if at.x < br.left || at.x + w > right || !batteryhub::tray_probe::has_room(&foreign_widgets(bar), left, left + w) {
+            return Some(false);
+        }
+        // A second widget, or the old position while this one is about to move, needs its space
+        // too. Never expand the task buttons underneath either visible widget.
+        let mut edge = at.x;
+        for &(host, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.sensor_strips) {
+            let mut r = RECT::default();
+            unsafe {
+                if host == bar && self.layout_of(strip).side == SIDE_RIGHT && IsWindowVisible(strip).as_bool() && GetWindowRect(strip, &mut r).is_ok() {
+                    edge = edge.min(r.left);
+                }
+            }
+        }
+        Some(self.native_space.borrow_mut().reserve(bar, buttons, edge))
+    }
+
+    /// Explorer may restore its full button area before the asynchronous layout probe answers.
+    /// Repair that reservation without moving or repainting any of the visible widgets.
+    fn protect_native_widgets(&self) {
+        let mut edges = HashMap::<isize, (HWND, i32)>::new();
+        for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.sensor_strips) {
+            let mut r = RECT::default();
+            unsafe {
+                if IsWindowVisible(strip).as_bool() && GetWindowRect(strip, &mut r).is_ok()
+                    && (self.layout_of(strip).side == SIDE_RIGHT || self.native_space.borrow().covers(bar, r))
+                    && let Some(buttons) = native_task_buttons(bar)
+                {
+                    let entry = edges.entry(bar.0 as isize).or_insert((buttons, r.left));
+                    entry.1 = entry.1.min(r.left);
+                }
+            }
+        }
+        let mut space = self.native_space.borrow_mut();
+        space.retain(&edges.keys().copied().collect());
+        for (bar, (buttons, edge)) in edges {
+            space.reserve(HWND(bar as *mut c_void), buttons, edge);
+        }
+    }
+
+    /// A pending style decision may keep an old image, but never at a confirmed collision.
+    /// Check the real window's width, which can differ from the next rendered bitmap's width.
+    fn keep_safe_placement(&self, bar: HWND, strip: HWND, br: RECT, right: i32, lay: &Layout) -> bool {
+        self.mirror_glides.borrow_mut().retain(|g| g.0 != strip);
+        unsafe {
+            if !IsWindowVisible(strip).as_bool() {
+                return false;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(strip, &mut r).is_err() {
+                return false;
+            }
+            let mut at = POINT { x: r.left, y: r.top };
+            let _ = ScreenToClient(bar, &mut at);
+            if self.fits_at(bar, br, at.x, at.y, r.right - r.left, right, lay, false) == Some(false) {
+                let _ = ShowWindow(strip, SW_HIDE);
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether the widget in `strip` has room (see `fits_at`). One without room in the user's
     /// style is first drawn as rings; only when those don't fit either is there no room.
     #[allow(clippy::too_many_arguments)]
-    fn room_or_squeeze(&self, strip: HWND, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, s: f32, lay: &Layout) -> bool {
+    fn room_or_squeeze(&self, strip: HWND, bar: HWND, br: RECT, left: i32, top: i32, w: i32, right: i32, s: f32, lay: &Layout) -> Option<bool> {
         let key = strip.0 as isize;
-        let squeezed = self.squeezed.borrow().contains_key(&key);
+        let squeezed = self.squeezed.borrow().get(&key).is_some_and(Squeeze::active);
         let shown = unsafe { IsWindowVisible(strip).as_bool() };
-        let fits = self.fits_at(bar, br, left, top, w, right, lay, shown);
-        let lk = self.look_for_bar(bar);
-        let (now, room) = squeeze_step(!(lk.ring && !lk.ring_percent && !lk.show_bar), squeezed, fits, || {
-            // Should "fits as rings" and "fits as chosen" ever disagree, it changes at most once in
-            // REGROW_AFTER instead of redrawing itself in a loop.
-            if self.squeezed.borrow().get(&key).is_some_and(|since| since.elapsed() < REGROW_AFTER) {
-                return false;
-            }
-            let Some(&full) = self.full_w.get(&key) else { return false };
-            // `shown` false: only a real answer lets it grow again.
-            self.spot_left(strip, bar, br, right, full, s, lay).is_some_and(|l| self.fits_at(bar, br, l, top, full, right, lay, false))
-        });
+        let native = self.native_room_at(bar, br, left, w, right, lay);
+        let mut fits = native.or_else(|| self.fits_at(bar, br, left, top, w, right, lay, shown));
+        let mut full = if squeezed {
+            self.full_w.get(&key).and_then(|&full| {
+                self.spot_left(strip, bar, br, right, full, s, lay)
+                    .and_then(|l| self.fits_at(bar, br, l, top, full, right, lay, false))
+            })
+        } else {
+            None
+        };
+        if native.is_none() && lay.side != SIDE_FREE && !batteryhub::tray_probe::items_ready(bar, br) {
+            // A room check may itself request a newer snapshot. Neither width is confirmed then.
+            fits = None;
+            full = None;
+        }
+        let (now, room) = {
+            let mut states = self.squeezed.borrow_mut();
+            let state = states.entry(key).or_default();
+            let look = self.look_for_bar(bar);
+            let room = state.step(!look.ring || look.ring_percent || look.show_bar, self.left_probes > 0 || self.snap_layout, fits, full, Instant::now());
+            (state.active(), room)
+        };
         if now != squeezed {
             dbg_log(&format!("widget {key:X}: drawn as rings for lack of room: {now}"));
-            if now {
-                self.squeezed.borrow_mut().insert(key, Instant::now());
-            } else {
-                self.squeezed.borrow_mut().remove(&key);
-            }
             self.resqueezed.borrow_mut().push(strip);
             unsafe {
                 let _ = PostMessageW(Some(self.main), WM_RESQUEEZE, WPARAM(0), LPARAM(0));
             }
+            // The current bitmap still has the previous style's width. Place after it is redrawn.
+            return None;
         }
         room
     }
@@ -3595,6 +3718,7 @@ impl App {
     /// Changes the look of the widget the menu was opened on (every widget's while they mirror
     /// the main one). `device` is the one whose "Show on the taskbar" changes, if any.
     fn set_look(&mut self, strip: HWND, device: Option<&str>, f: impl FnOnce(&mut Look)) {
+        let before = self.look_for_bar(self.bar_of(strip));
         let bar = self.bar_of(strip);
         let also: HashSet<String> = self.hidden.iter().cloned().chain(device.map(str::to_string)).collect();
         match self.widget_strip(bar) {
@@ -3636,11 +3760,29 @@ impl App {
                 self.hidden = look.hidden;
             }
         }
+        let after = self.look_for_bar(bar);
+        if (before.ring, before.compact, before.percent_off, before.ring_percent, before.show_bar)
+            != (after.ring, after.compact, after.percent_off, after.ring_percent, after.show_bar) {
+            // A menu choice takes effect immediately, even if the old look was compressed.
+            self.reset_squeeze_for_bar(bar);
+        }
         self.card_cache.clear();
         self.sync_sensor_thread();
         self.last_place = Default::default();
         self.paint();
         self.tick();
+    }
+
+    fn reset_squeeze_for_bar(&mut self, bar: HWND) {
+        let widgets: Vec<_> = std::iter::once((self.taskbar, self.strip))
+            .chain(self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).copied())
+            .filter(|(b, _)| self.mirroring || *b == bar)
+            .map(|(_, w)| w.0 as isize)
+            .collect();
+        for key in widgets {
+            self.squeezed.borrow_mut().remove(&key);
+            self.full_w.remove(&key);
+        }
     }
 
     /// A new style pops in on every widget it changed (the menu was opened on `strip`): all of
@@ -3696,6 +3838,8 @@ impl App {
         save_dword("TextBold", bold as u32);
         self.fonts = None;
         self.fonts_more.clear();
+        self.squeezed.borrow_mut().clear();
+        self.full_w.clear();
         self.last_place = Default::default();
         self.paint();
         self.tick();
@@ -3917,7 +4061,8 @@ impl App {
                 let pad = (4.0 * s) as i32;
                 let mut others = foreign_widgets(bar);
                 let mut floor = 0;
-                if let Some((items, end)) = tp::items_and_buttons_end(bar, br, self.main, WM_TRAY_PROBED, ROOM_AGE, taskbar_centred()) {
+                if native_task_buttons(bar).is_none()
+                    && let Some((items, end)) = tp::items_and_buttons_end(bar, br, self.main, WM_TRAY_PROBED, ROOM_AGE, taskbar_centred()) {
                     others.extend(items.iter().map(|&(a, b)| (to_client(a), to_client(b))));
                     floor = to_client(end) + pad;
                 }
@@ -3998,17 +4143,34 @@ impl App {
 
     /// Like push_px, and moves the window to `at` (screen) in the same step: a copy that changes
     /// size and place shows the new image in the new place at once, never for a frame in between.
-    fn push_px_at(&self, strip: HWND, px: &[u32], size: SIZE, at: Option<POINT>) {
-        self.push_alpha(strip, px, size, at, 255);
+    fn push_px_at(&self, strip: HWND, px: &[u32], size: SIZE, at: Option<POINT>) -> bool {
+        self.push_alpha(strip, px, size, at, 255)
     }
 
     /// push_px_at at the window opacity `alpha`.
-    fn push_alpha(&self, strip: HWND, px: &[u32], size: SIZE, at: Option<POINT>, alpha: u8) {
+    fn push_alpha(&self, strip: HWND, px: &[u32], size: SIZE, at: Option<POINT>, alpha: u8) -> bool {
         let (w, h) = (size.cx, size.cy);
         if strip.0.is_null() || px.len() != (w * h) as usize {
-            return;
+            return false;
         }
         unsafe {
+            // A render can finish before its new placement is known. Keep the displayed bitmap
+            // and width together until placement supplies a destination; never grow at the old x.
+            if at.is_none() {
+                let mut r = RECT::default();
+                if GetWindowRect(strip, &mut r).is_err() || r.right - r.left != w || r.bottom - r.top != h {
+                    return false;
+                }
+            }
+            // Keep this wrapper's destination in screen coordinates. Layered child windows
+            // interpret the update position in their parent's client coordinates instead.
+            let mut destination = at;
+            if is_child(strip) && let Some(p) = destination.as_mut() {
+                let Ok(parent) = GetParent(strip) else { return false };
+                if !ScreenToClient(parent, p).as_bool() {
+                    return false;
+                }
+            }
             let screen = GetDC(None);
             let mem = CreateCompatibleDC(Some(screen));
             let bmi = BITMAPINFO {
@@ -4024,17 +4186,48 @@ impl App {
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            if let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let updated = if let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
                 let ob = SelectObject(mem, HGDIOBJ(bmp.0));
                 let src = POINT::default();
                 let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let _ = UpdateLayeredWindow(strip, Some(screen), at.as_ref().map(|p| p as *const POINT), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&bf), ULW_ALPHA);
+                let updated = UpdateLayeredWindow(strip, Some(screen), destination.as_ref().map(|p| p as *const POINT), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&bf), ULW_ALPHA).is_ok();
                 SelectObject(mem, ob);
                 let _ = DeleteObject(HGDIOBJ(bmp.0));
-            }
+                updated
+            } else { false };
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
+            updated
+        }
+    }
+
+    /// Commit pixels, size and position together, including the current appearance animation.
+    /// Raising an already placed window must not send a second resize to the compositor.
+    fn commit_strip_at(&self, bar: HWND, strip: HWND, left: i32, top: i32, size: SIZE, above: HWND) {
+        let mut at = POINT { x: left, y: top };
+        unsafe {
+            let _ = ClientToScreen(bar, &mut at);
+        }
+        let updated = if let Some((_, t, leaving)) = self.mirror_in.iter().find(|g| g.0 == strip) {
+            let p = (t.elapsed().as_secs_f32() * 1000.0 / MIRROR_IN_MS).min(1.0);
+            self.mirror_in_frame_at(strip, if *leaving { 1.0 - p } else { p }, Some(at))
+        } else if let Some(v) = self.view(strip) {
+            let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
+            self.push_px_at(strip, px, size, Some(at))
+        } else {
+            false
+        };
+        unsafe {
+            if updated {
+                let _ = SetWindowPos(strip, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else {
+                // If Windows rejected the bitmap update, still move the old image to the safe
+                // destination. Child windows use client coordinates; popups use screen ones.
+                let p = if is_child(strip) { POINT { x: left, y: top } } else { at };
+                let _ = SetWindowPos(strip, Some(above), p.x, p.y, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                self.push(strip);
+            }
         }
     }
 
@@ -4161,6 +4354,7 @@ impl App {
                 }
             }
             self.sync_tray();
+            self.protect_native_widgets();
         } else {
             self.remove_tray();
             self.last_place = Default::default();
@@ -4190,6 +4384,7 @@ impl App {
             if !self.fallback {
                 self.set_fallback(true);
             }
+            self.protect_native_widgets();
             return;
         }
         if self.ensure_strip() {
@@ -4215,6 +4410,7 @@ impl App {
                 self.set_fallback(true);
             }
         }
+        self.protect_native_widgets();
     }
 
     /// Every widget leaves an auto-hiding taskbar's screen edge to the taskbar.
@@ -4464,21 +4660,7 @@ impl App {
                 }
                 if !self.primary_hidden {
                     self.hide_tip();
-                    // Windows 10 layout: give the task buttons their full width back.
-                    if let (Ok(rebar), Ok(tray)) =
-                        (FindWindowExW(Some(self.taskbar), None, w!("ReBarWindow32"), None), FindWindowExW(Some(self.taskbar), None, w!("TrayNotifyWnd"), None))
-                    {
-                        let (mut rr, mut tr) = (RECT::default(), RECT::default());
-                        let _ = GetWindowRect(rebar, &mut rr);
-                        let _ = GetWindowRect(tray, &mut tr);
-                        let mut tl = POINT { x: rr.left, y: rr.top };
-                        let mut tp = POINT { x: tray_start(self.taskbar, tr.left), y: tr.top };
-                        let _ = ScreenToClient(self.taskbar, &mut tl);
-                        let _ = ScreenToClient(self.taskbar, &mut tp);
-                        if tp.x > tl.x {
-                            let _ = MoveWindow(rebar, tl.x, tl.y, tp.x - tl.x, rr.bottom - rr.top, true);
-                        }
-                    }
+                    // The reservation is released after the old strip has finished popping out.
                 }
             } else if self.primary_hidden {
                 self.last_place = Default::default();
@@ -4491,13 +4673,14 @@ impl App {
             }
         }
         self.primary_hidden = hide;
+        self.protect_native_widgets();
     }
 
     fn drop_mirrors(&mut self) {
         for (_, strip) in std::mem::take(&mut self.sensor_strips) {
             self.drop_sensor_strip(strip);
         }
-        self.set_primary_hidden(false);
+        if self.fallback { self.primary_hidden = false; } else { self.set_primary_hidden(false); }
         self.mirror_in.retain(|(h, _, _)| *h == self.strip);
         let mut all = std::mem::take(&mut self.mirrors);
         all.append(&mut self.parked);
@@ -4591,14 +4774,17 @@ impl App {
     /// One frame of a copy popping in (`p` 0 to 1): it grows from 60 % around its centre with a
     /// small overshoot, fades in and is blurred while it moves, like the devices on the strip.
     fn mirror_in_frame(&self, strip: HWND, p: f32) {
-        let Some(v) = self.view(strip) else { return };
+        self.mirror_in_frame_at(strip, p, None);
+    }
+
+    fn mirror_in_frame_at(&self, strip: HWND, p: f32, at: Option<POINT>) -> bool {
+        let Some(v) = self.view(strip) else { return false };
         if p <= 0.0 {
-            self.push_px_at(strip, &vec![0; v.px.len()], v.size, None);
-            return;
+            return self.push_px_at(strip, &vec![0; v.px.len()], v.size, at);
         }
         if p >= 1.0 {
-            self.push(strip);
-            return;
+            let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
+            return self.push_px_at(strip, px, v.size, at);
         }
         let (c1, c3) = (1.70158f32, 2.70158f32);
         let back = 1.0 + c3 * (p - 1.0).powi(3) + c1 * (p - 1.0).powi(2);
@@ -4606,7 +4792,7 @@ impl App {
         let blur = ((1.0 - p) * (1.0 - p) * 4.0 * v.scale).round() as usize;
         let fade = p * p * (3.0 - 2.0 * p);
         let px = pop_pixels(&v.px, v.size.cx as usize, v.size.cy as usize, k, blur, fade);
-        self.push_px_at(strip, &px, v.size, None);
+        self.push_px_at(strip, &px, v.size, at)
     }
 
     /// TIMER_MIRROR_IN: advances the strips popping in or out; a copy that has popped out is
@@ -4635,6 +4821,7 @@ impl App {
                 let _ = KillTimer(Some(self.main), TIMER_MIRROR_IN);
             }
         }
+        self.protect_native_widgets();
     }
 
     /// Places a copy just left of the secondary taskbar's clock (Windows 10 / ExplorerPatcher
@@ -4755,28 +4942,19 @@ impl App {
             let mut client = RECT::default();
             let _ = GetClientRect(bar, &mut client);
             let top = ((client.bottom - size.cy) / 2).max(0);
-            // Narrow the task buttons so they never slide under the copy.
-            let buttons = if bar == self.taskbar { w!("ReBarWindow32") } else { w!("WorkerW") };
-            if (bar != self.taskbar || lay.side == SIDE_RIGHT)
-                && let Ok(worker) = FindWindowExW(Some(bar), None, buttons, None)
-            {
-                let mut wr = RECT::default();
-                let _ = GetWindowRect(worker, &mut wr);
-                let mut tl = POINT { x: wr.left, y: wr.top };
-                let _ = ScreenToClient(bar, &mut tl);
-                if tl.x + (wr.right - wr.left) > left && left > tl.x {
-                    let _ = MoveWindow(worker, tl.x, tl.y, left - tl.x, wr.bottom - wr.top, true);
-                }
-            }
             // Not enough room beside this taskbar's task buttons: rings, else hidden (see tick).
-            let room = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay);
+            let Some(room) = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay) else {
+                self.keep_safe_placement(bar, strip, br, right, &lay);
+                forget(self);
+                return true;
+            };
             if !sensor {
                 self.rooms.borrow_mut().insert(bar.0 as isize, room);
             }
             if !room {
                 self.mirror_glides.borrow_mut().retain(|g| g.0 != strip);
                 // Pops out (place_mirror_at starts it), then hides.
-                if IsWindowVisible(strip).as_bool() {
+                if self.keep_safe_placement(bar, strip, br, right, &lay) {
                     self.pop_out.borrow_mut().push(strip);
                 }
                 return false;
@@ -4817,6 +4995,10 @@ impl App {
     /// Moving or resizing a layered child window can drop what it shows until its next update
     /// (it stayed blank until the mouse went over it), so it gets its image again after a move.
     fn show_mirror_at(&self, bar: HWND, strip: HWND, left: i32, top: i32, size: SIZE) {
+        let snap = self.snap_layout || self.left_probes > 0;
+        if snap {
+            self.mirror_glides.borrow_mut().retain(|g| g.0 != strip);
+        }
         unsafe {
             let mut cur = RECT::default();
             let _ = GetWindowRect(strip, &mut cur);
@@ -4826,10 +5008,7 @@ impl App {
             let same = cp.x == left && cp.y == top && cur.right - cur.left == size.cx && cur.bottom - cur.top == size.cy;
             if is_child(strip) {
                 if hidden || !same || covered_by_others(strip) {
-                    let _ = SetWindowPos(strip, Some(HWND_TOP), left, top, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    if !self.popping(strip) {
-                        self.push(strip);
-                    }
+                    self.commit_strip_at(bar, strip, left, top, size, HWND_TOP);
                 }
                 return;
             }
@@ -4840,7 +5019,7 @@ impl App {
                 // Shown, same size, only a new place: it glides there (glide_step), like the main strip.
                 let same_size = cur.right - cur.left == size.cx && cur.bottom - cur.top == size.cy;
                 let mut glides = self.mirror_glides.borrow_mut();
-                if !hidden && same_size && !self.popping(strip) && self.moving.is_none() {
+                if !hidden && same_size && !snap && !self.popping(strip) && self.moving.is_none() {
                     let from = POINT { x: cur.left, y: cur.top };
                     match glides.iter_mut().find(|g| g.0 == strip) {
                         Some(g) if g.2 == sp => {}
@@ -4852,17 +5031,7 @@ impl App {
                 }
                 glides.retain(|g| g.0 != strip);
                 drop(glides);
-                if self.popping(strip) {
-                    let _ = SetWindowPos(strip, Some(HWND_TOPMOST), sp.x, sp.y, size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                } else {
-                    // New image, size and place in one step, then shown (on top) if it was hidden.
-                    let Some(v) = self.view(strip) else { return };
-                    let px = if strip == self.hovered && v.lit.len() == v.px.len() { &v.lit } else { &v.px };
-                    self.push_px_at(strip, px, v.size, Some(sp));
-                    if hidden {
-                        let _ = SetWindowPos(strip, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    }
-                }
+                self.commit_strip_at(bar, strip, left, top, size, HWND_TOPMOST);
             }
         }
     }
@@ -5032,35 +5201,31 @@ impl App {
             let mut client = RECT::default();
             let _ = GetClientRect(self.taskbar, &mut client);
             let top = ((client.bottom - self.mv.size.cy) / 2).max(0);
-
-            // Windows 10 / ExplorerPatcher taskbar: narrow the task buttons so they never slide under us.
-            if let Ok(rebar) = FindWindowExW(Some(self.taskbar), None, w!("ReBarWindow32"), None).map_err(|_| ()).and_then(|r| if self.align_left { Err(()) } else { Ok(r) }) {
-                let mut rr = RECT::default();
-                let _ = GetWindowRect(rebar, &mut rr);
-                let mut tl = POINT { x: rr.left, y: rr.top };
-                let _ = ScreenToClient(self.taskbar, &mut tl);
-                if tl.x + (rr.right - rr.left) > left && left > tl.x {
-                    let _ = MoveWindow(rebar, tl.x, tl.y, left - tl.x, rr.bottom - rr.top, true);
-                }
-            }
             // Not enough room beside the task buttons: rings, else hidden here (see tick).
-            let room = dock.is_some() || self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay);
-            self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
-            if room {
-                self.no_room_since = None;
+            let room = if dock.is_some() {
+                true
+            } else if let Some(room) = self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay) {
+                room
             } else {
-                let since = *self.no_room_since.get_or_insert_with(Instant::now);
-                let shown = IsWindowVisible(self.strip).as_bool() && !self.leaving(self.strip);
-                if !(shown && since.elapsed() < NO_ROOM_GRACE) {
-                    self.glide = None;
+                self.glide = None;
+                if !self.keep_safe_placement(self.taskbar, self.strip, bar, right, &lay) {
                     self.last_place = Default::default();
-                    // Pops out (the same animation as everywhere else), then hides.
-                    if shown {
-                        self.hide_tip();
-                        self.start_pop(self.strip, true);
-                    }
-                    return;
+                    self.hide_tip();
                 }
+                self.forget_room(self.taskbar);
+                return;
+            };
+            self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
+            if !room {
+                self.glide = None;
+                self.last_place = Default::default();
+                let safe = self.keep_safe_placement(self.taskbar, self.strip, bar, right, &lay);
+                self.hide_tip();
+                // A safe old position can animate out. A colliding one was already hidden above.
+                if safe && !self.leaving(self.strip) {
+                    self.start_pop(self.strip, true);
+                }
+                return;
             }
             // Room again: one popping out turns around; a hidden one pops in once shown.
             let strip = self.strip;
@@ -5131,19 +5296,11 @@ impl App {
                     return;
                 }
                 self.last_place = key;
-                if self.popping(self.strip) {
-                    let _ = SetWindowPos(self.strip, Some(HWND_TOPMOST), sp.x, sp.y, self.mv.size.cx, self.mv.size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                } else {
-                    let px = if self.strip == self.hovered && self.mv.lit.len() == self.mv.px.len() { &self.mv.lit } else { &self.mv.px };
-                    self.push_px_at(self.strip, px, self.mv.size, Some(sp));
-                    if hidden {
-                        let _ = SetWindowPos(self.strip, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    }
-                }
+                self.commit_strip_at(self.taskbar, self.strip, left, top, self.mv.size, HWND_TOPMOST);
                 return;
             }
             let covered = covered_by_others(self.strip) || !IsWindowVisible(self.strip).as_bool();
-            if !covered && self.last_place == key {
+            if !covered && self.last_place == key && !((self.snap_layout || self.left_probes > 0) && self.glide.is_some()) {
                 return;
             }
             self.last_place = key;
@@ -5156,6 +5313,7 @@ impl App {
     /// through a glide) instead of jumping; a new size or a hidden strip is placed right away.
     fn move_strip(&mut self, left: i32, top: i32) {
         let to = POINT { x: left, y: top };
+        let snap = self.snap_layout || self.left_probes > 0;
         unsafe {
             let mut cur = RECT::default();
             let _ = GetWindowRect(self.strip, &mut cur);
@@ -5164,19 +5322,24 @@ impl App {
             let same_size = cur.right - cur.left == self.mv.size.cx && cur.bottom - cur.top == self.mv.size.cy;
             let visible = IsWindowVisible(self.strip).as_bool();
             let raise = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            if visible && same_size && self.glide.is_some_and(|g| g.1 == to) {
+            if !snap && visible && same_size && self.glide.is_some_and(|g| g.1 == to) {
                 let _ = SetWindowPos(self.strip, Some(HWND_TOP), 0, 0, 0, 0, raise);
                 return;
             }
             // A segmented taskbar: no glide, it looks at where the strip is when its windows move.
-            if visible && same_size && from != to && self.moving.is_none() && !segmented(self.taskbar) {
+            if visible && same_size && from != to && !snap && self.moving.is_none() && !segmented(self.taskbar) {
                 self.glide = Some((from, to, Instant::now()));
                 let _ = SetWindowPos(self.strip, Some(HWND_TOP), 0, 0, 0, 0, raise);
                 SetTimer(Some(self.main), TIMER_GLIDE, 15, None);
                 return;
             }
+            // A taskbar layout change must not leave an old glide running: its next frame could
+            // put the strip back over a task button after Explorer has already settled.
             self.glide = None;
-            let _ = SetWindowPos(self.strip, Some(HWND_TOP), left, top, self.mv.size.cx, self.mv.size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if visible && same_size && from == to && !covered_by_others(self.strip) {
+                return;
+            }
+            self.commit_strip_at(self.taskbar, self.strip, left, top, self.mv.size, HWND_TOP);
         }
     }
 
@@ -7998,6 +8161,45 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
+/// Only taskbar descendants and notification overflow windows can change our available space.
+/// Ordinary application windows and tooltips must not trigger expensive layout probes.
+fn taskbar_layout_window(hwnd: HWND) -> bool {
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let root = if root.0.is_null() { hwnd } else { root };
+        let mut class = [0; 128];
+        let len = GetClassNameW(root, &mut class) as usize;
+        matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TrayNotifyWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland"
+        )
+    }
+}
+
+unsafe extern "system" fn taskbar_layout_changed(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if !matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE)
+        || hwnd.0.is_null() || object != OBJID_WINDOW.0 || child != 0 || !taskbar_layout_window(hwnd)
+    {
+        return;
+    }
+    unsafe {
+        if let Ok(main) = FindWindowW(MAIN_CLASS, None)
+            && !TASKBAR_LAYOUT_PENDING.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && PostMessageW(Some(main), WM_TASKBAR_LAYOUT, WPARAM(0), LPARAM(0)).is_err()
+        {
+            TASKBAR_LAYOUT_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// `r` reaches outside `screen`.
 fn off_screen(r: RECT, screen: RECT) -> bool {
     r.left < screen.left || r.top < screen.top || r.right > screen.right || r.bottom > screen.bottom
@@ -9828,6 +10030,28 @@ fn tray_start(bar: HWND, tray_left: i32) -> i32 {
     tray_left
 }
 
+/// The task-list viewport inside the rebar, as in TrafficMonitor's classical taskbar adapter.
+/// Explorer owns the outer container: shrinking that container races its next layout pass.
+fn native_task_buttons(bar: HWND) -> Option<HWND> {
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(bar, &mut r).is_err() || r.right - r.left <= r.bottom - r.top {
+            return None;
+        }
+        for class in [w!("ReBarWindow32"), w!("WorkerW")] {
+            if let Ok(host) = FindWindowExW(Some(bar), None, class, None)
+            {
+                for child in [w!("MSTaskSwWClass"), w!("MSTaskListWClass")] {
+                    if let Ok(buttons) = FindWindowExW(Some(host), None, child, None) {
+                        return Some(buttons);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// x ranges (client coordinates of `bar`) of other programs' windows embedded in the taskbar,
 /// such as network or CPU meters: direct child windows that are not part of the taskbar.
 /// Spans in `bar`'s client x as screen x.
@@ -9893,16 +10117,42 @@ fn compact_lines(pieces: &[(Option<usize>, i32)]) -> (i32, i32) {
     (icon, row)
 }
 
-/// A horizontal widget's room, with the ring style tried before giving up: `fits` as it is drawn
-/// now, `full` (asked only while it is drawn as rings) whether the user's style fits again.
-/// Returns (drawn as rings from now on, there is room).
-fn squeeze_step(can_squeeze: bool, squeezed: bool, fits: bool, full: impl FnOnce() -> bool) -> (bool, bool) {
-    match (can_squeeze, squeezed) {
-        (false, _) => (false, fits),
-        // Not decided yet when it does not fit: the rings are tried first.
-        (true, false) => (!fits, true),
-        (true, true) if full() => (false, true),
-        (true, true) => (true, fits),
+/// Compression is a temporary layout decision, separate from the user's chosen style.
+#[derive(Default)]
+struct Squeeze {
+    ring_since: Option<Instant>,
+    short_since: Option<Instant>,
+}
+
+impl Squeeze {
+    fn active(&self) -> bool {
+        self.ring_since.is_some()
+    }
+
+    /// None defers a style decision; the caller must still check the old window for collisions.
+    fn step(&mut self, can_squeeze: bool, settling: bool, fits: Option<bool>, full: Option<bool>, now: Instant) -> Option<bool> {
+        if !can_squeeze {
+            *self = Self::default();
+            return fits;
+        }
+        if let Some(since) = self.ring_since {
+            if !settling && now.saturating_duration_since(since) >= REGROW_AFTER && full == Some(true) {
+                *self = Self::default();
+                return Some(true);
+            }
+            return fits;
+        }
+        if settling || fits.is_none() || fits == Some(true) {
+            self.short_since = None;
+            return fits.filter(|fits| *fits);
+        }
+        let since = *self.short_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < SQUEEZE_AFTER {
+            return None;
+        }
+        self.ring_since = Some(now);
+        self.short_since = None;
+        Some(true)
     }
 }
 
@@ -10441,12 +10691,25 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     TIMER_RING_CHARGE => a.paint_levels(),
                     TIMER_MIRROR_IN => a.mirror_in_step(),
                     TIMER_GLIDE => a.glide_step(),
+                    TIMER_LAYOUT_SETTLE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_LAYOUT_SETTLE);
+                        // Consume the finished probe. Invalidating it here would make every
+                        // tray-edge result start another probe and another layout adjustment.
+                        a.snap_layout = true;
+                        a.place();
+                        a.sync_mirrors();
+                        a.snap_layout = false;
+                    }
                     TIMER_LEFT_PROBE => {
                         a.left_probes = a.left_probes.saturating_sub(1);
                         if a.left_probes == 0 {
                             let _ = KillTimer(Some(hwnd), TIMER_LEFT_PROBE);
                         }
+                        // Every sample gets a new generation so an animated taskbar cannot reuse
+                        // the previous frame. The probe callers return None while that generation
+                        // is still in flight, so this never places from stale coordinates.
                         batteryhub::tray_probe::left_refresh_soon();
+                        a.snap_layout = true;
                         a.place();
                         for i in 0..a.mirrors.len() {
                             a.place_mirror_at(i);
@@ -10454,6 +10717,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         for (bar, strip) in a.sensor_strips.clone() {
                             a.place_widget(bar, strip);
                         }
+                        a.snap_layout = false;
                     }
                     TIMER_UPDATED => {
                         let _ = KillTimer(Some(hwnd), TIMER_UPDATED);
@@ -10525,11 +10789,23 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_TRAY_PROBED => {
+                // UI Automation can answer during Explorer's first popup frame. Coalesce its
+                // results on a one-shot timer that does not invalidate those same results.
+                SetTimer(Some(hwnd), TIMER_LAYOUT_SETTLE, TRAY_LAYOUT_PROBE_MS, None);
+                LRESULT(0)
+            }
+            WM_TASKBAR_LAYOUT => {
+                TASKBAR_LAYOUT_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
                 with_app(|a| {
-                    if a.align_left {
-                        a.place();
-                    }
-                    a.sync_mirrors();
+                    batteryhub::tray_probe::taskbars_changed();
+                    batteryhub::tray_probe::left_refresh_soon();
+                    a.glide = None;
+                    a.mirror_glides.borrow_mut().clear();
+                    a.protect_native_widgets();
+                    // Do not move or repaint during Explorer's first blank popup frame. Coalesce
+                    // the event burst and place once the 75 ms settle timer fires.
+                    SetTimer(Some(hwnd), TIMER_LEFT_PROBE, TRAY_LAYOUT_PROBE_MS, None);
+                    a.left_probes = a.left_probes.max(TRAY_LAYOUT_PROBES);
                 });
                 LRESULT(0)
             }
@@ -10685,9 +10961,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     a.save_history_now();
                     a.end_notify();
                     a.tray_space.clear(a.main);
+                    a.fallback = true;
+                    a.drop_mirrors();
                     if !a.strip.0.is_null() {
                         let _ = DestroyWindow(a.strip);
                     }
+                    a.native_space.borrow_mut().clear();
                     a.remove_tray();
                 });
                 PostQuitMessage(0);
@@ -10702,14 +10981,16 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     if code == HSHELL_WINDOWCREATED || code == HSHELL_WINDOWDESTROYED {
                         with_app(|a| {
                             if !a.vertical && !a.fallback {
-                                // A widget beside the icons follows them, so it looks several
-                                // times. Next to the clock the buttons matter only if they reach
-                                // it: one look, once the new one has animated in.
+                                // Follow task buttons beside the icons, and recheck the tray's
+                                // shorter transition next to the clock.
                                 let follows = std::iter::once(a.strip)
                                     .chain(a.mirrors.iter().chain(&a.sensor_strips).map(|m| m.1))
                                     .any(|strip| a.layout_of(strip).side != SIDE_RIGHT);
-                                let (looks, every) = if follows { (LEFT_PROBES, 200) } else { (1, 900) };
+                                let (looks, every) = if follows { (LEFT_PROBES, 200) } else { (TRAY_LAYOUT_PROBES, TRAY_LAYOUT_PROBE_MS) };
+                                batteryhub::tray_probe::left_refresh_soon();
                                 a.left_probes = looks;
+                                // The timer places after Explorer has started its own transition;
+                                // an immediate SetWindowPos here makes the overflow popup flash.
                                 SetTimer(Some(hwnd), TIMER_LEFT_PROBE, every, None);
                             }
                         });
@@ -10745,6 +11026,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 fn main() {
     unsafe {
+        if std::env::args().any(|a| a == "--restore-taskbar-space") {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            native_space::run_recovery();
+            return;
+        }
         // The processor temperature's helper and its setup (see `cpuhelper.rs`).
         match std::env::args().nth(1).as_deref() {
             Some(batteryhub::cpuhelper::HELPER_ARG) => std::process::exit(batteryhub::cpuhelper::serve()),
@@ -10863,7 +11149,7 @@ fn main() {
         SetTimer(Some(main), TIMER_POLL, refresh_minutes() * 60_000, None);
         SetTimer(Some(main), TIMER_PLACE, 1000, None);
         // Copies hide over full-screen windows at once, not only at the next placement tick.
-        let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
+        let foreground_hook = windows::Win32::UI::Accessibility::SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             None,
@@ -10872,6 +11158,12 @@ fn main() {
             0,
             WINEVENT_OUTOFCONTEXT,
         );
+        // SHELLHOOK only reports creation/destruction. Explorer reuses the overflow window,
+        // so later open/close operations need show/hide events as well. Exclude our own moves
+        // to avoid a layout feedback loop and keep these handles until the message loop ends.
+        let layout_hooks = [(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE)].map(|(first, last)| {
+            windows::Win32::UI::Accessibility::SetWinEventHook(first, last, None, Some(taskbar_layout_changed), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        });
         SetTimer(Some(main), TIMER_BTWATCH, 3000, None);
         SetTimer(Some(main), TIMER_QUICK, QUICK_MS, None);
         if auto_update() {
@@ -10909,6 +11201,11 @@ fn main() {
             DispatchMessageW(&msg);
         }
         with_app(|a| a.stop_watching_clicks());
+        for hook in std::iter::once(foreground_hook).chain(layout_hooks) {
+            if !hook.0.is_null() {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(hook);
+            }
+        }
     }
 }
 
@@ -10923,6 +11220,360 @@ mod tests {
     }
 
     use super::*;
+
+    // Invoked by native_recovery::Lease in test builds, with a private redirected input pipe.
+    #[test]
+    #[ignore]
+    fn taskbar_region_recovery_worker() { native_space::run_recovery(); }
+
+    struct LayoutWindows {
+        bar: HWND,
+        host: HWND,
+        buttons: HWND,
+        tray: HWND,
+        strip: HWND,
+    }
+
+    impl LayoutWindows {
+        fn new(popup: bool) -> Self {
+            unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+            static CLASSES: std::sync::Once = std::sync::Once::new();
+            unsafe {
+                CLASSES.call_once(|| {
+                    // Synthetic classic-taskbar classes, confined to this test process.
+                    for name in [w!("ReBarWindow32"), w!("MSTaskSwWClass"), w!("TrayNotifyWnd"), STRIP_CLASS] {
+                        let wc = WNDCLASSW { lpfnWndProc: Some(window_proc), lpszClassName: name, ..Default::default() };
+                        RegisterClassW(&wc);
+                    }
+                });
+                let bar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, w!("STATIC"), None,
+                    WS_POPUP | WS_VISIBLE, -30_000, -30_000, 1_000, 48, None, None, None, None).unwrap();
+                let host = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("ReBarWindow32"), None, WS_CHILD | WS_VISIBLE,
+                    40, 0, 820, 48, Some(bar), None, None, None).unwrap();
+                let buttons = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("MSTaskSwWClass"), None, WS_CHILD | WS_VISIBLE,
+                    0, 0, 820, 48, Some(host), None, None, None).unwrap();
+                let tray = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("TrayNotifyWnd"), None, WS_CHILD | WS_VISIBLE,
+                    860, 0, 140, 48, Some(bar), None, None, None).unwrap();
+                let (x, y, style) = if popup { (-29_182, -29_988, WS_POPUP | WS_VISIBLE) } else { (818, 12, WS_CHILD | WS_VISIBLE) };
+                let strip = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, STRIP_CLASS, None,
+                    style, x, y, 40, 24, Some(bar), None, None, None).unwrap();
+                Self { bar, host, buttons, tray, strip }
+            }
+        }
+
+        fn app(&self, popup: bool) -> App {
+            let mut app = App { main: self.bar, taskbar: self.bar, strip: self.strip, strip_popup: popup, mirrors_ready: true, ..Default::default() };
+            app.mv.size = SIZE { cx: 40, cy: 24 };
+            app.mv.px = vec![0xff80_8080; 40 * 24];
+            app
+        }
+
+        fn rect(hwnd: HWND) -> RECT {
+            unsafe {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd, &mut r).unwrap();
+                r
+            }
+        }
+
+        fn assert_clear(&self) {
+            let buttons = Self::rect(self.buttons);
+            let widget = Self::rect(self.strip);
+            let tray = Self::rect(self.tray);
+            assert!(buttons.right <= widget.left, "task buttons {buttons:?} overlap widget {widget:?}");
+            assert!(widget.right <= tray.left, "widget {widget:?} overlaps tray {tray:?}");
+            assert!(unsafe { IsWindowVisible(self.strip).as_bool() }, "a normal layout transition must keep the widget visible");
+        }
+    }
+
+    impl Drop for LayoutWindows {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.strip);
+                let _ = DestroyWindow(self.bar);
+            }
+        }
+    }
+
+    #[test]
+    fn classic_taskbar_reserves_space_while_probes_and_style_decisions_are_pending() {
+        for popup in [false, true] {
+            let windows = LayoutWindows::new(popup);
+            let mut app = windows.app(popup);
+            let chosen = app.main_look();
+            app.snap_layout = true;
+            app.place();
+            for right in [860, 780, 860, 740, 860] {
+                unsafe {
+                    // Explorer expands both containers before our queued WinEvent is processed.
+                    MoveWindow(windows.host, 40, 0, right - 40, 48, true).unwrap();
+                    MoveWindow(windows.buttons, 0, 0, right - 40, 48, true).unwrap();
+                    MoveWindow(windows.tray, right, 0, 1_000 - right, 48, true).unwrap();
+                }
+                // This is the previously untested interval: do not call the application's
+                // repair/placement code before checking that Windows still clips the buttons.
+                let r = LayoutWindows::rect(windows.buttons);
+                let widget = LayoutWindows::rect(windows.strip);
+                let clip = window_region(windows.buttons).expect("persistent exclusion must survive Explorer resizing");
+                unsafe {
+                    assert!(!PtInRegion(clip.0, widget.left - r.left, 12).as_bool());
+                    assert!(!PtInRegion(clip.0, widget.right - r.left - 1, 12).as_bool());
+                }
+                batteryhub::tray_probe::left_refresh_soon();
+                app.left_probes = TRAY_LAYOUT_PROBES;
+                let old_widget = LayoutWindows::rect(windows.strip);
+                app.protect_native_widgets();
+                assert_eq!(LayoutWindows::rect(windows.strip), old_widget, "reservation must not move or repaint the widget");
+                assert!(LayoutWindows::rect(windows.buttons).right <= old_widget.left);
+                app.place();
+                windows.assert_clear();
+                assert_eq!(LayoutWindows::rect(windows.host).right, LayoutWindows::rect(windows.tray).left,
+                    "reservation must not shrink Explorer's outer rebar");
+                assert!(app.glide.is_none());
+                assert!(!app.squeezed.borrow().get(&(windows.strip.0 as isize)).is_some_and(Squeeze::active));
+                assert_eq!(app.main_look(), chosen);
+            }
+        }
+    }
+
+    #[test]
+    fn native_reservation_releases_width_and_restores_existing_shapes() {
+        let windows = LayoutWindows::new(false);
+        unsafe {
+            let original = Region(CreateRectRgn(0, 0, 820, 48));
+            let hole = Region(CreateRectRgn(100, 0, 120, 48));
+            assert_ne!(CombineRgn(Some(original.0), Some(original.0), Some(hole.0), RGN_DIFF), RGN_ERROR);
+            assert!(native_space::install_region(windows.buttons, Some(&original)));
+            let mut space = native_space::Reservations::default();
+            let left = LayoutWindows::rect(windows.host).left;
+            assert!(space.reserve(windows.bar, windows.buttons, left + 600));
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, left + 600);
+            assert_eq!(LayoutWindows::rect(windows.host).right, left + 820);
+            let clip = window_region(windows.buttons).unwrap();
+            assert!(!PtInRegion(clip.0, 110, 12).as_bool(), "keep the original region's holes");
+            assert!(!PtInRegion(clip.0, 700, 12).as_bool());
+            // A narrower widget can return its unused space without a restart.
+            assert!(space.reserve(windows.bar, windows.buttons, left + 760));
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, left + 760);
+            space.clear();
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, left + 820);
+            assert!(EqualRgn(window_region(windows.buttons).unwrap().0, original.0).as_bool());
+        }
+    }
+
+    #[test]
+    fn native_reservation_restores_new_explorer_layout_and_respects_other_region_owners() {
+        let windows = LayoutWindows::new(false);
+        unsafe {
+            let left = LayoutWindows::rect(windows.host).left;
+            let mut space = native_space::Reservations::default();
+            assert!(space.reserve(windows.bar, windows.buttons, left + 600));
+            MoveWindow(windows.host, 40, 0, 700, 48, true).unwrap();
+            MoveWindow(windows.buttons, 0, 0, 700, 48, true).unwrap();
+            assert!(space.reserve(windows.bar, windows.buttons, left + 600));
+            space.clear();
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, left + 700,
+                "release to Explorer's current size, not a stale startup size");
+            assert!(window_region(windows.buttons).is_none());
+            assert!(space.reserve(windows.bar, windows.buttons, left + 600));
+            let other = Region(CreateRectRgn(20, 0, 500, 48));
+            assert!(native_space::install_region(windows.buttons, Some(&other)));
+            space.clear();
+            assert!(EqualRgn(window_region(windows.buttons).unwrap().0, other.0).as_bool(),
+                "cleanup must not overwrite another component's later region");
+        }
+    }
+
+    #[test]
+    fn multiple_native_widgets_keep_the_leftmost_reservation_until_they_leave() {
+        let windows = LayoutWindows::new(false);
+        let mut app = windows.app(false);
+        app.snap_layout = true;
+        app.place();
+        unsafe {
+            let extra = CreateWindowExW(WINDOW_EX_STYLE::default(), STRIP_CLASS, None, WS_CHILD | WS_VISIBLE,
+                650, 12, 120, 24, Some(windows.bar), None, None, None).unwrap();
+            app.sensor_strips.push((windows.bar, extra));
+            app.protect_native_widgets();
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, LayoutWindows::rect(extra).left);
+            let _ = ShowWindow(extra, SW_HIDE);
+            app.protect_native_widgets();
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, LayoutWindows::rect(windows.strip).left);
+            let _ = ShowWindow(windows.strip, SW_HIDE);
+            app.protect_native_widgets();
+            assert_eq!(LayoutWindows::rect(windows.buttons).right, LayoutWindows::rect(windows.host).right);
+            assert!(window_region(windows.buttons).is_none());
+            DestroyWindow(extra).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_reservation_is_kept_for_a_position_change_until_the_old_image_moves() {
+        let windows = LayoutWindows::new(false);
+        let mut app = windows.app(false);
+        app.snap_layout = true;
+        app.place();
+        let edge = LayoutWindows::rect(windows.strip).left;
+        app.side = SIDE_LEFT;
+        app.protect_native_widgets();
+        assert_eq!(LayoutWindows::rect(windows.buttons).right, edge,
+            "a pending position preference must not release the still-visible old image's space");
+        unsafe {
+            MoveWindow(windows.strip, 50, 12, 40, 24, true).unwrap();
+        }
+        app.protect_native_widgets();
+        assert!(window_region(windows.buttons).is_none());
+        assert_eq!(LayoutWindows::rect(windows.buttons).right, LayoutWindows::rect(windows.host).right);
+    }
+
+    #[test]
+    fn a_separate_process_restores_native_space_when_the_writer_disappears() {
+        let windows = LayoutWindows::new(false);
+        let mut space = native_space::Reservations::default();
+        let left = LayoutWindows::rect(windows.host).left;
+        assert!(space.reserve(windows.bar, windows.buttons, left + 600));
+        assert!(window_region(windows.buttons).is_some());
+        space.abandon_for_test();
+        let start = Instant::now();
+        loop {
+            // SetWindowRgn can send messages to the window's owner thread. Keep servicing it
+            // while the independent recovery process repairs the intentionally orphaned slot.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if window_region(windows.buttons).is_none() && LayoutWindows::rect(windows.buttons).right == left + 820 { break; }
+            assert!(start.elapsed().as_secs() < 10, "the helper did not restore the orphaned task-list region and width");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_wider_bitmap_waits_for_its_destination_in_both_child_and_popup_windows() {
+        unsafe extern "system" fn sample(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+            unsafe {
+                if msg == WM_WINDOWPOSCHANGED {
+                    let samples = &*(data as *const RefCell<Vec<RECT>>);
+                    samples.borrow_mut().push(LayoutWindows::rect(hwnd));
+                }
+                windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp)
+            }
+        }
+        for popup in [false, true] {
+            let windows = LayoutWindows::new(popup);
+            let mut app = windows.app(popup);
+            app.snap_layout = true;
+            app.place();
+            windows.assert_clear();
+            let old = LayoutWindows::rect(windows.strip);
+            let samples = RefCell::new(Vec::<RECT>::new());
+            unsafe {
+                assert!(windows::Win32::UI::Shell::SetWindowSubclass(windows.strip, Some(sample), 1, &samples as *const _ as usize).as_bool());
+            }
+            app.mv.size.cx = 120;
+            app.mv.px = vec![0xff40_8080; 120 * 24];
+            app.push(windows.strip);
+            samples.borrow_mut().push(LayoutWindows::rect(windows.strip));
+            app.mirror_in_frame(windows.strip, 0.5);
+            samples.borrow_mut().push(LayoutWindows::rect(windows.strip));
+            assert_eq!(LayoutWindows::rect(windows.strip), old, "a render or appearance frame must not grow at the previous x");
+            app.last_place.2 = -1;
+            app.place();
+            // UpdateLayeredWindow can change geometry without WM_WINDOWPOSCHANGED. Sample the
+            // actual window after each rendering/placement step as well as any native messages.
+            samples.borrow_mut().push(LayoutWindows::rect(windows.strip));
+            windows.assert_clear();
+            assert_eq!(LayoutWindows::rect(windows.strip).right - LayoutWindows::rect(windows.strip).left, 120);
+            let tray = LayoutWindows::rect(windows.tray);
+            let buttons = LayoutWindows::rect(windows.buttons);
+            assert!(samples.borrow().len() >= 3);
+            for r in samples.borrow().iter() {
+                assert!(r.left >= buttons.right && r.right <= tray.left, "an intermediate window rectangle overlapped: {r:?}");
+            }
+            unsafe {
+                assert!(windows::Win32::UI::Shell::RemoveWindowSubclass(windows.strip, Some(sample), 1).as_bool());
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_for_squeeze_never_keeps_a_confirmed_colliding_window_visible() {
+        for ring in [false, true] {
+            let windows = LayoutWindows::new(false);
+            let mut app = windows.app(false);
+            app.ring = ring;
+            app.snap_layout = true;
+            app.place();
+            windows.assert_clear();
+            unsafe {
+                // Other embedded widgets occupy every remaining slot, including the old one.
+                for (left, width) in [(40, 450), (490, 370)] {
+                    CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), None, WS_CHILD | WS_VISIBLE,
+                        left, 0, width, 48, Some(windows.bar), None, None, None).unwrap();
+                }
+            }
+            app.place();
+            assert!(!unsafe { IsWindowVisible(windows.strip).as_bool() }, "known collisions cannot use a visibility grace period");
+            assert_eq!(app.ring, ring, "checking placement must not change the chosen style");
+            assert!(app.glide.is_none());
+        }
+    }
+
+    #[test]
+    fn layout_snap_finishes_a_running_glide_even_if_the_target_is_unchanged() {
+        unsafe extern "system" fn count_moves(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+            unsafe {
+                if msg == WM_WINDOWPOSCHANGING {
+                    let count = &*(data as *const Cell<usize>);
+                    count.set(count.get() + 1);
+                }
+                windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wp, lp)
+            }
+        }
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        unsafe {
+            // Off-screen windows exercise the actual placement API without touching Explorer.
+            let bar = Window(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_VISIBLE,
+                -30_000, -30_000, 500, 48, None, None, None, None).unwrap());
+            let strip = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), None, WS_CHILD | WS_VISIBLE,
+                40, 0, 40, 24, Some(bar.0), None, None, None).unwrap();
+            let mut app = App { main: bar.0, taskbar: bar.0, strip, ..Default::default() };
+            app.mv.size = SIZE { cx: 40, cy: 24 };
+            app.move_strip(100, 0);
+            assert!(app.glide.is_some(), "normal placement should start a glide");
+
+            app.snap_layout = true;
+            app.place_strip_at(100, 0, app.last_place);
+            assert!(app.glide.is_none(), "the cached target must not preserve the old glide");
+            let mut r = RECT::default();
+            GetWindowRect(strip, &mut r).unwrap();
+            let mut at = POINT { x: r.left, y: r.top };
+            let _ = ScreenToClient(bar.0, &mut at);
+            assert_eq!(at, POINT { x: 100, y: 0 });
+
+            app.mirror_glides.borrow_mut().push((strip, POINT::default(), at, Instant::now()));
+            app.show_mirror_at(bar.0, strip, 100, 0, app.mv.size);
+            assert!(app.mirror_glides.borrow().is_empty(), "a mirror already at its target must stop gliding too");
+
+            let moves = Cell::new(0usize);
+            assert!(windows::Win32::UI::Shell::SetWindowSubclass(strip, Some(count_moves), 1, &moves as *const _ as usize).as_bool());
+            app.move_strip(100, 0);
+            assert_eq!(moves.get(), 0, "a settled layout must not resize/repaint the same window again");
+            assert!(windows::Win32::UI::Shell::RemoveWindowSubclass(strip, Some(count_moves), 1).as_bool());
+        }
+    }
 
     #[test]
     fn stored_releases() {
@@ -11131,17 +11782,115 @@ mod tests {
     }
 
     #[test]
-    fn rings_are_tried_before_giving_up() {
-        let never = || panic!("not asked");
-        // Fits as chosen; no room as chosen: rings first, still counted as room.
-        assert_eq!(squeeze_step(true, false, true, never), (false, true));
-        assert_eq!(squeeze_step(true, false, false, never), (true, true));
-        // As rings: fits or not; back as chosen once that fits.
-        assert_eq!(squeeze_step(true, true, true, || false), (true, true));
-        assert_eq!(squeeze_step(true, true, false, || false), (true, false));
-        assert_eq!(squeeze_step(true, true, true, || true), (false, true));
-        // Ring style already chosen: nothing narrower to try.
-        assert_eq!(squeeze_step(false, false, false, never), (false, false));
+    fn squeeze_waits_for_a_confirmed_shortage_and_restores_the_chosen_style() {
+        let t = Instant::now();
+        let mut state = Squeeze::default();
+        assert_eq!(state.step(true, false, Some(false), None, t), None);
+        assert!(!state.active(), "one no-room answer must not switch the style");
+        assert_eq!(state.step(true, false, Some(false), None, t + SQUEEZE_AFTER), Some(true));
+        assert!(state.active(), "a lasting shortage still tries rings before hiding");
+        let later = t + SQUEEZE_AFTER + REGROW_AFTER;
+        assert_eq!(state.step(true, false, Some(true), None, later), Some(true));
+        assert!(state.active(), "a missing probe answer is not proof the full width fits");
+        assert_eq!(state.step(true, false, Some(false), Some(false), later), Some(false));
+        assert_eq!(state.step(true, false, Some(true), Some(true), later), Some(true));
+        assert!(!state.active(), "the original style returns once its real width fits");
+        assert_eq!(state.step(false, false, Some(false), None, later), Some(false));
+        assert!(!state.active(), "a user-selected ring never enters automatic compression");
+    }
+
+    #[test]
+    fn a_new_probe_or_layout_animation_cancels_shortage_confirmation() {
+        let t = Instant::now();
+        for (settling, fits) in [(true, Some(false)), (false, None), (false, Some(true))] {
+            let mut state = Squeeze::default();
+            state.step(true, false, Some(false), None, t);
+            state.step(true, settling, fits, None, t + SQUEEZE_AFTER);
+            assert!(!state.active());
+            assert_eq!(state.step(true, false, Some(false), None, t + SQUEEZE_AFTER * 2), None);
+            assert!(!state.active(), "confirmation must start over after an uncertain layout");
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_the_tray_preserves_text_and_compact_rendering() {
+        let t = Instant::now();
+        for compact in [false, true] {
+            let mut app = App { compact, ..Default::default() };
+            let chosen = app.main_look();
+            let device = DeviceStatus { key: "test:keyboard".into(), kind: DeviceKind::Keyboard, percent: 99, ..Default::default() };
+            let items = [Item { key: device.key.clone(), dev: Some(device), vis: Some(0), f: 1.0, p: 1.0 }];
+            let target = Target { s: 1.0, vertical: false, extent: 48, shift_y: 0.0 };
+            let mut view = View::default();
+            app.render(&mut view, &items, target, app.strip);
+            let (size, pixels) = (view.size, view.px.clone());
+            for (ms, settling, fits) in [(0, true, Some(false)), (600, true, Some(false)), (900, false, Some(false)), (950, false, None), (1600, false, Some(true))] {
+                app.squeezed.borrow_mut().entry(0).or_default().step(true, settling, fits, None, t + std::time::Duration::from_millis(ms));
+                app.render(&mut view, &items, target, app.strip);
+                assert_eq!(app.main_look(), chosen);
+                assert_eq!(view.size, size);
+                assert_eq!(view.px, pixels, "tray transitions must not render the unselected ring style");
+            }
+            app.squeezed.borrow_mut().insert(0, Squeeze { ring_since: Some(t), short_since: None });
+            app.render(&mut view, &items, target, app.strip);
+            assert_eq!(app.main_look(), chosen, "temporary ring rendering must not overwrite the selected look");
+            assert_eq!(app.full_w[&0], size.cx);
+            assert_ne!(view.px, pixels);
+            app.squeezed.borrow_mut().get_mut(&0).unwrap().step(true, false, Some(true), Some(true), t + REGROW_AFTER);
+            app.render(&mut view, &items, target, app.strip);
+            assert_eq!(view.size, size);
+            assert_eq!(view.px, pixels, "recovery must restore the selected look's actual pixels");
+        }
+    }
+
+    #[test]
+    fn temporary_compression_restores_ring_percent_and_bar_combinations() {
+        let t = Instant::now();
+        for (ring_percent, show_bar) in [(true, false), (false, true), (true, true)] {
+            let mut app = App { ring: true, ring_percent, show_bar, ..Default::default() };
+            let chosen = app.main_look();
+            let items = [Item { key: "test:speaker".into(), dev: Some(speaker(99)), vis: Some(0), f: 1.0, p: 1.0 }];
+            let target = Target { s: 1.0, vertical: false, extent: 48, shift_y: 0.0 };
+            let mut view = View::default();
+            app.render(&mut view, &items, target, app.strip);
+            let (size, pixels) = (view.size, view.px.clone());
+
+            // An entry awaiting confirmation must still render all the selected parts.
+            app.squeezed.borrow_mut().entry(0).or_default().step(true, false, Some(false), None, t);
+            app.render(&mut view, &items, target, app.strip);
+            assert_eq!(view.px, pixels);
+            app.squeezed.borrow_mut().get_mut(&0).unwrap().step(true, false, Some(false), None, t + SQUEEZE_AFTER);
+            app.render(&mut view, &items, target, app.strip);
+            let mut bare = App { ring: true, ..Default::default() };
+            let mut ring_view = View::default();
+            bare.render(&mut ring_view, &items, target, bare.strip);
+            assert_eq!(view.size, ring_view.size);
+            assert_eq!(view.px, ring_view.px, "compression must remove the optional percentage and bar");
+            assert_eq!(app.full_w[&0], size.cx);
+            assert_eq!(app.main_look(), chosen, "compression must preserve every saved style switch");
+
+            app.squeezed.borrow_mut().get_mut(&0).unwrap().step(true, false, Some(true), Some(true), t + SQUEEZE_AFTER + REGROW_AFTER);
+            app.render(&mut view, &items, target, app.strip);
+            assert_eq!(view.size, size);
+            assert_eq!(view.px, pixels, "the complete chosen combination must return once it fits");
+        }
+    }
+
+    #[test]
+    fn a_manual_style_change_clears_compression_on_the_affected_widgets() {
+        let h = |id: usize| HWND(id as *mut _);
+        let mut app = App { taskbar: h(1), strip: h(2), mirrors: vec![(h(3), h(4))], sensor_strips: vec![(h(1), h(5))], ..Default::default() };
+        for key in [2, 4, 5] {
+            app.squeezed.borrow_mut().insert(key, Squeeze { ring_since: Some(Instant::now()), short_since: None });
+            app.full_w.insert(key, 100);
+        }
+        app.reset_squeeze_for_bar(h(1));
+        assert_eq!(app.squeezed.borrow().keys().copied().collect::<Vec<_>>(), [4]);
+        assert_eq!(app.full_w.keys().copied().collect::<Vec<_>>(), [4]);
+        app.mirroring = true;
+        app.reset_squeeze_for_bar(h(1));
+        assert!(app.squeezed.borrow().is_empty());
+        assert!(app.full_w.is_empty());
     }
 
     #[test]
