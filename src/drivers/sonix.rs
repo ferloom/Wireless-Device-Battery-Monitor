@@ -31,7 +31,8 @@
 //! TH65's): 0C45:FEF9 / FEFA / FEFD / 8012, from BrimDeck's table (SonixQuery.cs, from the vendors'
 //! web drivers). With 65-byte reports one request asks for all of it: `AA 10 38 00 00 00 01`. Not
 //! tried on hardware here: listed only once they answer.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
@@ -87,8 +88,18 @@ const LEN: usize = 32;
 const REPLY_MS: u64 = 800;
 /// Only this receiver also gets the second read below.
 const INFO_DONGLE: (u16, u16) = (0x0C45, 0xFEFE);
-/// The second read has answered since the start.
-static INFO_ANSWERS: AtomicBool = AtomicBool::new(false);
+/// Keep protocol selection per receiver: FEFE is shared by several unrelated keyboards.
+static READ_MODES: Mutex<BTreeMap<String, ReadMode>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadMode {
+    Basic,
+    Info,
+    X87,
+}
+/// The Huafenda X87 identifies itself inside the shared FEFE receiver.
+const X87_MODEL: (u16, u16) = (2, 5);
+const X87_BATTERY_BYTES: usize = 87 * 2 + 1;
 
 /// The output report, report id 0 first.
 pub fn request() -> [u8; LEN + 1] {
@@ -116,10 +127,33 @@ pub fn info_requests() -> [[u8; LEN + 1]; 3] {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeviceInfo {
+    manufacturer: u16,
+    product: u16,
+    level: u8,
+    charging: bool,
+}
+
+/// The first 56-byte device-info transfer contains the model at payload 12/14, the battery at
+/// payload 17 and the power state at payload 18. The raw response has an eight-byte header, hence
+/// the offsets 20/22/25/26 below.
+fn parse_info_details(r: &[u8]) -> Option<DeviceInfo> {
+    (r.len() > 26 && r[..2] == [0x55, 0x10] && r[2] >= 19 && r[3..5] == [0, 0]).then(|| DeviceInfo {
+        manufacturer: u16::from_le_bytes([r[20], r[21]]),
+        product: u16::from_le_bytes([r[22], r[23]]),
+        level: r[25],
+        charging: matches!(r[26], 1 | 2),
+    })
+}
+
 /// `(level, on external power)` from `55 10 18 00 00 ..`: byte 25 level, byte 26 1 / 2 on power.
 pub fn parse_info(r: &[u8]) -> Option<(i32, bool)> {
-    (r.len() > 26 && r[..2] == [0x55, 0x10] && r[2] >= 19 && r[3..5] == [0, 0] && (1..=100).contains(&r[25]))
-        .then(|| (r[25] as i32, matches!(r[26], 1 | 2)))
+    parse_info_details(r).filter(|info| (1..=100).contains(&info.level)).map(|info| (i32::from(info.level), info.charging))
+}
+
+fn is_x87(info: &DeviceInfo) -> bool {
+    (info.manufacturer, info.product) == X87_MODEL
 }
 
 fn query(d: &HidDev) -> Option<u8> {
@@ -136,34 +170,111 @@ fn query(d: &HidDev) -> Option<u8> {
     None
 }
 
-/// The second read: the level is in the first reply, the other two requests end the transfer.
-fn read_info(d: &HidDev) -> Option<(u8, bool)> {
+/// The second read: the first reply contains the model and level, the other two requests end the
+/// transfer.
+fn read_info(d: &HidDev) -> Option<DeviceInfo> {
     let [first, rest @ ..] = info_requests();
-    let reply = |r: &[u8]| r.starts_with(&[0x55, 0x10]).then(|| r.to_vec());
-    let head = d.ask(&first, REPLY_MS, reply).or_else(|| d.ask(&first, REPLY_MS, reply))?;
-    for r in rest {
-        d.ask(&r, REPLY_MS, reply);
+    let head = d.ask(&first, REPLY_MS, parse_info_details).or_else(|| d.ask(&first, REPLY_MS, parse_info_details))?;
+    for request in rest {
+        d.ask(&request, REPLY_MS, |r| (r.len() >= 8 && r[..5] == [0x55, 0x10, request[3], request[4], request[5]]).then_some(()));
     }
-    parse_info(&head).map(|(level, power)| (level as u8, power))
+    Some(head)
+}
+
+fn x87_battery_requests(report_len: usize) -> Option<Vec<Vec<u8>>> {
+    // `report_len` includes report id 0; the X87 four-byte header follows it.
+    let capacity = report_len.checked_sub(5)?;
+    if capacity == 0 {
+        return None;
+    }
+    let mut requests = Vec::new();
+    for index in 0..X87_BATTERY_BYTES.div_ceil(capacity) {
+        let mut request = vec![0u8; report_len];
+        request[..5].copy_from_slice(&[0, 0xAA, 0x37, index as u8, 0]);
+        requests.push(request);
+    }
+    Some(requests)
+}
+
+fn parse_x87_battery(r: &[u8]) -> Option<u8> {
+    (r.len() > 3 && r[..2] == [0x55, 0x37]).then(|| r[3])
+}
+
+/// Sends the old X87 wireless battery transfer. It is the same seven zero-filled chunks used by
+/// the reference X87 project: the receiver returns the battery percentage in byte 3 of the first
+/// `55 37` response. Complete the transfer even if its first header contains a placeholder zero.
+fn x87_battery_query(d: &HidDev) -> Option<u8> {
+    let requests = x87_battery_requests(usize::from(d.coll().out_len()))?;
+    x87_battery_transfer(&requests, |request| d.ask(request, REPLY_MS, parse_x87_battery))
+}
+
+fn x87_battery_transfer(requests: &[Vec<u8>], mut ask: impl FnMut(&[u8]) -> Option<u8>) -> Option<u8> {
+    let mut first = None;
+    for (index, request) in requests.iter().enumerate() {
+        let Some(reply) = ask(request) else { break };
+        if index == 0 {
+            first = Some(reply);
+        }
+    }
+    first.filter(|level| (1..=100).contains(level))
+}
+
+/// Once an X87 is identified, a timeout must not switch it back to the generic 20 01 source.
+/// Unknown receivers are probed again until a model is available, even if 20 01 happened to answer.
+fn read_fefe(
+    mode: &mut Option<ReadMode>,
+    mut info: impl FnMut() -> Option<DeviceInfo>,
+    mut basic: impl FnMut() -> Option<u8>,
+    mut x87: impl FnMut() -> Option<u8>,
+) -> Option<(u8, bool)> {
+    if *mode == Some(ReadMode::Basic) {
+        return basic().map(|level| (level, false));
+    }
+    let model = info();
+    if let Some(model) = model {
+        if is_x87(&model) {
+            *mode = Some(ReadMode::X87);
+        } else if *mode == Some(ReadMode::X87) {
+            // A different keyboard was paired to the receiver. Identify its protocol afresh.
+            *mode = None;
+        }
+    }
+    if *mode == Some(ReadMode::X87) {
+        // Match the reference project's preference for the first RGB-read header, then device
+        // info. Neither valid: preserve the device as temporarily unreadable / asleep.
+        return x87()
+            .map(|level| (level, model.is_some_and(|m| m.charging)))
+            .or_else(|| model.filter(|m| (1..=100).contains(&m.level)).map(|m| (m.level, m.charging)));
+    }
+    if *mode == Some(ReadMode::Info) {
+        return model.filter(|m| (1..=100).contains(&m.level)).map(|m| (m.level, m.charging));
+    }
+    let reading = basic();
+    if reading.is_some_and(|level| (1..=100).contains(&level)) {
+        if model.is_some() {
+            *mode = Some(ReadMode::Basic);
+        }
+        return reading.map(|level| (level, false));
+    }
+    if let Some(model) = model.filter(|m| (1..=100).contains(&m.level)) {
+        *mode = Some(ReadMode::Info);
+        return Some((model.level, model.charging));
+    }
+    reading.map(|level| (level, false))
 }
 
 /// `(level, charging)`; level 0 = keyboard off, out of range or not in 2.4G mode.
 fn read(c: &HidColl) -> Option<(u8, bool)> {
     let d = HidDev::open(c)?;
-    let info = (c.vid, c.pid) == INFO_DONGLE;
-    if info && INFO_ANSWERS.load(Ordering::Relaxed) {
-        return read_info(&d);
+    if (c.vid, c.pid) != INFO_DONGLE {
+        return query(&d).or_else(|| query(&d)).map(|level| (level, false));
     }
-    // The first request can go unanswered while the 2.4 GHz link wakes up.
-    let basic = query(&d).or_else(|| query(&d)).map(|level| (level, false));
-    if !info || basic.is_some_and(|b| b.0 > 0) {
-        return basic;
+    let mut mode = READ_MODES.lock().unwrap_or_else(|e| e.into_inner()).get(&c.path).copied();
+    let result = read_fefe(&mut mode, || read_info(&d), || query(&d).or_else(|| query(&d)), || x87_battery_query(&d));
+    if let Some(mode) = mode {
+        READ_MODES.lock().unwrap_or_else(|e| e.into_inner()).insert(c.path.clone(), mode);
     }
-    let second = read_info(&d);
-    if second.is_some() {
-        INFO_ANSWERS.store(true, Ordering::Relaxed);
-    }
-    second.or(basic)
+    result
 }
 
 fn name(c: &HidColl) -> String {
@@ -187,13 +298,12 @@ fn poll_info_only(ctx: &mut PollContext) {
         if ctx.is_claimed(0x0C45, pid) {
             continue;
         }
-        let colls = ctx.find(0x0C45, pid, |c| {
-            c.iface == 3 && c.page() == 0xFF60 && c.usage() == 0x0061 && matches!(c.out_len(), 33 | 65) && c.in_len() == c.out_len()
-        });
+        let colls =
+            ctx.find(0x0C45, pid, |c| c.iface == 3 && c.page() == 0xFF60 && c.usage() == 0x0061 && matches!(c.out_len(), 33 | 65) && c.in_len() == c.out_len());
         let found = colls.iter().find_map(|c| {
             let d = HidDev::open(c)?;
             let reading = if c.out_len() == 33 {
-                read_info(&d)
+                read_info(&d).filter(|m| (1..=100).contains(&m.level)).map(|m| (m.level, m.charging))
             } else {
                 d.ask(&info_request_long(), REPLY_MS, parse_info).map(|(level, power)| (level as u8, power))
             };
@@ -271,6 +381,102 @@ mod tests {
         assert_eq!(parse_info(&r), None);
         assert_eq!(parse_info(&r[..20]), None);
         assert_eq!(parse_info(&first[1..]), None);
+    }
+
+    fn model(manufacturer: u16, product: u16, level: u8) -> DeviceInfo {
+        DeviceInfo { manufacturer, product, level, charging: false }
+    }
+
+    #[test]
+    fn x87_identification_does_not_depend_on_a_valid_info_battery() {
+        let mut r = [0u8; 32];
+        r[..3].copy_from_slice(&[0x55, 0x10, 24]);
+        r[20..24].copy_from_slice(&[2, 0, 5, 0]);
+        for level in [0, 71, 100, 255] {
+            r[25] = level;
+            let info = parse_info_details(&r).unwrap();
+            assert!(is_x87(&info));
+            assert_eq!(info.level, level);
+            assert_eq!(parse_info(&r).is_some(), (1..=100).contains(&level));
+        }
+        for (manufacturer, product) in [(2, 4), (1, 5), (258, 5), (2, 261)] {
+            assert!(!is_x87(&model(manufacturer, product, 71)));
+        }
+        r[3] = 24; // a later packet of the same transfer is not the model header
+        assert!(parse_info_details(&r).is_none());
+        for size in 0..27 {
+            assert!(parse_info_details(&r[..size]).is_none());
+        }
+    }
+
+    #[test]
+    fn x87_requests_cover_all_87_keys_in_seven_reports() {
+        let requests = x87_battery_requests(33).unwrap();
+        assert_eq!(requests.len(), 7);
+        for (chunk, request) in requests.iter().enumerate() {
+            assert_eq!(request.len(), 33);
+            assert_eq!(&request[..5], &[0, 0xAA, 0x37, chunk as u8, 0]);
+            assert!(request[5..].iter().all(|b| *b == 0));
+        }
+        assert!(6 * (33 - 5) < X87_BATTERY_BYTES);
+        assert!(7 * (33 - 5) >= X87_BATTERY_BYTES);
+        for size in 0..=5 {
+            assert!(x87_battery_requests(size).is_none());
+        }
+    }
+
+    #[test]
+    fn x87_battery_is_from_the_first_header_and_finishes_the_request() {
+        for r in [&[][..], &[0x55], &[0x55, 0x37], &[0x55, 0x37, 0], &[0x55, 0x10, 0, 71]] {
+            assert_eq!(parse_x87_battery(r), None);
+        }
+        assert_eq!(parse_x87_battery(&[0x55, 0x37, 0, 71]), Some(71));
+        let requests = x87_battery_requests(33).unwrap();
+        for first in [0, 71, 100, 255] {
+            let mut count = 0;
+            let level = x87_battery_transfer(&requests, |_| {
+                count += 1;
+                Some(if count == 1 { first } else { 99 })
+            });
+            assert_eq!(count, 7);
+            assert_eq!(level, (1..=100).contains(&first).then_some(first));
+        }
+        let mut count = 0;
+        assert_eq!(
+            x87_battery_transfer(&requests, |_| {
+                count += 1;
+                (count == 1).then_some(71)
+            }),
+            Some(71)
+        );
+        assert_eq!(count, 2); // a lost later fragment does not discard the first battery header
+    }
+
+    #[test]
+    fn identified_x87_does_not_return_to_generic_battery_after_a_timeout() {
+        let mut mode = None;
+        // Until the shared receiver supplies a model, retain generic support and retry discovery.
+        assert_eq!(read_fefe(&mut mode, || None, || Some(100), || panic!("unidentified X87")), Some((100, false)));
+        assert_eq!(mode, None);
+        assert_eq!(read_fefe(&mut mode, || Some(model(2, 5, 0)), || panic!("generic X87 read"), || Some(99)), Some((99, false)));
+        assert_eq!(mode, Some(ReadMode::X87));
+        assert_eq!(read_fefe(&mut mode, || None, || panic!("generic fallback after timeout"), || None), None);
+        assert_eq!(mode, Some(ReadMode::X87));
+        assert_eq!(read_fefe(&mut mode, || Some(model(2, 5, 100)), || panic!("generic X87 read"), || Some(99)), Some((99, false)));
+        assert_eq!(read_fefe(&mut mode, || Some(model(2, 5, 64)), || panic!("generic X87 read"), || None), Some((64, false)));
+    }
+
+    #[test]
+    fn other_fefe_keyboards_keep_their_basic_or_info_protocol() {
+        let mut basic_mode = None;
+        assert_eq!(read_fefe(&mut basic_mode, || Some(model(1, 5, 64)), || Some(71), || panic!("X87 query sent to another model")), Some((71, false)));
+        assert_eq!(basic_mode, Some(ReadMode::Basic));
+        assert_eq!(read_fefe(&mut basic_mode, || panic!("extra info probe"), || Some(0), || panic!("X87 query")), Some((0, false)));
+        let mut info_mode = None;
+        let info = DeviceInfo { charging: true, ..model(1, 5, 64) };
+        assert_eq!(read_fefe(&mut info_mode, || Some(info), || Some(0), || panic!("X87 query")), Some((64, true)));
+        assert_eq!(info_mode, Some(ReadMode::Info));
+        assert_eq!(read_fefe(&mut info_mode, || Some(info), || panic!("switching battery sources"), || panic!("X87 query")), Some((64, true)));
     }
 
     #[test]
