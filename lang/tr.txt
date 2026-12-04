@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = İşlemci
 Show the temperature beside the ring = Sıcaklığı halkanın yanında göster
 Turn red from = Kırmızı olma sıcaklığı
 Never = Asla
+
+Manual devices… = Cihazları elle ekle…

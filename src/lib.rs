@@ -18,6 +18,9 @@ pub mod history;
 pub mod i18n;
 pub mod install;
 pub mod listen;
+pub mod manual_discovery;
+pub mod manual_mchose;
+pub mod manual_standard;
 pub mod rename;
 pub mod report;
 pub mod report_window;
@@ -33,3 +36,5 @@ pub mod update;
 pub mod util;
 
 pub use device::{DeviceKind, DeviceStatus, poll_all_devices};
+pub mod manual_dialog;
+pub mod manual_window;

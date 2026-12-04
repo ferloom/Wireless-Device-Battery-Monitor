@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = 프로세
 Show the temperature beside the ring = 링 옆에 온도 표시
 Turn red from = 빨간색 시작 온도
 Never = 안 함
+
+Manual devices… = 기기 수동 추가…

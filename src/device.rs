@@ -202,6 +202,8 @@ pub struct DeviceStatus {
     /// When that hardware is gone, the device is gone too (not "asleep").
     pub hw: Option<(u16, u16)>,
     pub receiver: Option<HidReceiver>,
+    /// Physical receiver used by the manual read path to avoid suppressing unrelated devices.
+    pub manual_hid_container: Option<String>,
     /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
     pub xinput_product: Option<(u16, u16)>,
     /// DPI stages read from the device (Razer mice), when it reports them.
@@ -232,6 +234,7 @@ impl Default for DeviceStatus {
             vid: 0,
             hw: None,
             receiver: None,
+            manual_hid_container: None,
             xinput_product: None,
             dpi: None,
         }
@@ -977,6 +980,8 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::generic::poll(&mut ctx);
     drivers::xbox_headset::poll(&mut ctx);
     drivers::xinput::poll(&mut ctx);
+    crate::manual_mchose::append_active(&mut ctx.out);
+    crate::manual_standard::append_saved(&mut ctx.out);
     ctx.out
 }
 

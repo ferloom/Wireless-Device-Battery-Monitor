@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = Het hulpp
 Show the temperature beside the ring = Temperatuur naast de ring tonen
 Turn red from = Rood vanaf
 Never = Nooit
+
+Manual devices… = Apparaten handmatig toevoegen…

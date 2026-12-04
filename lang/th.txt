@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = ลบโ
 Show the temperature beside the ring = แสดงอุณหภูมิข้างวงแหวน
 Turn red from = เป็นสีแดงตั้งแต่
 Never = ไม่เลย
+
+Manual devices… = เพิ่มอุปกรณ์ด้วยตนเอง…

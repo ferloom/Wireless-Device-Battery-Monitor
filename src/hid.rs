@@ -13,7 +13,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetInputReport,
-    HIDP_STATUS_SUCCESS, HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidD_SetOutputReport, HidP_GetCaps, HidP_InitializeReportForID,
+    HIDP_STATUS_SUCCESS, HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidD_SetOutputReport, HidP_Feature, HidP_GetCaps, HidP_InitializeReportForID,
     HidP_Input, HidP_Output, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0};
@@ -25,6 +25,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::device::DeviceKind;
+
+#[path = "scoped_hid.rs"]
+pub mod scoped;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteStatus {
@@ -189,6 +192,69 @@ fn read_matching_report<T>(timeout_ms: u64, mut read: impl FnMut(u32) -> Option<
 }
 
 impl HidDev {
+    /// Check shared-ID metadata on the actual feature handle before sending.
+    pub fn matches_shared_handle(&self, expected: &str) -> bool {
+        unsafe {
+            let mut attr = HIDD_ATTRIBUTES { Size: size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
+            let mut name = [0u16; 128];
+            if !HidD_GetAttributes(self.h, &mut attr)
+                || (attr.VendorID, attr.ProductID) != (0x0bda, 0x4762)
+                || !HidD_GetProductString(self.h, name.as_mut_ptr().cast(), (name.len() * 2 - 2) as u32)
+                || !crate::util::from_wide(&name).trim().eq_ignore_ascii_case(expected) { return false; }
+            let mut pp = PHIDP_PREPARSED_DATA::default();
+            if !HidD_GetPreparsedData(self.h, &mut pp) { return false; }
+            let mut caps = HIDP_CAPS::default();
+            let ok = HidP_GetCaps(pp, &mut caps) == HIDP_STATUS_SUCCESS
+                && (caps.UsagePage, caps.Usage) == (0xff01, 1)
+                && caps.FeatureReportByteLength == self.c.feature_len
+                && caps.FeatureReportByteLength >= 65;
+            let _ = HidD_FreePreparsedData(pp);
+            ok
+        }
+    }
+    /// Recheck identity, descriptor and product on the same handle used for feature I/O.
+    pub fn is_verified_mchose_shared_handle(&self) -> bool {
+        unsafe {
+            let mut attr = HIDD_ATTRIBUTES { Size: size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
+            let mut name = [0u16; 128];
+            if !HidD_GetAttributes(self.h, &mut attr)
+                || (attr.VendorID, attr.ProductID) != (0x0bda, 0x4762)
+                || !HidD_GetProductString(self.h, name.as_mut_ptr().cast(), (name.len() * 2 - 2) as u32)
+                || !crate::drivers::mchose::uses_shared_a5_protocol(crate::util::from_wide(&name).trim())
+            { return false; }
+            let mut pp = PHIDP_PREPARSED_DATA::default();
+            if !HidD_GetPreparsedData(self.h, &mut pp) { return false; }
+            let mut caps = HIDP_CAPS::default();
+            let ok = HidP_GetCaps(pp, &mut caps) == HIDP_STATUS_SUCCESS
+                && (caps.UsagePage, caps.Usage) == (0xff01, 1)
+                && caps.FeatureReportByteLength == self.c.feature_len
+                && caps.FeatureReportByteLength >= 65
+                && HidP_InitializeReportForID(HidP_Feature, 0x11, pp, &mut vec![0; caps.FeatureReportByteLength as usize]) == HIDP_STATUS_SUCCESS;
+            let _ = HidD_FreePreparsedData(pp);
+            ok
+        }
+    }
+    /// Manual protocol selection is bounded by vendor/descriptor checks on the actual handle.
+    pub fn validate_manual_mchose_handle(&self) -> Result<(), &'static str> {
+        if (self.c.vid, self.c.pid) == (0x0bda, 0x4762) {
+            return self.is_verified_mchose_shared_handle().then_some(()).ok_or("The shared receiver needs a supported product identity.");
+        }
+        if !crate::manual_mchose::supports_receiver(self.c.vid, self.c.pid) { return Err("Unsupported receiver."); }
+        unsafe {
+            let mut attr = HIDD_ATTRIBUTES { Size: size_of::<HIDD_ATTRIBUTES>() as u32, ..Default::default() };
+            if !HidD_GetAttributes(self.h, &mut attr) || (attr.VendorID, attr.ProductID) != (self.c.vid, self.c.pid) { return Err("Device identity changed."); }
+            let mut pp = PHIDP_PREPARSED_DATA::default();
+            if !HidD_GetPreparsedData(self.h, &mut pp) { return Err("无法读取 HID 描述符"); }
+            let mut caps = HIDP_CAPS::default();
+            let result = if HidP_GetCaps(pp, &mut caps) != HIDP_STATUS_SUCCESS { Err("无法读取 HID 能力") }
+            else if (caps.UsagePage, caps.Usage) != (0xff01, 1) { Err("usage 不匹配") }
+            else if caps.FeatureReportByteLength != self.c.feature_len || caps.FeatureReportByteLength < 65 { Err("feature 长度不匹配") }
+            else if HidP_InitializeReportForID(HidP_Feature, 0x11, pp, &mut vec![0; caps.FeatureReportByteLength as usize]) != HIDP_STATUS_SUCCESS { Err("不支持 report ID 0x11") }
+            else { Ok(()) };
+            let _ = HidD_FreePreparsedData(pp);
+            result
+        }
+    }
     /// Read/write, overlapped.
     pub fn open(c: &HidColl) -> Option<Self> {
         open_raw(&c.path, GENERIC_READ.0 | GENERIC_WRITE.0, true).map(|h| Self { h, overlapped: true, c: c.clone() })

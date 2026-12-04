@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = প্র
 Show the temperature beside the ring = রিং-এর পাশে তাপমাত্রা দেখান
 Turn red from = যে তাপমাত্রা থেকে লাল
 Never = কখনো না
+
+Manual devices… = ম্যানুয়াল ডিভাইস…
