@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = Impossibl
 Show the temperature beside the ring = Afficher la température à côté de l'anneau
 Turn red from = Rouge à partir de
 Never = Jamais
+
+Manual devices… = Ajouter des appareils manuellement…

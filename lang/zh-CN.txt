@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = 无法删
 Show the temperature beside the ring = 在圆环旁显示温度
 Turn red from = 变红温度
 Never = 从不
+
+Manual devices… = 手动设备…

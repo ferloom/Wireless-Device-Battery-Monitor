@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = Pembantu 
 Show the temperature beside the ring = Tampilkan suhu di samping cincin
 Turn red from = Merah mulai
 Never = Tidak pernah
+
+Manual devices… = Tambahkan perangkat secara manual…

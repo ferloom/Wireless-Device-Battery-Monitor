@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = Nie udał
 Show the temperature beside the ring = Pokaż temperaturę obok ringa
 Turn red from = Na czerwono od
 Never = Nigdy
+
+Manual devices… = Dodaj urządzenia ręcznie…

@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = Не уд
 Show the temperature beside the ring = Показывать температуру рядом с кольцом
 Turn red from = Красным начиная с
 Never = Никогда
+
+Manual devices… = Добавить устройства вручную…

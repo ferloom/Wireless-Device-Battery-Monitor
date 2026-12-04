@@ -478,3 +478,5 @@ The processor temperature helper or its driver could not be removed. = プロセ
 Show the temperature beside the ring = リングの横に温度を表示
 Turn red from = 赤くする温度
 Never = しない
+
+Manual devices… = デバイスを手動で追加…

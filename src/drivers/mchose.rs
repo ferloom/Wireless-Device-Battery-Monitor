@@ -126,11 +126,13 @@ pub fn decode_fields(r: &[u8], fields: &[u16]) -> Option<Status> {
     Some(Status::Reading(p[9] as i32, charging, p[8] == 0 && charging))
 }
 
-fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
+fn query(c: &HidColl, fields: &[u16], shared_name: Option<&str>) -> Option<Status> {
     let d = HidDev::open_feature_only(c)?;
     let len = c.feat_len() as usize;
     if (c.vid, c.pid) == A5_ULTRA {
-        let parse = if product(c) == AX5_NAME { decode_ax5 } else { decode_a5_ultra };
+        let name = shared_name.filter(|name| known_on_shared_id(name))?;
+        if !d.matches_shared_handle(name) { return None; }
+        let parse = if name == AX5_NAME { decode_ax5 } else { decode_a5_ultra };
         return query_report(&d, 0x11, len, parse);
     }
     REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields)))
@@ -163,8 +165,26 @@ fn product(c: &HidColl) -> String {
     hid::product_string(c).trim().to_lowercase()
 }
 
+pub(crate) fn uses_shared_a5_protocol(product: &str) -> bool {
+    A5_ULTRA_NAMES.iter().any(|name| name.eq_ignore_ascii_case(product))
+}
+
 fn known_on_shared_id(product: &str) -> bool {
-    A5_ULTRA_NAMES.contains(&product) || product == AX5_NAME
+    uses_shared_a5_protocol(product) || product == AX5_NAME
+}
+
+fn query_shared_candidates<'a>(colls: &'a [HidColl], mut name: impl FnMut(&HidColl) -> String, mut query_one: impl FnMut(&HidColl, &str) -> Option<Status>) -> Option<(&'a HidColl, Status)> {
+    // Preserve the original first-candidate gate and order. Each actual
+    // target must independently have a known name and verified handle.
+    let first = colls.first()?;
+    let first_name = name(first);
+    if !known_on_shared_id(&first_name) { return None; }
+    for (index, c) in colls.iter().enumerate() {
+        let product = if index == 0 { first_name.clone() } else { name(c) };
+        if !known_on_shared_id(&product) { continue; }
+        if let Some(status) = query_one(c, &product) { return Some((c, status)); }
+    }
+    None
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -173,11 +193,13 @@ pub fn poll(ctx: &mut PollContext) {
     products.extend((!ctx.is_claimed(A5_ULTRA.0, A5_ULTRA.1)).then_some(A5_ULTRA));
     products.extend(A5_V2_ULTRA.into_iter().filter(|&(v, p)| !ctx.is_claimed(v, p)));
     for (vid, pid) in products {
+        let _shared_guard = if crate::manual_mchose::supports_receiver(vid, pid) {
+            let Some(guard) = crate::manual_mchose::try_shared_auto() else { continue };
+            Some(guard)
+        } else { None };
         let fields: &[u16] = if vid == VID_REALTEK || A5_V2_ULTRA.contains(&(vid, pid)) { &REALTEK_FIELDS } else { &MCHOSE_FIELDS };
         let colls = ctx.find(vid, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.feat_len() >= 65);
-        if colls.is_empty() || (vid, pid) == A5_ULTRA && !known_on_shared_id(&product(&colls[0])) {
-            continue;
-        }
+        if colls.is_empty() { continue; }
         let due = {
             let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
             g.get_or_insert_with(HashMap::new).get(&(vid, pid)).is_none_or(|t| Instant::now() >= *t)
@@ -185,7 +207,12 @@ pub fn poll(ctx: &mut PollContext) {
         if !due {
             continue; // asleep: the app keeps showing the last level
         }
-        let Some((c, status)) = colls.iter().find_map(|c| query(c, fields).map(|s| (c, s))) else { continue };
+        let result = if (vid, pid) == A5_ULTRA {
+            query_shared_candidates(&colls, product, |c, name| query(c, fields, Some(name)))
+        } else {
+            colls.iter().find_map(|c| query(c, fields, None).map(|s| (c, s)))
+        };
+        let Some((c, status)) = result else { continue };
         {
             let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
             let m = g.get_or_insert_with(HashMap::new);
@@ -206,6 +233,7 @@ pub fn poll(ctx: &mut PollContext) {
             percent: level,
             charging,
             hw: Some((vid, pid)),
+            manual_hid_container: crate::manual_mchose::supports_receiver(vid, pid).then(|| super::sdi::container_of_interface(&c.path)).flatten(),
             grace_sec: 1800,
             ..Default::default()
         };
@@ -222,6 +250,32 @@ mod tests {
         r.extend(payload.iter().map(|b| b ^ 0xFF));
         r.resize(65, 0xFF);
         r
+    }
+
+    #[test]
+    fn shared_id_names_are_checked_per_candidate() {
+        let colls: Vec<_> = ["unknown", "g3 mouse 8k", "other", "ax5 promax"].into_iter()
+            .map(|name| HidColl { path: name.into(), ..Default::default() }).collect();
+        let mut sent = Vec::new();
+        let result = query_shared_candidates(&colls, |c| c.path.clone(), |c, name| {
+            sent.push((c.path.clone(), name.to_string()));
+            if name == "ax5 promax" { Some(Status::Reading(50, false, false)) } else { None }
+        });
+        assert!(sent.is_empty());
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn shared_candidates_keep_first_gate_and_order_without_unknown_send() {
+        let colls: Vec<_> = ["g3 mouse 8k", "unknown", "ax5 promax"].into_iter()
+            .map(|name| HidColl { path: name.into(), ..Default::default() }).collect();
+        let mut sent = Vec::new();
+        let result = query_shared_candidates(&colls, |c| c.path.clone(), |c, _| {
+            sent.push(c.path.clone());
+            (c.path == "ax5 promax").then_some(Status::Reading(50, false, false))
+        });
+        assert_eq!(sent, ["g3 mouse 8k", "ax5 promax"]);
+        assert_eq!(result.map(|(c, _)| c.path.as_str()), Some("ax5 promax"));
     }
 
     #[test]

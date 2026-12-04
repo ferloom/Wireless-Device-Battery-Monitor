@@ -308,6 +308,7 @@ const INTERVALS: [(u32, &str); 5] = [(1, n_("1 minute")), (5, n_("5 minutes")), 
 /// 30..34: menu ids 10 / 11 belong to ID_ICONS_MODE / ID_VERSIONS (issue #171).
 const ID_INTERVAL_BASE: usize = 30;
 const ID_ON_CHANGE: usize = 20;
+const ID_MANUAL_DEVICE: usize = 21;
 const MIN_GRACE_SEC: u64 = 150;
 const ID_EXIT: usize = 1;
 const ID_REFRESH_DEVICES: usize = 2;
@@ -7528,6 +7529,9 @@ impl App {
             if keys.contains(k) {
                 return true;
             }
+            // A manual authorization is session-only: even pinned devices must not keep
+            // an old battery value after its verified reading disappears.
+            if k.starts_with("manual:g3:") { return false; }
             let present = batteryhub::device::hid_device_present(&t.status);
             match batteryhub::device::missing_device(t.status.hw, present, t.status.grace_sec, t.seen.elapsed().as_secs(), MIN_GRACE_SEC) {
                 Missing::Remove if self.kept.contains(k) => {
@@ -8973,6 +8977,8 @@ unsafe fn show_menu(from: Option<HWND>) {
             // Settings: reading, language, autostart and updates.
             if let Ok(settings_menu) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(settings_menu);
+                let _ = AppendMenuW(settings_menu, MF_STRING, ID_MANUAL_DEVICE, &windows::core::HSTRING::from(tr("Manual devices…")));
+                icons.set(settings_menu, ID_MANUAL_DEVICE as u32, false, ui::glyph::USB);
                 // How often the battery levels are read, and whether a device change triggers a read.
                 if let Ok(sub) = CreatePopupMenu() {
                     let current = refresh_minutes();
@@ -9146,6 +9152,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 ID_REFRESH_DEVICES => {
                     with_app(|a| a.manual_refresh(true));
                 }
+                ID_MANUAL_DEVICE => { batteryhub::manual_window::show(main); with_app(|a| a.manual_refresh(true)); },
                 ID_DASHBOARD => {
                     if let Some((first, _)) = with_app(|a| a.dashboard_devices().into_iter().next()).flatten() {
                         device_action(&first, settings::DeviceAction::Dashboard(0), &devices);
@@ -10560,6 +10567,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         match msg {
             WM_CREATE => {
                 batteryhub::window_results::open(hwnd);
+                batteryhub::manual_mchose::set_notify_window(hwnd);
+                LRESULT(0)
+            }
+            batteryhub::manual_mchose::WM_MANUAL_READY => {
+                with_app(|a| {
+                    if a.polling { a.pending_change = true; }
+                    else if !a.game_pause() { a.start_poll(); }
+                });
                 LRESULT(0)
             }
             WM_POLL_DONE => {
@@ -10866,6 +10881,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_DESTROY => {
+                batteryhub::manual_mchose::set_notify_window(HWND::default());
                 batteryhub::window_results::close(hwnd);
                 batteryhub::sysmon::set_enabled(Sources::default());
                 with_app(|a| {
