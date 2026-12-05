@@ -7,6 +7,8 @@
 
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
+#[path = "taskbar/menu_session.rs"]
+mod menu_session;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -2161,18 +2163,6 @@ fn ring_geometry(icon: &Mask, d: i32) -> (f32, f32, i32, i32) {
     let (mx, my) = if x1 >= x0 { ((x0 + x1 + 1) as f32 / 2.0, (y0 + y1 + 1) as f32 / 2.0) } else { (icon.w as f32 / 2.0, icon.h as f32 / 2.0) };
     let (ox, oy) = ((half - mx).round() as i32, (half - my).round() as i32);
     (ox as f32 + mx, oy as f32 + my, ox, oy)
-}
-
-/// Hover=3 was the old "Card on click" choice. It is now a separate setting, so the old value
-/// simply means the ordinary hover card.
-fn hover_card_mode(mode: settings::HoverMode) -> settings::HoverMode {
-    if mode == settings::HoverMode::Click { settings::HoverMode::Card } else { mode }
-}
-
-/// "Card on click" moves the card (and the short tooltip) out of hover: passing the mouse over
-/// the device must not open anything.
-fn hover_shows_popup(mode: settings::HoverMode, card_click: bool) -> bool {
-    !card_click && hover_card_mode(mode) != settings::HoverMode::Off
 }
 
 /// A card opened by hover always closes when the mouse leaves. A clicked card does too, unless its
@@ -5385,7 +5375,7 @@ impl App {
         let now = batteryhub::history::now_secs();
         let gap = batteryhub::history::gap_limit(refresh_minutes());
         for s in fresh {
-            if s.has_live_state() && s.percent >= 0 && !s.key.starts_with("demo:") && !settings::battery_only(SETTINGS_KEY, &s.key) {
+            if s.has_live_state() && s.percent >= 0 && self.seen_saved.contains_key(&s.key) && !settings::battery_only(SETTINGS_KEY, &s.key) {
                 self.history.record(&s.key, now, s.percent, s.charging, s.is_full(), gap);
                 if let Some(b) = s.buds {
                     for (side, level, charging) in [("L", b.left, b.left_charging), ("R", b.right, b.right_charging)] {
@@ -6632,10 +6622,7 @@ impl App {
         let x = if vertical { y } else { x };
         let hit = self.view(on).and_then(|v| v.hits.iter().find(|h| x >= h.0 && x < h.1).map(|h| (h.2, h.0, h.1)));
         let under = hit.and_then(|h| self.strip_device(on, h.0));
-        let mode = under.as_ref().map_or(settings::HoverMode::Card, |d| settings::hover_mode(SETTINGS_KEY, &d.key));
-        let mode = hover_card_mode(mode);
-        // "Card on click": passing the mouse over the device must not open the card.
-        let card_click = under.as_ref().is_some_and(|d| settings::card_on_click(SETTINGS_KEY, &d.key));
+        let mode = under.as_ref().map_or(settings::CardOpen::HoverCard, |d| settings::card_open(SETTINGS_KEY, &d.key));
         // Mouse on the strip: the card stays, whatever it was opened by. Cancel the away timer
         // even when away_step() had just cleared `card_away` while the mouse was on the card.
         self.card_away = None;
@@ -6670,16 +6657,11 @@ impl App {
             // The card (name, level, last 24 hours) above the hovered device, or the short
             // tooltip, or nothing (the device's "On hover" setting); nothing between devices.
             match (hit, mode) {
-                (Some(_), _) if !hover_shows_popup(mode, card_click) => {
-                    // Clicked cards are opened in click_device(), never by hovering.
-                    self.tooltip_off();
-                    self.hide_card();
-                }
-                (Some((i, from, to)), settings::HoverMode::Card) => {
+                (Some((i, from, to)), settings::CardOpen::HoverCard) => {
                     self.tooltip_off();
                     self.show_card(i, on, from, to)
                 }
-                (Some((i, from, to)), settings::HoverMode::Tip) => {
+                (Some((i, from, to)), settings::CardOpen::HoverTip) => {
                     self.hide_card();
                     self.tooltip_on(i, on, from, to);
                 }
@@ -6705,7 +6687,7 @@ impl App {
             return;
         };
         let Some(key) = self.strip_device(strip, i).map(|d| d.key) else { return };
-        let on = settings::card_on_click(SETTINGS_KEY, &key);
+        let on = settings::card_open(SETTINGS_KEY, &key) == settings::CardOpen::Click;
         dbg_log(&format!("click: {key} card_on_click={on}"));
         if !on {
             // Clicking a device that does not use a click card is still an interaction elsewhere.
@@ -6988,8 +6970,8 @@ impl App {
     /// receiver is remembered for quick checks.
     fn merge(&mut self, mut fresh: Vec<DeviceStatus>) {
         self.doubt_zero(&mut fresh);
-        self.record_history(&fresh);
         self.remember_devices(&fresh);
+        self.record_history(&fresh);
         let now = Instant::now();
         let check_alerts = self.poll_alerts_valid && !self.alerts_suspended;
         for mut s in fresh {
@@ -7061,15 +7043,26 @@ impl App {
     /// Every device keeps its place: one seen for the first time goes to the far left (saved).
     /// Devices are dated as seen (at most hourly), and those not seen for 7 days are forgotten.
     fn remember_devices(&mut self, fresh: &[DeviceStatus]) {
-        let connected: Vec<String> = fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")).map(|s| s.key.clone()).collect();
-        let new: Vec<String> = connected.iter().filter(|k| !self.saved_order.contains(k)).cloned().collect();
+        let now = batteryhub::history::now_secs();
+        let mut connected: Vec<_> = fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")).collect();
+        connected.retain(|s| {
+            if self.seen_saved.contains_key(&s.key) {
+                return true;
+            }
+            if settings::register_device(SETTINGS_KEY, &s.key, s.kind, now, self.history.latest(&s.key).is_some()) {
+                self.seen_saved.insert(s.key.clone(), now);
+                return true;
+            }
+            false
+        });
+        let new: Vec<String> = connected.iter().filter(|s| !self.saved_order.contains(&s.key)).map(|s| s.key.clone()).collect();
         if !new.is_empty() {
             self.saved_order = settings::with_new_first(&self.saved_order, &new);
             settings::set_order(SETTINGS_KEY, &self.saved_order);
             dbg_log(&format!("new devices placed first: {new:?}"));
         }
         // The dashboard lists every device with saved history, also the ones not here now.
-        for s in fresh.iter().filter(|s| s.connected && !s.key.starts_with("demo:")) {
+        for &s in &connected {
             let reported = self.devices.get(&s.key).map(|t| t.reported.clone()).unwrap_or_else(|| s.name.clone());
             let saved = DeviceStatus { connected: false, percent: -1, measured_at: None, awaiting_report: false, ..s.clone() };
             let line = batteryhub::dashboard::encode_status(&saved, &reported);
@@ -7078,8 +7071,7 @@ impl App {
                 self.known_saved.insert(s.key.clone(), sig);
             }
         }
-        let now = batteryhub::history::now_secs();
-        let due: Vec<String> = connected.into_iter().filter(|k| self.seen_saved.get(k).is_none_or(|t| now.saturating_sub(*t) >= 3600)).collect();
+        let due: Vec<String> = connected.into_iter().filter(|s| now.saturating_sub(self.seen_saved[&s.key]) >= 3600).map(|s| s.key.clone()).collect();
         if !due.is_empty() && settings::mark_seen(SETTINGS_KEY, &due, now) {
             for k in due {
                 self.seen_saved.insert(k, now);
@@ -8779,15 +8771,98 @@ unsafe fn show_dpi_menu(owner: HWND) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuContinuation {
+    Close,
+    Restore,
+    Update,
+}
+
+/// Decides whether the command can run inside the native menu loop or needs to end tracking.
+fn menu_continuation(id: usize, devices: &[DeviceStatus]) -> MenuContinuation {
+    use MenuContinuation::{Close, Restore, Update};
+    use settings::{DeviceAction, ProfileAction};
+    if let Some((_, action)) = settings::decode_profile_menu_id(id) {
+        return match action {
+            ProfileAction::ChooseColor | ProfileAction::BatteryAlerts => Restore,
+            _ => Update,
+        };
+    }
+    if id >= settings::MERGE_ID_BASE {
+        return Close;
+    }
+    if let Some((device_index, action)) = settings::decode_menu_id(id) {
+        return match action {
+            DeviceAction::CardOpen(_) | DeviceAction::CardDismiss(_) | DeviceAction::SaveProfile(_)
+            | DeviceAction::ToggleCardChart | DeviceAction::ToggleCardTime | DeviceAction::ToggleGlow
+            | DeviceAction::ToggleRedIcon | DeviceAction::ToggleRiseCharging | DeviceAction::IconColor(_)
+            | DeviceAction::Threshold(_) | DeviceAction::Buds(_) | DeviceAction::ToggleShown
+            | DeviceAction::ToggleSameNamePrompt | DeviceAction::ResetIcon => Update,
+            DeviceAction::ToggleBatteryOnly
+                if devices.get(device_index).is_some_and(|d| settings::battery_only(SETTINGS_KEY, &d.key)) => Update,
+            DeviceAction::ToggleKeep | DeviceAction::ResetName => Restore,
+            _ => Close,
+        };
+    }
+    match id {
+        ID_AUTO_UPDATE if auto_update() => Update,
+        ID_SILENT_UPDATE if silent_install() => Update,
+        ID_BACKGROUND | ID_COMPACT | ID_SHOW_EMPTY | ID_LOCK_ORDER | ID_CHARGE_ANIM
+        | ID_RING | ID_CONNECTION_ICONS | ID_LEVEL_COLORS | ID_GREY_CARD | ID_SHOW_BAR | ID_SHOW_PERCENT
+        | ID_CAPTIONS | ID_TEXT_BOLD | ID_AUTOSTART | ID_ON_CHANGE | ID_PAUSE_IN_GAMES | ID_MOUSE_DPI
+        | ID_SOUND_TOGGLE | ID_SOUND_RESET | ID_TEMPERATURE_CELSIUS | ID_TEMPERATURE_FAHRENHEIT | ID_TEMPERATURE_TEXT => Update,
+        id if (ID_TEXT_SIZE_FIRST..ID_TEXT_SIZE_FIRST + TEXT_SIZES.len()).contains(&id)
+            || (ID_INTERVAL_BASE..ID_INTERVAL_BASE + INTERVALS.len()).contains(&id)
+            || (ID_KEEP_LEVEL_BASE..ID_KEEP_LEVEL_BASE + KEEP_LEVEL_HOURS.len()).contains(&id)
+            || (ID_HOT_FIRST..ID_HOT_FIRST + HOT_CHOICES.len()).contains(&id) => Update,
+        ID_MIRRORING | ID_PS_BLUETOOTH | ID_SYSTEM_STATS | ID_GPU_TEMPERATURE | ID_NETWORK_SPEED
+        | ID_POSITION_LEFT | ID_POSITION_RIGHT | ID_SIDE_LEFT | ID_SIDE_RIGHT | ID_SIDE_ICONS | ID_SIDE_BEFORE
+        | ID_HEIGHT_UP | ID_HEIGHT_DOWN | ID_LANG_AUTO => Restore,
+        id if (ID_HEIGHT_FIRST..ID_HEIGHT_FIRST + HEIGHT_OFFSETS.len()).contains(&id)
+            || (ID_POSITION_FIRST..ID_POSITION_FIRST + POSITION_OFFSETS.len()).contains(&id)
+            || (ID_LANG_FIRST..=ID_LANG_LAST).contains(&id) => Restore,
+        _ => Close,
+    }
+}
+
+struct MenuEntries {
+    target: HWND,
+    look: Look,
+    mirroring: bool,
+    offset: u32,
+    offset_y: i32,
+    others: Vec<(String, String)>,
+    languages: Vec<(String, String)>,
+    default_previews: Vec<Option<settings::NewDeviceDefaults>>,
+}
+
 unsafe fn show_menu(from: Option<HWND>) {
+    // A menu keeps its owner in place across settings changes and restoration.
+    let Some(guard) = MenuGuard::enter() else { return };
+    let mut guard = Some(guard);
+    let mut bookmark = None;
+    let mut origin = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut origin) };
+    loop {
+        bookmark = unsafe { show_menu_once(from, &mut guard, origin, bookmark) };
+        if bookmark.is_none() {
+            break;
+        }
+    }
+}
+
+unsafe fn show_menu_once(
+    from: Option<HWND>,
+    guard: &mut Option<MenuGuard>,
+    origin: POINT,
+    bookmark: Option<menu_session::Bookmark>,
+) -> Option<menu_session::Bookmark> {
     unsafe {
-        // One menu at a time. While it is up, `MENU_OPEN` also keeps the widget from popping out
-        // (see `place`): a second right-click here would nest menus and leave the flag out of sync.
-        let Some(guard) = MenuGuard::enter() else { return };
-        let (main, taskbar, devices, renamed, hidden, vertical, units) = with_app(|a| {
+        use std::rc::Rc;
+
+        let (main, taskbar, devices) = with_app(|a| {
             a.hide_tip();
             a.menu_on = from.filter(|h| a.view(*h).is_some()).unwrap_or(a.strip);
-            let renamed: HashSet<String> = a.names.keys().cloned().collect();
             // The devices, then the sensors when the widget the menu is on shows them.
             let bar = a.bar_of(a.menu_on);
             let look = a.look_for_bar(bar);
@@ -8798,7 +8873,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
                 devices.extend(sensors);
             }
-            (a.main, a.taskbar, devices, renamed, look.hidden, a.vertical, a.temperature_unit)
+            (a.main, a.taskbar, devices)
         })
         .unwrap_or_default();
         // Known connections that are off now: they can be joined too (#818).
@@ -8806,9 +8881,18 @@ unsafe fn show_menu(from: Option<HWND>) {
             a.dashboard_devices().into_iter().map(|d| d.0).filter(|d| !d.connected && !a.devices.contains_key(&d.key)).collect()
         })
         .unwrap_or_default();
-        let dark = !ui::taskbar_is_light();
-        let mut icons = ui::MenuIcons::new(main, dark);
-        if let Ok(menu) = CreatePopupMenu() {
+        let devices = Rc::new(devices);
+        let off = Rc::new(off);
+        let menu_devices = Rc::clone(&devices);
+        let menu_off = Rc::clone(&off);
+        let populate = Rc::new(move |menu: HMENU, icons: &mut ui::MenuIcons| {
+            let devices = menu_devices.as_slice();
+            let off = menu_off.as_slice();
+            let (renamed, hidden, vertical, units) = with_app(|a| {
+                let renamed = a.names.keys().cloned().collect();
+                let hidden = a.look_for_bar(a.bar_of(a.menu_on)).hidden;
+                (renamed, hidden, a.vertical, a.temperature_unit)
+            }).unwrap_or_default();
             ui::MenuIcons::check_or_icon(menu);
             // The dashboard at once (it opens on the first device; the others are a click away).
             let has_any = devices.iter().any(|d| !d.is_system()) || with_app(|a| !a.dashboard_devices().is_empty()).unwrap_or(false);
@@ -8816,7 +8900,7 @@ unsafe fn show_menu(from: Option<HWND>) {
             icons.set(menu, ID_DASHBOARD as u32, false, ui::glyph::DASHBOARD);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             // One submenu per device: dashboard, history, statistics, rename and its warnings.
-            settings::append_device_menus(menu, &devices, &off, SETTINGS_KEY, &renamed, &hidden, vertical, units, &mut icons);
+            let default_previews = settings::append_device_menus(menu, devices, off, SETTINGS_KEY, &renamed, &hidden, vertical, units, icons);
             if !devices.is_empty() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
@@ -9151,6 +9235,8 @@ unsafe fn show_menu(from: Option<HWND>) {
                     icons.set(settings_menu, n as u32, true, ui::glyph::BELL);
                 }
                 let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                settings::append_device_profiles(settings_menu, SETTINGS_KEY, icons);
+                let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                 // Language: Windows' language, every built-in and user language, and a new one.
                 if let Ok(sub) = CreatePopupMenu() {
                     ui::MenuIcons::check_or_icon(sub);
@@ -9234,42 +9320,16 @@ unsafe fn show_menu(from: Option<HWND>) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &windows::core::HSTRING::from(tr("Exit")));
             icons.set(menu, ID_EXIT as u32, false, ui::glyph::EXIT);
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            // With an auto-hiding taskbar the menu belongs to the strip under the cursor (a child of
-            // the taskbar): the taskbar then stays the active window and stays shown while the menu
-            // is open. Owned by our own window instead, the taskbar hid as soon as the mouse left it
-            // for the menu, and took the menu with it.
-            let mut owner = menu_owner(main, from);
-            // The window to activate: the taskbar itself for the strip inside it (a child window can't
-            // be the foreground window). With nothing active, StartAllBack's auto-hide hid the
-            // taskbar as soon as the mouse left it for the menu and activated its own edge window,
-            // which closed the menu.
-            let root = GetAncestor(owner, GA_ROOT);
-            let active = if root.0.is_null() { owner } else { root };
-            let _ = SetForegroundWindow(active);
-            if active != main && GetForegroundWindow() != active {
-                // Not allowed to activate the taskbar: our own window then, so the menu stays open
-                // even if the taskbar hides.
-                owner = main;
-                let _ = SetForegroundWindow(main);
-            }
-            dbg_log(&format!("menu: active {active:?} foreground {:?} owner {owner:?}", GetForegroundWindow()));
-            // Menu colours follow the taskbar: dark on a dark taskbar, light on a light one.
-            ui::set_menu_theme(owner, dark);
-            // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
-            let modern = ui::ModernMenu::apply(menu, &icons, owner, dark);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, owner, None);
-            // Whatever the mouse crossed while the menu was open does not open the card.
-            with_app(|a| a.hide_tip());
-            drop(modern);
-            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            drop(guard);
-            // No MOUSEMOVE arrives if the pointer stayed still during the menu: re-arm the strip so
-            // it reacts at once instead of looking switched off for a moment.
-            with_app(|a| a.after_menu());
-            match cmd.0 as usize {
+            MenuEntries { target, look, mirroring, offset, offset_y, others, languages, default_previews }
+        });
+        let command_devices = Rc::clone(&devices);
+        let command_off = Rc::clone(&off);
+        let run_command = Rc::new(move |cmd, entries: &MenuEntries| {
+            let devices = command_devices.as_slice();
+            let off = command_off.as_slice();
+            let MenuEntries { target, look, mirroring, offset, offset_y, others, languages, default_previews } = entries;
+            let (target, mirroring, offset, offset_y) = (*target, *mirroring, *offset, *offset_y);
+            match cmd {
                 ID_EXIT => {
                     let _ = DestroyWindow(main);
                 }
@@ -9278,7 +9338,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 }
                 ID_DASHBOARD => {
                     if let Some((first, _)) = with_app(|a| a.dashboard_devices().into_iter().next()).flatten() {
-                        device_action(&first, settings::DeviceAction::Dashboard(0), &devices);
+                        device_action(&first, settings::DeviceAction::Dashboard(0), devices, None);
                     }
                 }
                 ID_REFRESH_LEVELS => {
@@ -9311,7 +9371,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                     }
                 }
                 ID_SIDE_RIGHT | ID_SIDE_LEFT | ID_SIDE_ICONS | ID_SIDE_BEFORE => {
-                    let side = match cmd.0 as usize {
+                    let side = match cmd {
                         ID_SIDE_LEFT => SIDE_LEFT,
                         ID_SIDE_ICONS => SIDE_ICONS,
                         ID_SIDE_BEFORE => SIDE_BEFORE,
@@ -9514,14 +9574,6 @@ unsafe fn show_menu(from: Option<HWND>) {
                         a.sync_mirrors();
                     });
                 }
-                ID_AUTOSTART => {
-                    let on = !ui::autostart_enabled(autostart_name());
-                    ui::set_autostart(autostart_name(), on);
-                    if on {
-                        // A "disabled" state left in Task Manager would keep it from starting.
-                        batteryhub::util::reg_delete_value(batteryhub::install::STARTUP_APPROVED_KEY, autostart_name());
-                    }
-                }
                 ID_AUTO_UPDATE => {
                     let on = !auto_update();
                     save_dword("AutoCheckUpdates", on as u32);
@@ -9576,10 +9628,17 @@ unsafe fn show_menu(from: Option<HWND>) {
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 }
+                ID_AUTOSTART => {
+                    let on = !ui::autostart_enabled(autostart_name());
+                    ui::set_autostart(autostart_name(), on);
+                    if on {
+                        // A "disabled" state left in Task Manager would keep it from starting.
+                        batteryhub::util::reg_delete_value(batteryhub::install::STARTUP_APPROVED_KEY, autostart_name());
+                    }
+                }
                 ID_ON_CHANGE => {
-                    let on = !refresh_on_change();
-                    save_dword("RefreshOnDeviceChange", on as u32);
-                    ON_CHANGE.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+                    save_dword("RefreshOnDeviceChange", !refresh_on_change() as u32);
+                    ON_CHANGE.store(2, std::sync::atomic::Ordering::Relaxed);
                 }
                 ID_PAUSE_IN_GAMES => save_dword("PauseInGames", !pause_in_games() as u32),
                 ID_MOUSE_DPI => {
@@ -9640,9 +9699,14 @@ unsafe fn show_menu(from: Option<HWND>) {
                     save_dword("KeepLastLevelHours", hours);
                     with_app(|a| a.keep_hours = hours);
                 }
+                id if settings::decode_profile_menu_id(id).is_some() => {
+                    if let Some((profile, action)) = settings::decode_profile_menu_id(id) {
+                        edit_device_profile(main, profile, action);
+                    }
+                }
                 id if id >= settings::MERGE_ID_BASE => {
                     if let Some((dev, target)) = settings::decode_merge_id(id)
-                        && let (Some(a), Some(b)) = (devices.get(dev), devices.iter().chain(&off).nth(target))
+                        && let (Some(a), Some(b)) = (devices.get(dev), devices.iter().chain(off.iter()).nth(target))
                     {
                         // The menu hides Join on joined devices; a stale command must not rejoin
                         // them either. Only Separate is offered until they are apart again.
@@ -9656,11 +9720,75 @@ unsafe fn show_menu(from: Option<HWND>) {
                     if let Some((dev, action)) = settings::decode_menu_id(id)
                         && let Some(d) = devices.get(dev)
                     {
-                        device_action(d, action, &devices);
+                        device_action(d, action, devices, default_previews[dev]);
                     }
                 }
             }
+        });
+        let dark = !ui::taskbar_is_light();
+        let mut icons = ui::MenuIcons::new(main, dark);
+        if let Ok(menu) = CreatePopupMenu() {
+            let entries = Rc::new(RefCell::new(populate(menu, &mut icons)));
+            // With an auto-hiding taskbar the menu belongs to the strip under the cursor (a child of
+            // the taskbar): the taskbar then stays the active window and stays shown while the menu
+            // is open. Owned by our own window instead, the taskbar hid as soon as the mouse left it
+            // for the menu, and took the menu with it.
+            let mut owner = menu_owner(main, from);
+            // The window to activate: the taskbar itself for the strip inside it (a child window can't
+            // be the foreground window). With nothing active, StartAllBack's auto-hide hid the
+            // taskbar as soon as the mouse left it for the menu and activated its own edge window,
+            // which closed the menu.
+            let root = GetAncestor(owner, GA_ROOT);
+            let active = if root.0.is_null() { owner } else { root };
+            let _ = SetForegroundWindow(active);
+            if active != main && GetForegroundWindow() != active {
+                // Not allowed to activate the taskbar: our own window then, so the menu stays open
+                // even if the taskbar hides.
+                owner = main;
+                let _ = SetForegroundWindow(main);
+            }
+            dbg_log(&format!("menu: active {active:?} foreground {:?} owner {owner:?}", GetForegroundWindow()));
+            // Menu colours follow the taskbar: dark on a dark taskbar, light on a light one.
+            ui::set_menu_theme(owner, dark);
+            // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
+            let modern = Rc::new(ui::ModernMenu::apply(menu, &icons, owner, dark));
+            let update = Rc::new({
+                let (devices, populate, run_command, entries, modern) =
+                    (Rc::clone(&devices), Rc::clone(&populate), Rc::clone(&run_command), Rc::clone(&entries), Rc::clone(&modern));
+                move |command: Option<usize>, ancestors: &[HMENU]| {
+                    if command.is_some_and(|id| menu_continuation(id, &devices) != MenuContinuation::Update) {
+                        return None;
+                    }
+                    let fresh = CreatePopupMenu().ok()?;
+                    if let Some(id) = command {
+                        run_command(id, &entries.borrow());
+                    }
+                    let mut glyphs = ui::MenuIcons::owner_drawn();
+                    entries.replace(populate(fresh, &mut glyphs));
+                    let refreshed = modern.refresh(menu, fresh, &glyphs, ancestors);
+                    let _ = DestroyMenu(fresh);
+                    Some(refreshed)
+                }
+            });
+            let (cmd, reopen) = menu_session::track(menu, owner, origin, bookmark, update);
+            let bookmark = reopen.or_else(|| {
+                (!matches!(cmd, ID_AUTO_UPDATE | ID_SILENT_UPDATE) && menu_continuation(cmd, &devices) != MenuContinuation::Close)
+                    .then(|| menu_session::Bookmark::for_submenu(menu, cmd)).flatten()
+            });
+            drop(modern);
+            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            if bookmark.is_none() {
+                drop(guard.take());
+                with_app(|a| {
+                    a.hide_tip();
+                    a.after_menu();
+                });
+            }
+            run_command(cmd, &entries.borrow());
+            return bookmark;
         }
+        None
     }
 }
 
@@ -9792,6 +9920,39 @@ fn menu_history_edit(edit: impl FnOnce(&mut App) -> std::io::Result<()>) -> bool
     true
 }
 
+fn edit_device_profile(owner: HWND, profile: settings::DeviceProfile, action: settings::ProfileAction) {
+    use settings::ProfileAction;
+    let action = match action {
+        ProfileAction::ChooseColor => {
+            let current = profile.current(SETTINGS_KEY).custom_rgb();
+            let Some((r, g, b)) = (unsafe { choose_color(owner, current) }) else { return };
+            ProfileAction::SetColor(settings::IconColor::Rgb(r, g, b))
+        }
+        ProfileAction::BatteryAlerts => {
+            let prefs = profile.current(SETTINGS_KEY).notifications();
+            batteryhub::alerts_dialog::edit_notifications(owner, &profile.label(), prefs, &|prefs| {
+                profile.set_notifications(SETTINGS_KEY, prefs)
+            });
+            return;
+        }
+        action => action,
+    };
+    if !profile.edit(SETTINGS_KEY, action) {
+        show_profile_write_error(owner);
+    }
+}
+
+fn show_profile_write_error(owner: HWND) {
+    let error = std::io::Error::from_raw_os_error(windows::Win32::Foundation::ERROR_CANTWRITE.0 as i32);
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            &windows::core::HSTRING::from(error.to_string()),
+            &windows::core::HSTRING::from(tr(settings::NEW_DEVICE_PROFILES)),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+}
 fn confirm_reset(main: HWND, d: &DeviceStatus) {
     let text = batteryhub::dashboard::reset_question(&d.name);
     let answer = unsafe {
@@ -9821,7 +9982,12 @@ fn reset_icon(key: &str) {
     });
 }
 
-fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[DeviceStatus]) {
+fn device_action(
+    d: &DeviceStatus,
+    action: settings::DeviceAction,
+    devices: &[DeviceStatus],
+    defaults: Option<settings::NewDeviceDefaults>,
+) {
     use settings::DeviceAction;
     let reported = with_app(|a| a.devices.get(&d.key).map(|t| t.reported.clone())).flatten().unwrap_or_else(|| d.name.clone());
     match action {
@@ -9861,15 +10027,16 @@ fn device_action(d: &DeviceStatus, action: settings::DeviceAction, devices: &[De
                 }
             });
         }
-        DeviceAction::Hover(m) => {
-            settings::set_hover_mode(SETTINGS_KEY, &d.key, m);
+        DeviceAction::CardOpen(mode) => {
+            settings::set_card_open(SETTINGS_KEY, &d.key, mode);
             with_app(|a| a.hide_tip());
         }
-        DeviceAction::ToggleCardOnClick => {
-            let on = !settings::card_on_click(SETTINGS_KEY, &d.key);
-            settings::set_card_on_click(SETTINGS_KEY, &d.key, on);
-            dbg_log(&format!("menu: {} card_on_click={on}", d.key));
-            with_app(|a| a.hide_tip());
+        DeviceAction::SaveProfile(profile) => {
+            if let (Some(owner), Some(defaults)) = (with_app(|a| a.main), defaults)
+                && !defaults.save(SETTINGS_KEY, profile)
+            {
+                show_profile_write_error(owner);
+            }
         }
         DeviceAction::CardDismiss(mode) => {
             settings::set_card_dismiss(SETTINGS_KEY, &d.key, mode);
@@ -10623,7 +10790,12 @@ unsafe fn handle_menu_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> b
         }
         WM_DRAWITEM => {
             let ptr = lp.0 as *const DRAWITEMSTRUCT;
-            ptr.is_aligned() && ui::draw_menu_item(hwnd, unsafe { &*ptr })
+            if !ptr.is_aligned() {
+                return false;
+            }
+            let item = unsafe { &*ptr };
+            let opacity = menu_session::check_opacity(hwnd, HMENU(item.hwndItem.0), item.itemID);
+            ui::draw_menu_item(hwnd, item, opacity)
         }
         _ => false,
     }
@@ -10633,6 +10805,23 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     unsafe {
         match msg {
             // The context menu is owned by the strip with an auto-hiding taskbar (menu_owner).
+            WM_MENUSELECT => {
+                menu_session::selection_changed(hwnd, wp, lp);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_INITMENUPOPUP => {
+                menu_session::popup_opened(hwnd, wp);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            menu_session::WM_REFRESH_MENU => {
+                menu_session::refresh_pending(hwnd);
+                LRESULT(0)
+            }
+            WM_UNINITMENUPOPUP => {
+                menu_session::popup_closed(hwnd, wp);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_MENUCHAR => menu_session::select_row(hwnd, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_MOUSEMOVE => {
                 with_app(|a| {
@@ -10963,6 +11152,23 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 show_menu(None);
                 LRESULT(0)
             }
+            WM_MENUSELECT => {
+                menu_session::selection_changed(hwnd, wp, lp);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_INITMENUPOPUP => {
+                menu_session::popup_opened(hwnd, wp);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            menu_session::WM_REFRESH_MENU => {
+                menu_session::refresh_pending(hwnd);
+                LRESULT(0)
+            }
+            WM_UNINITMENUPOPUP => {
+                menu_session::popup_closed(hwnd, wp);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_MENUCHAR => menu_session::select_row(hwnd, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_COPYDATA => {
                 // From a dashboard: delete a device's measurements (it asked the user already).
@@ -11674,31 +11880,11 @@ mod tests {
     }
 
     #[test]
-    fn old_click_mode_is_a_normal_hover_card() {
-        assert_eq!(hover_card_mode(settings::HoverMode::Click), settings::HoverMode::Card);
-        assert_eq!(hover_card_mode(settings::HoverMode::Tip), settings::HoverMode::Tip);
-        assert_eq!(hover_card_mode(settings::HoverMode::Off), settings::HoverMode::Off);
-    }
-
-    #[test]
     fn clicked_card_waits_for_a_click_by_default() {
         use settings::CardDismiss::{Away, OutsideClick};
         assert!(closes_when_away(false, OutsideClick)); // a hover card always follows the mouse
         assert!(closes_when_away(true, Away));
         assert!(!closes_when_away(true, OutsideClick));
-    }
-
-    #[test]
-    fn card_on_click_keeps_hover_quiet() {
-        use settings::HoverMode::{Card, Click, Off, Tip};
-        // Checked: nothing opens while the mouse merely passes over the device.
-        for mode in [Card, Tip, Off, Click] {
-            assert!(!hover_shows_popup(mode, true));
-        }
-        assert!(hover_shows_popup(Card, false));
-        assert!(hover_shows_popup(Tip, false));
-        assert!(hover_shows_popup(Click, false));
-        assert!(!hover_shows_popup(Off, false));
     }
 
     #[test]
