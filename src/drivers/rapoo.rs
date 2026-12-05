@@ -111,7 +111,7 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// Hub's VT_nrf54L decoder reads it, documented by the original C++ BatteryHub (GPL-3.0,
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
 /// battery or 2 charging, byte 8 = level. Only listened to.
-const NORDIC: [(u16, u16, &str); 18] = [
+const NORDIC: [(u16, u16, &str); 19] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -132,6 +132,9 @@ const NORDIC: [(u16, u16, &str); 18] = [
     // A 13-byte FF00:0002 with the same report; no cable id known (the original C++ BatteryHub 1.1.3,
     // from a report; not tried on hardware).
     (0x1214, 0x0000, "Rapoo mouse"),
+    // Three 19-byte FF00:0002 frames captured live from a VT3 Pro V2's 14A5 receiver (84 % on
+    // battery, 85 % and 100 % while charging); bytes 13..14 name 46A5.
+    (0x14A5, 0x46A5, "Rapoo VT3 Pro V2"),
 ];
 
 /// `(percent, charging)` from a VT_nrf54L status report.
@@ -433,6 +436,31 @@ mod tests {
         // The unused counter must not turn a real reading into a rejection.
         later[18] = 0x00;
         assert_eq!(decode_nordic(&later), Some((10, false)));
+    }
+
+    #[test]
+    fn receiver_14a5_captured_frame() {
+        // Captured live on 24AE:14A5 ("Rapoo Gaming Device") at 84 % on battery; bytes 13..14
+        // name the cable id 46A5, which is why the receiver belongs in NORDIC.
+        let captured = [0x07u8, 0x40, 0x00, 0x08, 0x07, 0x08, 0x07, 0x01, 0x54, 0x00, 0x03, 0x01, 0x00, 0xA5, 0x46, 0x10, 0x02, 0x02, 0xB5];
+        assert_eq!(decode_nordic(&captured), Some((84, false)));
+        assert_eq!(u16::from_le_bytes([captured[13], captured[14]]), 0x46A5);
+    }
+
+    #[test]
+    fn receiver_14a5_charging_frame() {
+        // A few seconds after the mouse was plugged in: byte 7 = 2 (charging), byte 8 = 85, the
+        // cable id unchanged.
+        let charging = [0x07u8, 0x40, 0x00, 0x08, 0x07, 0x08, 0x07, 0x02, 0x55, 0x00, 0x03, 0x01, 0x00, 0xA5, 0x46, 0x10, 0x02, 0x02, 0xA3];
+        assert_eq!(decode_nordic(&charging), Some((85, true)));
+    }
+
+    #[test]
+    fn receiver_14a5_full_charge_frame() {
+        // Still on cable once the charge had finished filling: byte 8 = 100, byte 7 still 2, so
+        // the receiver keeps reporting "charging" at 100 % rather than a separate full state.
+        let full = [0x07u8, 0x40, 0x00, 0x08, 0x07, 0x08, 0x07, 0x02, 0x64, 0x00, 0x03, 0x01, 0x00, 0xA5, 0x46, 0x10, 0x02, 0x02, 0xA3];
+        assert_eq!(decode_nordic(&full), Some((100, true)));
     }
 
     #[test]
