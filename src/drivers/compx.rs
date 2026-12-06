@@ -28,6 +28,8 @@ use crate::util::Deadline;
 
 const LEN: usize = 17;
 const REPORT: u8 = 0x08;
+const A950GM_RECEIVER: (u16, u16) = (0x260D, 0x1175);
+const CMD_DEVICE_INFO: u8 = 0x01;
 pub const CMD_STATUS: u8 = 0x03;
 pub const CMD_POWER: u8 = 0x04;
 const REPLY_MS: u64 = 300;
@@ -47,7 +49,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 96] = [
+const PRODUCTS: [Product; 97] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
@@ -168,6 +170,7 @@ const PRODUCTS: [Product; 96] = [
     p(0x373B, 0x1272, "ATK mouse", "atk1272", false),
     p(0x260D, 0x1196, "DAREU A950 Wing", "a950wing", true),
     p(0x260D, 0x1154, "DAREU A950 Wing", "a950wing", false),
+    p(A950GM_RECEIVER.0, A950GM_RECEIVER.1, "DAREU A950GM", "a950gm", false),
     // The CHERRY XTRFY 1K receiver, captured on these frames for the original (src/drivers/cherry.cpp).
     p(0x046A, 0x0330, "CHERRY XTRFY mouse", "cherry-xtrfy", false),
     // VGN HUB's "da" family receivers, from the original's vgn_table.inc: the same report 8 power read.
@@ -205,9 +208,14 @@ pub fn checksum(b: &[u8]) -> u8 {
 }
 
 pub fn request(cmd: u8) -> [u8; LEN] {
+    request_with_selector(cmd, 0)
+}
+
+fn request_with_selector(cmd: u8, selector: u8) -> [u8; LEN] {
     let mut r = [0u8; LEN];
     r[0] = REPORT;
     r[1] = cmd;
+    r[5] = selector;
     r[LEN - 1] = checksum(&r);
     r
 }
@@ -226,21 +234,26 @@ pub fn parse_power(r: &[u8]) -> Option<(i32, bool, i32)> {
     (valid(r, CMD_POWER) && r[6] <= 100 && r[7] <= 1).then(|| (r[6] as i32, r[7] == 1, ((r[8] as i32) << 8) | r[9] as i32))
 }
 
-fn parse_reply<T>(cmd: u8, r: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
-    if r.len() >= LEN && r[..LEN] == request(cmd) {
+// 260D:1175 is shared. DAREU's TM265F_1244 model uses CID 0A, MID 19 and mouse type 00.
+fn parse_a950gm_identity(r: &[u8]) -> Option<bool> {
+    valid(r, CMD_DEVICE_INFO).then(|| r[10..13] == [0x0A, 0x19, 0x00])
+}
+
+fn parse_reply<T>(request: &[u8; LEN], r: &[u8], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
+    if r.starts_with(request) {
         return None;
     }
     parse(r)
 }
 
-fn query<T>(d: &HidDev, cmd: u8, parse: fn(&[u8]) -> Option<T>) -> Option<T> {
+fn query<T>(d: &HidDev, request: &[u8; LEN], parse: fn(&[u8]) -> Option<T>) -> Option<T> {
     d.flush();
-    if !d.write(&request(cmd)) {
+    if !d.write(request) {
         return None;
     }
     let end = Deadline::in_ms(REPLY_MS);
     while !end.passed() {
-        if let Some(v) = d.read(end.left_ms()).and_then(|r| parse_reply(cmd, &r, parse)) {
+        if let Some(v) = d.read(end.left_ms()).and_then(|r| parse_reply(request, &r, parse)) {
             return Some(v);
         }
     }
@@ -255,11 +268,16 @@ enum Reading {
 
 fn read(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open(c)?;
-    let linked = query(&d, CMD_STATUS, parse_status);
+    if (c.vid, c.pid) == A950GM_RECEIVER
+        && (!d.supports_io_report(REPORT) || query(&d, &request_with_selector(CMD_DEVICE_INFO, 8), parse_a950gm_identity) != Some(true))
+    {
+        return None;
+    }
+    let linked = query(&d, &request(CMD_STATUS), parse_status);
     if linked == Some(false) {
         return Some(Reading::Away);
     }
-    match query(&d, CMD_POWER, parse_power) {
+    match query(&d, &request(CMD_POWER), parse_power) {
         Some((level, power, mv)) => Some(Reading::Power(level, power, mv)),
         None => linked.map(|_| Reading::Away),
     }
@@ -317,7 +335,7 @@ fn add_or_merge(ctx: &mut PollContext, mut s: DeviceStatus, prod: &Product, vid:
 }
 
 fn battery_collection(vid: u16, c: &HidColl) -> bool {
-    if vid == 0x3710 || (vid == 0x3554 && c.pid == 0xF5BC) {
+    if vid == 0x3710 || matches!((vid, c.pid), (0x3554, 0xF5BC) | A950GM_RECEIVER) {
         c.page() == 0xFF02 && c.usage() == 0x0002 && c.iface == 1 && c.in_len() as usize == LEN && c.out_len() as usize == LEN
     } else if vid == 0x3554 && c.pid == 0xFB40 {
         c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() as usize == LEN && c.out_len() as usize == LEN
@@ -456,9 +474,31 @@ mod tests {
     }
 
     #[test]
+    fn a950gm_receiver_captured_replies() {
+        let query = request_with_selector(CMD_DEVICE_INFO, 8);
+        assert_eq!(query[..6], [0x08, 0x01, 0, 0, 0, 8]);
+        assert_eq!(query[16], 0x44);
+        assert_eq!(parse_reply(&query, &query, parse_a950gm_identity), None);
+
+        let id = [0x08, 0x01, 0, 0, 0, 8, 0x0A, 0x19, 0, 0, 0x0A, 0x19, 0, 0, 0, 0, 0xFE];
+        assert_eq!(parse_a950gm_identity(&id), Some(true));
+        let mut other = id;
+        other[11] = 0x18;
+        assert_eq!(parse_a950gm_identity(&other), None); // checksum no longer matches
+        other[16] = checksum(&other);
+        assert_eq!(parse_a950gm_identity(&other), Some(false)); // shared receiver, different model
+        assert_eq!(parse_a950gm_identity(&id[..16]), None);
+
+        let power = [0x08, 0x04, 0, 0, 0, 2, 0x19, 0, 0x0E, 0x09, 0, 0, 0, 0, 0, 0, 0x17];
+        assert_eq!(parse_power(&power), Some((25, false, 3593)));
+    }
+
+    #[test]
     fn request_echo_is_not_a_battery_or_link_reply() {
-        assert_eq!(parse_reply(CMD_STATUS, &request(CMD_STATUS), parse_status), None);
-        assert_eq!(parse_reply(CMD_POWER, &request(CMD_POWER), parse_power), None);
+        let status = request(CMD_STATUS);
+        let power = request(CMD_POWER);
+        assert_eq!(parse_reply(&status, &status, parse_status), None);
+        assert_eq!(parse_reply(&power, &power, parse_power), None);
         assert_eq!(parse_power(&frame(&[0x08, 0x04, 0, 0, 0, 2, 0, 0, 0x0D, 0xAC])), Some((0, false, 3500)));
         assert_eq!(parse_status(&frame(&[0x08, 0x03, 0, 0, 0, 1, 0])), Some(false));
     }
