@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use batteryhub::alerts::{self, PlaybackError};
-use batteryhub::cardfx::{BlurScratch, CardBg, CardContent, DpiHit, Layer, compose_card};
+use batteryhub::cardfx::{BlurScratch, CardBg, CardContent, DpiHit, Layer, circle_coverage, compose_card, rounded_corner_coverage};
 use batteryhub::device::{AWAITING_REPORT_LABEL, DpiState, Missing, TemperatureUnit};
 use batteryhub::i18n::{n_, tr, trf};
 use batteryhub::settings;
@@ -1187,41 +1187,27 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// Filled rounded rectangle [x0, x1) x [y0, y1).
+    /// Filled rounded rectangle [x0, x1) x [y0, y1) with anti-aliased corners.
     #[allow(clippy::too_many_arguments)]
     fn fill_rrect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius: i32, c: COLORREF, a: u32) {
         let r = radius.max(0).min((x1 - x0) / 2).min((y1 - y0) / 2);
         for y in y0..y1 {
+            let edge_y = (y - y0).min(y1 - 1 - y);
             for x in x0..x1 {
-                let dx = if x < x0 + r {
-                    x0 + r - x
-                } else if x >= x1 - r {
-                    x - (x1 - r - 1)
-                } else {
-                    0
-                };
-                let dy = if y < y0 + r {
-                    y0 + r - y
-                } else if y >= y1 - r {
-                    y - (y1 - r - 1)
-                } else {
-                    0
-                };
-                if dx * dx + dy * dy <= r * r {
-                    self.blend(x, y, c, a);
-                }
+                let edge_x = (x - x0).min(x1 - 1 - x);
+                let coverage = rounded_corner_coverage(edge_x, edge_y, r);
+                self.blend(x, y, c, a * coverage / 256);
             }
         }
     }
 
-    /// Filled circle.
+    /// Filled circle with an anti-aliased edge.
     fn disc(&mut self, cx: i32, cy: i32, r: i32, c: COLORREF) {
         let r = r.max(1);
         for y in cy - r..=cy + r {
             for x in cx - r..=cx + r {
-                if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r {
-                    self.blend(x, y, c, 255);
-                }
+                let coverage = circle_coverage((x - cx) as f32, (y - cy) as f32, r as f32);
+                self.blend(x, y, c, 255 * coverage / 256);
             }
         }
     }
@@ -11802,6 +11788,29 @@ mod tests {
         assert!(celsius_curve.last().unwrap() - celsius_curve[0] > (width * 60) as usize);
         assert_eq!(celsius_curve, curve(&fahrenheit));
         assert_eq!(app.sensor_log["sys:gpu-temp"], VecDeque::from([88, 95, 91]));
+    }
+
+    #[test]
+    fn hover_card_progress_bar_and_dpi_chips_have_antialiased_edges() {
+        let (w, color) = (56, rgb(16, 125, 16));
+        for (h, radius) in [(6, 3), (26, 5), (9, 5), (39, 8)] {
+            let mut canvas = Canvas { w, h, px: vec![0; (w * h) as usize] };
+            canvas.fill_rrect(0, 0, w, h, radius, color, 255);
+            assert!(canvas.px.iter().any(|p| (1..255).contains(&(p >> 24))), "size {w} x {h}");
+            for row in canvas.px.chunks_exact(w as usize) {
+                assert_eq!(row[w as usize / 2], batteryhub::cardfx::premul(color, 255));
+                assert!(row.iter().eq(row.iter().rev()));
+            }
+        }
+    }
+
+    #[test]
+    fn hover_card_history_marker_has_antialiased_edges() {
+        let mut canvas = Canvas { w: 13, h: 13, px: vec![0; 13 * 13] };
+        canvas.disc(6, 6, 4, rgb(0, 102, 179));
+        assert!(canvas.px.iter().any(|p| (1..255).contains(&(p >> 24))));
+        assert_eq!(canvas.px[6 * 13 + 6] >> 24, 255);
+        assert!(canvas.px.iter().eq(canvas.px.iter().rev()));
     }
 
     #[test]
