@@ -32,6 +32,8 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, guess_kind, hex4, interpolate};
 use std::collections::HashMap;
 
+mod ghub;
+
 /// Software ids of the HID++ 2.0 calls, taken in turn. An answer that arrives after its request timed
 /// out (a mouse falling asleep) must not pass for the answer to the next one: the root feature's
 /// answers don't say which feature they are about, so a late one gave another feature's index and
@@ -758,7 +760,14 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
         crate::util::debug_log(|| format!("  index {idx}: battery found {found}, '{}' {}%", s.name, s.percent));
         if found {
             s.stamp_measurement();
-            hold_while_charging(&mut s);
+            if pid == 0xC091 && idx == 0xFF && !bluetooth && s.charging && s.millivolts != 0
+                && let Some((percent, full)) = ghub::charging_level(&main.path)
+            {
+                s.percent = percent;
+                s.full = full;
+            } else {
+                hold_while_charging(&mut s);
+            }
             if s.kind == DeviceKind::Other {
                 s.kind = guess_kind(&s.name);
             }

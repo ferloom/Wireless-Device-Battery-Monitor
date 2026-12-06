@@ -5,7 +5,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiOpenDeviceInterfaceW,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_ContainerId, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROP_TYPE_UINT32,
+    DEVPKEY_Device_ContainerId, DEVPKEY_Device_Parent, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROP_TYPE_UINT32,
     DEVPROPTYPE,
 };
 use windows::Win32::Foundation::DEVPROPKEY;
@@ -175,14 +175,19 @@ pub fn container_of_interface(path: &str) -> Option<String> {
     {
         return hit.clone();
     }
-    let found = lookup_container(path);
+    let found = read_interface_node(path, |node| node.container());
     if let Ok(mut c) = CONTAINERS.lock() {
         c.get_or_insert_with(Default::default).insert(path.to_string(), found.clone());
     }
     found
 }
 
-fn lookup_container(path: &str) -> Option<String> {
+/// The parent device instance ID of a HID interface, such as its USB interface node.
+pub(super) fn parent_of_interface(path: &str) -> Option<String> {
+    read_interface_node(path, |node| node.string(&DEVPKEY_Device_Parent))
+}
+
+fn read_interface_node(path: &str, read: impl FnOnce(DevNode<'_>) -> Option<String>) -> Option<String> {
     unsafe {
         let di = SetupDiCreateDeviceInfoList(None, None).ok()?;
         let set = DevSet(di);
@@ -193,7 +198,6 @@ fn lookup_container(path: &str) -> Option<String> {
         if dd.DevInst == 0 {
             return None;
         }
-        let node = DevNode { set: &set, data: dd, instance_id: String::new() };
-        node.container()
+        read(DevNode { set: &set, data: dd, instance_id: String::new() })
     }
 }

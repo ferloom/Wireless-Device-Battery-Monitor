@@ -20,6 +20,11 @@ path = "src/bin/taskbar.rs"
 name = "batteryhub-json"
 path = "src/bin/json.rs"
 
+[dependencies.tungstenite]
+version = "0.30"
+default-features = false
+features = ["handshake"]
+
 [dependencies.windows-future]
 version = "0.3.2"
 

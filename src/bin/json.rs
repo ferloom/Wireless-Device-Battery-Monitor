@@ -1,5 +1,5 @@
 //! `batteryhub-json`: one read of every supported device, printed as a JSON array on stdout, then
-//! exit. No window, tray, settings changes, updater or network, so other apps and scripts can run
+//! exit. No window, tray, settings changes, updater or external network, so other apps and scripts can run
 //! it on a schedule (Pitwall, github.com/igoredm/pitwall, runs it every minute for its widget).
 //!
 //! The fields match the C++ BatteryHub's `--json` (src/json_output.h) so existing readers keep
