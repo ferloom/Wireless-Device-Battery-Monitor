@@ -2,7 +2,10 @@
 //! 11 colour palette, a back buffer with anti-aliased shapes and GDI text, a font cache, hit
 //! areas and easing. Windows paint from a back buffer only when something changed, and animate
 //! with a timer only while an animation runs.
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
@@ -217,6 +220,7 @@ impl Fonts {
 
     /// Frees every font (after a DPI change, or on close).
     pub fn clear(&mut self) {
+        clear_text_cache();
         for (_, f) in self.list.drain(..) {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(f.0));
@@ -299,6 +303,95 @@ impl Drop for TextScratch {
     }
 }
 
+struct TextMask {
+    w: i32,
+    h: i32,
+    a: Vec<u8>,
+}
+
+#[derive(Default)]
+struct TextCache {
+    scratch: Option<TextScratch>,
+    masks: HashMap<(isize, i32, String), Rc<TextMask>>,
+}
+
+thread_local! {
+    static TEXT_CACHE: RefCell<TextCache> = RefCell::new(TextCache::default());
+}
+
+fn clear_text_cache() {
+    TEXT_CACHE.with(|c| c.borrow_mut().masks.clear());
+}
+
+fn rasterize_text(font: HFONT, text: &str, max_w: Option<i32>, ellipsis: bool) -> Option<Rc<TextMask>> {
+    let key_w = max_w.unwrap_or(0);
+    TEXT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(m) = cache.masks.get(&(font.0 as isize, key_w, text.to_string())) {
+            return Some(Rc::clone(m));
+        }
+        if cache.masks.len() >= 512 {
+            cache.masks.clear();
+        }
+        if cache.scratch.is_none() {
+            cache.scratch = TextScratch::new(512, 64);
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut sz = SIZE::default();
+        unsafe {
+            let sc = cache.scratch.as_ref()?;
+            let old = SelectObject(sc.dc, HGDIOBJ(font.0));
+            let _ = GetTextExtentPoint32W(sc.dc, &wide, &mut sz);
+            SelectObject(sc.dc, old);
+        }
+        let tw = (sz.cx + 2).max(1);
+        let th = (sz.cy + 2).max(1);
+        let rw = match max_w {
+            Some(mw) => tw.min(mw).max(1),
+            None => tw,
+        };
+        if cache.scratch.as_ref().is_none_or(|s| s.w < rw || s.h < th) {
+            let nw = (cache.scratch.as_ref().map_or(rw, |s| s.w.max(rw)).max(64) as u32).next_power_of_two().min(2048) as i32;
+            let nh = (cache.scratch.as_ref().map_or(th, |s| s.h.max(th)).max(32) as u32).next_power_of_two().min(512) as i32;
+            cache.scratch = TextScratch::new(nw.max(rw), nh.max(th));
+        }
+        let sc = cache.scratch.as_mut()?;
+        let s_stride = sc.w as usize;
+        let mut mask = vec![0u8; (rw * th) as usize];
+        unsafe {
+            for sy in 0..th as usize {
+                std::slice::from_raw_parts_mut(sc.bits.add(sy * s_stride), rw as usize).fill(0);
+            }
+            let mut wbuf = wide;
+            let mut local = RECT { left: 0, top: 0, right: rw, bottom: th };
+            let mut dt = DT_LEFT | DT_SINGLELINE | DT_NOPREFIX;
+            if ellipsis && max_w.is_some() {
+                dt |= DT_END_ELLIPSIS;
+            }
+            let old = SelectObject(sc.dc, HGDIOBJ(font.0));
+            DrawTextW(sc.dc, &mut wbuf, &mut local, dt);
+            SelectObject(sc.dc, old);
+            let _ = GdiFlush();
+            for sy in 0..th as usize {
+                let s_row = std::slice::from_raw_parts(sc.bits.add(sy * s_stride), rw as usize);
+                let d_row = &mut mask[sy * rw as usize..(sy + 1) * rw as usize];
+                for sx in 0..rw as usize {
+                    let p = s_row[sx];
+                    if (p & 0x00FF_FFFF) != 0 {
+                        let r = (p >> 16) & 0xFF;
+                        let g = (p >> 8) & 0xFF;
+                        let b = p & 0xFF;
+                        d_row[sx] = ((r * 77 + g * 150 + b * 29 + 128) >> 8).min(255) as u8;
+                    }
+                }
+            }
+        }
+        let rc = Rc::new(TextMask { w: rw, h: th, a: mask });
+        cache.masks.insert((font.0 as isize, key_w, text.to_string()), Rc::clone(&rc));
+        Some(rc)
+    })
+}
+
 /// A 32-bit bitmap selected into a memory DC: shapes are written straight into its pixels, text
 /// is drawn with GDI. Opaque (the window shows it with BitBlt), or premultiplied ARGB in alpha mode.
 ///
@@ -316,8 +409,8 @@ pub struct Buffer {
     w: i32,
     h: i32,
     alpha_mode: bool,
+    gdi_dirty: bool,
     clip: Option<RECT>,
-    scratch: Option<TextScratch>,
 }
 
 impl Buffer {
@@ -366,7 +459,7 @@ impl Buffer {
             SetBkMode(dc, TRANSPARENT);
             let bits = bits.cast::<u32>();
             bits.write_bytes(0, pixel_len);
-            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h, alpha_mode: false, clip: None, scratch: None })
+            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h, alpha_mode: false, gdi_dirty: false, clip: None })
         }
     }
 
@@ -391,7 +484,10 @@ impl Buffer {
 
     pub fn px(&mut self) -> &mut [u32] {
         unsafe {
-            let _ = GdiFlush();
+            if self.gdi_dirty {
+                let _ = GdiFlush();
+                self.gdi_dirty = false;
+            }
             std::slice::from_raw_parts_mut(self.bits, self.pixel_len)
         }
     }
@@ -588,9 +684,27 @@ impl Buffer {
             let row = unsafe { std::slice::from_raw_parts_mut(bits.add(yy as usize * stride + a as usize), (b - a) as usize) };
             if full_ai >= 255 {
                 row.fill(v);
+            } else if alpha_mode {
+                let pr = (((v >> 16) & 0xFF) * full_ai + 127) / 255;
+                let pg = (((v >> 8) & 0xFF) * full_ai + 127) / 255;
+                let pb = ((v & 0xFF) * full_ai + 127) / 255;
+                let premul = full_ai << 24 | pr << 16 | pg << 8 | pb;
+                let inv = 255 - full_ai;
+                for d in row {
+                    let dst = *d;
+                    if dst == 0 {
+                        *d = premul;
+                    } else {
+                        let oa = (full_ai + (((dst >> 24) & 0xFF) * inv + 127) / 255).min(255);
+                        let or = (pr + (((dst >> 16) & 0xFF) * inv + 127) / 255).min(255);
+                        let og = (pg + (((dst >> 8) & 0xFF) * inv + 127) / 255).min(255);
+                        let ob = (pb + ((dst & 0xFF) * inv + 127) / 255).min(255);
+                        *d = oa << 24 | or << 16 | og << 8 | ob;
+                    }
+                }
             } else {
                 for d in row {
-                    Self::blend_pixel(d, v, full_ai, alpha_mode);
+                    Self::blend_pixel(d, v, full_ai, false);
                 }
             }
         };
@@ -633,6 +747,7 @@ impl Buffer {
     }
 
     /// 1 px anti-aliased rounded outline (used for translucent Mica cards without double-filling).
+    /// Straight edges use fast integer fills; SDF runs only on the four corner boxes.
     #[allow(clippy::too_many_arguments)]
     pub fn rrect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: COLORREF, alpha: f32) {
         if w <= 1.0 || h <= 1.0 || alpha <= 0.0 {
@@ -651,40 +766,72 @@ impl Buffer {
         let _ = self.px();
         let stride = self.w as usize;
         let alpha_mode = self.alpha_mode;
+        let edge_ai = (alpha.min(1.0) * 255.0 + 0.5) as u32;
+        let ix0 = (x + r + 1.0).ceil() as i32;
+        let ix1 = (x + w - r - 1.0).floor() as i32;
+        let iy0 = (y + r + 1.0).ceil() as i32;
+        let iy1 = (y + h - r - 1.0).floor() as i32;
+        let top_y = y.round() as i32;
+        let bot_y = (y + h - 1.0).round() as i32;
+        let left_x = x.round() as i32;
+        let right_x = (x + w - 1.0).round() as i32;
+
+        // Top & bottom straight 1 px edges (zero sqrt).
+        if ix0 < ix1 {
+            let a = ix0.max(x0);
+            let b = ix1.min(x1);
+            if a < b {
+                for yy in [top_y, bot_y] {
+                    if yy >= cy0 && yy < cy1 {
+                        let row = unsafe { std::slice::from_raw_parts_mut(self.bits.add(yy as usize * stride + a as usize), (b - a) as usize) };
+                        for d in row {
+                            Self::blend_pixel(d, v, edge_ai, alpha_mode);
+                        }
+                    }
+                }
+            }
+        }
+        // Left & right straight 1 px edges (zero sqrt).
+        if iy0 < iy1 {
+            let a = iy0.max(y0);
+            let b = iy1.min(y1);
+            for xx in [left_x, right_x] {
+                if xx >= cx0 && xx < cx1 {
+                    for yy in a..b {
+                        let d = unsafe { &mut *self.bits.add(yy as usize * stride + xx as usize) };
+                        Self::blend_pixel(d, v, edge_ai, alpha_mode);
+                    }
+                }
+            }
+        }
+        // Only the four small corner boxes run the SDF ring formula.
         let mx = x + w * 0.5;
         let my = y + h * 0.5;
         let hw = w * 0.5 - r;
         let hh = h * 0.5 - r;
-        let ix0 = (x + 2.0).ceil() as i32;
-        let ix1 = (x + w - 2.0).floor() as i32;
-        let iy0 = (y + r + 1.5).ceil() as i32;
-        let iy1 = (y + h - r - 1.5).floor() as i32;
-        let draw_pt = |xx: i32, yy: i32| {
-            let qx = (xx as f32 + 0.5 - mx).abs() - hw;
-            let qy = (yy as f32 + 0.5 - my).abs() - hh;
-            let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-            // Ring covering sd in [-1.0, 0.0]
-            let cov = ((0.5 - sd).clamp(0.0, 1.0) - (-0.5 - sd).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let ai = (cov * alpha.min(1.0) * 255.0 + 0.5) as u32;
-                let d = unsafe { &mut *self.bits.add(yy as usize * stride + xx as usize) };
-                Self::blend_pixel(d, v, ai, alpha_mode);
+        let corner_box = |bx0: i32, by0: i32, bx1: i32, by1: i32| {
+            let ax0 = bx0.max(x0);
+            let ax1 = bx1.min(x1);
+            let ay0 = by0.max(y0);
+            let ay1 = by1.min(y1);
+            for yy in ay0..ay1 {
+                let qy = (yy as f32 + 0.5 - my).abs() - hh;
+                for xx in ax0..ax1 {
+                    let qx = (xx as f32 + 0.5 - mx).abs() - hw;
+                    let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                    let cov = ((0.5 - sd).clamp(0.0, 1.0) - (-0.5 - sd).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let ai = (cov * alpha.min(1.0) * 255.0 + 0.5) as u32;
+                        let d = unsafe { &mut *self.bits.add(yy as usize * stride + xx as usize) };
+                        Self::blend_pixel(d, v, ai, alpha_mode);
+                    }
+                }
             }
         };
-        for yy in y0..y1 {
-            if yy >= iy0 && yy < iy1 && ix0 < ix1 {
-                for xx in x0..ix0.min(x1) {
-                    draw_pt(xx, yy);
-                }
-                for xx in ix1.max(x0)..x1 {
-                    draw_pt(xx, yy);
-                }
-            } else {
-                for xx in x0..x1 {
-                    draw_pt(xx, yy);
-                }
-            }
-        }
+        corner_box(x0, y0, ix0, iy0);
+        corner_box(ix1, y0, x1, iy0);
+        corner_box(x0, iy1, ix0, y1);
+        corner_box(ix1, iy1, x1, y1);
     }
 
     /// Card: 1 px stroke and fill, like Windows 11 cards.
@@ -796,11 +943,11 @@ impl Buffer {
     // -- text --
 
     /// Draws `text` into `rc` (px) with GDI's DrawTextW and the given flags.
-    /// In `alpha_mode`, renders via an alpha-preserving coverage scratch DIB so DWM Mica stays crisp.
+    /// In `alpha_mode`, uses cached tight coverage masks for zero-GDI-overhead compositing over Mica.
     pub fn text(&mut self, text: &str, font: HFONT, c: COLORREF, rc: RECT, flags: DRAW_TEXT_FORMAT) {
         let rw = rc.right - rc.left;
         let rh = rc.bottom - rc.top;
-        if rw <= 0 || rh <= 0 {
+        if rw <= 0 || rh <= 0 || text.is_empty() {
             return;
         }
         let (cx0, cy0, cx1, cy1) = self.clip_bounds();
@@ -816,48 +963,51 @@ impl Buffer {
                 DrawTextW(self.dc, &mut w, &mut rc, flags | DT_NOPREFIX);
                 SelectObject(self.dc, old);
             }
+            self.gdi_dirty = true;
             return;
         }
-        if self.scratch.as_ref().is_none_or(|s| s.w < rw || s.h < rh) {
-            let nw = (self.scratch.as_ref().map_or(rw, |s| s.w.max(rw)).max(64) as u32).next_power_of_two().min(2048) as i32;
-            let nh = (self.scratch.as_ref().map_or(rh, |s| s.h.max(rh)).max(32) as u32).next_power_of_two().min(512) as i32;
-            self.scratch = TextScratch::new(nw.max(rw), nh.max(rh));
-        }
-        let Some(sc) = self.scratch.as_mut() else { return };
-        let s_stride = sc.w as usize;
-        unsafe {
-            let _ = GdiFlush();
-            for sy in 0..rh as usize {
-                std::slice::from_raw_parts_mut(sc.bits.add(sy * s_stride), rw as usize).fill(0);
+        let ellipsis = (flags.0 & DT_END_ELLIPSIS.0) != 0;
+        let mut mask = match rasterize_text(font, text, None, false) {
+            Some(m) => m,
+            None => return,
+        };
+        if mask.w > rw && ellipsis {
+            if let Some(m) = rasterize_text(font, text, Some(rw), true) {
+                mask = m;
             }
-            let mut w: Vec<u16> = text.encode_utf16().collect();
-            let mut local = RECT { left: 0, top: 0, right: rw, bottom: rh };
-            let old = SelectObject(sc.dc, HGDIOBJ(font.0));
-            DrawTextW(sc.dc, &mut w, &mut local, flags | DT_NOPREFIX);
-            SelectObject(sc.dc, old);
-            let _ = GdiFlush();
-            let v = pixel(c);
-            let d_stride = self.w as usize;
-            let sy_start = (cy0 - rc.top).max(0);
-            let sy_end = (cy1 - rc.top).min(rh);
-            let sx_start = (cx0 - rc.left).max(0);
-            let sx_end = (cx1 - rc.left).min(rw);
-            for sy in sy_start..sy_end {
-                let s_row = std::slice::from_raw_parts(sc.bits.add(sy as usize * s_stride), rw as usize);
-                let dy = (rc.top + sy) as usize * d_stride;
-                for sx in sx_start..sx_end {
-                    let p = s_row[sx as usize];
-                    if (p & 0x00FF_FFFF) == 0 {
-                        continue;
-                    }
-                    let r = (p >> 16) & 0xFF;
-                    let g = (p >> 8) & 0xFF;
-                    let b = p & 0xFF;
-                    let cov = ((r * 77 + g * 150 + b * 29 + 128) >> 8).min(255);
-                    if cov > 0 {
-                        let d = &mut *self.bits.add(dy + (rc.left + sx) as usize);
-                        Self::blend_pixel(d, v, cov, true);
-                    }
+        }
+        let ox = if (flags.0 & DT_CENTER.0) != 0 {
+            rc.left + (rw - mask.w) / 2
+        } else if (flags.0 & DT_RIGHT.0) != 0 {
+            rc.right - mask.w
+        } else {
+            rc.left
+        };
+        let oy = if (flags.0 & DT_VCENTER.0) != 0 {
+            rc.top + (rh - mask.h) / 2
+        } else {
+            rc.top
+        };
+        let x0 = cx0.max(rc.left).max(ox);
+        let x1 = cx1.min(rc.right).min(ox + mask.w);
+        let y0 = cy0.max(rc.top).max(oy);
+        let y1 = cy1.min(rc.bottom).min(oy + mask.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let _ = self.px();
+        let v = pixel(c);
+        let d_stride = self.w as usize;
+        let m_stride = mask.w as usize;
+        for yy in y0..y1 {
+            let sy = (yy - oy) as usize;
+            let m_row = &mask.a[sy * m_stride..];
+            let dy = yy as usize * d_stride;
+            for xx in x0..x1 {
+                let cov = m_row[(xx - ox) as usize] as u32;
+                if cov > 0 {
+                    let d = unsafe { &mut *self.bits.add(dy + xx as usize) };
+                    Self::blend_pixel(d, v, cov, true);
                 }
             }
         }
@@ -871,6 +1021,11 @@ impl Buffer {
     }
 
     pub fn measure(&mut self, text: &str, font: HFONT) -> SIZE {
+        if self.alpha_mode
+            && let Some(m) = rasterize_text(font, text, None, false)
+        {
+            return SIZE { cx: (m.w - 2).max(0), cy: (m.h - 2).max(0) };
+        }
         let w: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
         unsafe {

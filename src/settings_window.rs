@@ -1914,8 +1914,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 mmi.ptMinTrackSize = POINT { x: (700.0 * s) as i32, y: (460.0 * s) as i32 };
                 LRESULT(0)
             }
-            WM_SIZE => {
-                with(|w| w.repaint_now());
+        // On WM_SIZE, keep resize responsive without forcing double paints.
+        WM_SIZE => {
+                with(|w| w.invalidate());
                 LRESULT(0)
             }
             WM_MOVE | WM_DISPLAYCHANGE => {
@@ -2167,12 +2168,12 @@ pub fn run_standalone(args: &[String]) {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                let _ = DwmFlush();
                 with(|w| {
                     if w.anim_running {
                         w.step_anim();
                     }
                 });
+                let _ = DwmFlush();
             } else {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
@@ -2275,5 +2276,72 @@ mod tests {
         for s in Section::ALL {
             assert_eq!(Section::from_slug(s.slug()), s);
         }
+    }
+
+    #[test]
+    fn mica_widget_frame_renders_under_budget() {
+        let mut buf = Buffer::new(1200, 800).unwrap();
+        buf.set_alpha_mode(true);
+        let mut fonts = Fonts::default();
+        let mut hits = Hits::default();
+        let mut toggles = HashMap::new();
+        let snap = Snapshot {
+            monitors: vec![("mon-2".into(), "Display 2".into())],
+            ..Default::default()
+        };
+        let theme = Theme::dark();
+        // Warm cache (frame 0)
+        for frame in 0..21 {
+            let t0 = Instant::now();
+            buf.clear_transparent();
+            hits.clear();
+            buf.set_clip(Some(RECT { left: 218, top: 64, right: 1200, bottom: 790 }));
+            let mut ctx = LayoutCtx {
+                b: &mut buf,
+                fonts: &mut fonts,
+                hits: &mut hits,
+                toggles: &mut toggles,
+                theme,
+                mica: true,
+                s: 1.0,
+                hover: None,
+                x: 242,
+                w: 900,
+                y: 64 - frame * 8,
+                view_top: 64,
+                view_bottom: 790,
+            };
+            paint_widget(&mut ctx, &snap);
+            buf.set_clip(None);
+            if frame == 1 {
+                eprintln!("warm frame 1: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let t0 = Instant::now();
+        for frame in 0..50 {
+            buf.clear_transparent();
+            hits.clear();
+            buf.set_clip(Some(RECT { left: 218, top: 64, right: 1200, bottom: 790 }));
+            let mut ctx = LayoutCtx {
+                b: &mut buf,
+                fonts: &mut fonts,
+                hits: &mut hits,
+                toggles: &mut toggles,
+                theme,
+                mica: true,
+                s: 1.0,
+                hover: None,
+                x: 242,
+                w: 900,
+                y: 64 - (frame % 30) * 10,
+                view_top: 64,
+                view_bottom: 790,
+            };
+            paint_widget(&mut ctx, &snap);
+            buf.set_clip(None);
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+        eprintln!("50-frame average (1200x800 Mica): {:.3} ms ({:.0} FPS ceiling)", avg_ms, 1000.0 / avg_ms);
+        assert!(avg_ms < 50.0, "frame too slow: {avg_ms:.2} ms");
     }
 }
