@@ -493,3 +493,4 @@ Driver default = 驅動程式預設
 48 hours = 48 小時
 Devices = 裝置
 Settings... = 設定...
+System monitor = 系統狀態

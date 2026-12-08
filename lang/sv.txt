@@ -493,3 +493,4 @@ Driver default = Drivrutinens standard
 48 hours = 48 timmar
 Devices = Enheter
 Settings... = Inställningar...
+System monitor = Systemövervakning

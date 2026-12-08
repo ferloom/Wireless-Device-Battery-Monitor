@@ -493,3 +493,4 @@ Driver default = Bawaan driver
 48 hours = 48 jam
 Devices = Perangkat
 Settings... = Pengaturan...
+System monitor = Monitor sistem

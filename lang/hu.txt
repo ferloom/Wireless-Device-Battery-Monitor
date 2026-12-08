@@ -493,3 +493,4 @@ Driver default = Illesztőprogram alapértéke
 48 hours = 48 óra
 Devices = Eszközök
 Settings... = Beállítások...
+System monitor = Rendszerfigyelő

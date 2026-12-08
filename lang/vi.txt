@@ -493,3 +493,4 @@ Driver default = Mặc định của trình điều khiển
 48 hours = 48 giờ
 Devices = Thiết bị
 Settings... = Cài đặt...
+System monitor = Giám sát hệ thống

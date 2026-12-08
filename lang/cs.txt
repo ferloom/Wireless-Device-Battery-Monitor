@@ -493,3 +493,4 @@ Driver default = Výchozí podle ovladače
 48 hours = 48 hodin
 Devices = Zařízení
 Settings... = Nastavení...
+System monitor = Monitor systému

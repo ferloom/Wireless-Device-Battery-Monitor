@@ -1438,7 +1438,12 @@ pub(super) fn device_action(
             }
         }
         DeviceAction::OpenSettings => {
-            batteryhub::settings_window::open(batteryhub::settings_window::Section::Devices, Some(&d.key));
+            let section = if d.is_system() {
+                batteryhub::settings_window::Section::Sensors
+            } else {
+                batteryhub::settings_window::Section::Devices
+            };
+            batteryhub::settings_window::open(section, Some(&d.key));
         }
     }
 }

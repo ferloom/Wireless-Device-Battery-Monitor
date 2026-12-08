@@ -497,3 +497,4 @@ Driver default = Implicit al driverului
 48 hours = 48 de ore
 Devices = Dispozitive
 Settings... = Setări...
+System monitor = Monitor sistem

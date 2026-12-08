@@ -493,3 +493,4 @@ Driver default = По умолчанию для драйвера
 48 hours = 48 часов
 Devices = Устройства
 Settings... = Настройки...
+System monitor = Монитор системы

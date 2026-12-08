@@ -493,3 +493,4 @@ Driver default = Sürücü varsayılanı
 48 hours = 48 saat
 Devices = Cihazlar
 Settings... = Ayarlar...
+System monitor = Sistem izleyici

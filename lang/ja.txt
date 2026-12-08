@@ -493,3 +493,4 @@ Driver default = ドライバーの既定値
 48 hours = 48 時間
 Devices = デバイス
 Settings... = 設定...
+System monitor = システムモニター

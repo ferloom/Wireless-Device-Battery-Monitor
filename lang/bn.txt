@@ -493,3 +493,4 @@ Driver default = ড্রাইভারের ডিফল্ট
 48 hours = ৪৮ ঘণ্টা
 Devices = ডিভাইস
 Settings... = সেটিংস...
+System monitor = সিস্টেম মনিটর

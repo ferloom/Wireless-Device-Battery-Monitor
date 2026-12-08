@@ -494,3 +494,4 @@ Driver default = Driver default
 48 hours = 48 hours
 Devices = Devices
 Settings... = Settings...
+System monitor = System monitor

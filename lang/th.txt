@@ -493,3 +493,4 @@ Driver default = ค่าเริ่มต้นของไดรเวอร
 48 hours = 48 ชั่วโมง
 Devices = อุปกรณ์
 Settings... = การตั้งค่า...
+System monitor = สถานะระบบ

@@ -121,7 +121,7 @@ impl Section {
     fn label(self) -> String {
         match self {
             Self::Widget => tr("Widget"),
-            Self::Sensors => tr("Temperature"),
+            Self::Sensors => tr("System monitor"),
             Self::Devices => tr("Devices"),
             Self::Defaults => tr(settings::NEW_DEVICE_PROFILES),
             Self::General => tr("Settings"),
@@ -604,11 +604,10 @@ struct CachedDevice {
 }
 
 impl CachedDevice {
-    fn load(snap: &Snapshot, selected_key: Option<&str>) -> Option<Self> {
-        if snap.devices.is_empty() {
-            return None;
-        }
-        let sel_idx = selected_key.and_then(|k| snap.devices.iter().position(|(d, _)| d.key == k)).unwrap_or(0);
+    fn load(snap: &Snapshot, selected_key: Option<&str>, is_system: bool) -> Option<Self> {
+        let sel_idx = selected_key
+            .and_then(|k| snap.devices.iter().position(|(d, _)| d.is_system() == is_system && d.key == k))
+            .or_else(|| snap.devices.iter().position(|(d, _)| d.is_system() == is_system))?;
         let (d, _) = &snap.devices[sel_idx];
         let sys = d.is_system();
         let merged = settings::merged_targets(SETTINGS_KEY);
@@ -754,6 +753,7 @@ struct Win {
     tracking: bool,
     section: Section,
     selected_device: Option<String>,
+    selected_sensor: Option<String>,
     selected_profile: usize,
     /// Smoothly animated scroll offset (px) and its target.
     scroll_pos: f32,
@@ -778,6 +778,7 @@ struct Win {
     snap: Snapshot,
     cached_langs: CachedLangs,
     cached_device: Option<CachedDevice>,
+    cached_sensor: Option<CachedDevice>,
     cached_profile: CachedProfile,
 }
 
@@ -1023,7 +1024,9 @@ impl Win {
         let refresh_hz = gui::monitor_refresh_hz(hwnd);
         let snap = Snapshot::default();
         let cached_langs = CachedLangs::load();
-        let cached_device = CachedDevice::load(&snap, device_key.as_deref());
+        let (selected_device, selected_sensor) = if section == Section::Sensors { (None, device_key) } else { (device_key, None) };
+        let cached_device = CachedDevice::load(&snap, selected_device.as_deref(), false);
+        let cached_sensor = CachedDevice::load(&snap, selected_sensor.as_deref(), true);
         let cached_profile = CachedProfile::load(0);
         Self {
             hwnd,
@@ -1038,7 +1041,8 @@ impl Win {
             hover: None,
             tracking: false,
             section,
-            selected_device: device_key,
+            selected_device,
+            selected_sensor,
             selected_profile: 0,
             scroll_pos: 0.0,
             scroll_target: 0.0,
@@ -1059,6 +1063,7 @@ impl Win {
             snap,
             cached_langs,
             cached_device,
+            cached_sensor,
             cached_profile,
         }
     }
@@ -1098,7 +1103,8 @@ impl Win {
     }
 
     fn refresh_device_cache(&mut self) {
-        self.cached_device = CachedDevice::load(&self.snap, self.selected_device.as_deref());
+        self.cached_device = CachedDevice::load(&self.snap, self.selected_device.as_deref(), false);
+        self.cached_sensor = CachedDevice::load(&self.snap, self.selected_sensor.as_deref(), true);
     }
 
     fn refresh_profile_cache(&mut self) {
@@ -1311,11 +1317,18 @@ impl Win {
             }
         }
         if let Some(sel) = &self.selected_device {
-            if !self.snap.devices.iter().any(|(d, _)| &d.key == sel) {
-                self.selected_device = self.snap.devices.first().map(|(d, _)| d.key.clone());
+            if !self.snap.devices.iter().any(|(d, _)| !d.is_system() && &d.key == sel) {
+                self.selected_device = self.snap.devices.iter().find(|(d, _)| !d.is_system()).map(|(d, _)| d.key.clone());
             }
         } else {
-            self.selected_device = self.snap.devices.first().map(|(d, _)| d.key.clone());
+            self.selected_device = self.snap.devices.iter().find(|(d, _)| !d.is_system()).map(|(d, _)| d.key.clone());
+        }
+        if let Some(sel) = &self.selected_sensor {
+            if !self.snap.devices.iter().any(|(d, _)| d.is_system() && &d.key == sel) {
+                self.selected_sensor = self.snap.devices.iter().find(|(d, _)| d.is_system()).map(|(d, _)| d.key.clone());
+            }
+        } else {
+            self.selected_sensor = self.snap.devices.iter().find(|(d, _)| d.is_system()).map(|(d, _)| d.key.clone());
         }
         self.refresh_device_cache();
         self.refresh_profile_cache();
@@ -1323,12 +1336,14 @@ impl Win {
     }
 
     fn current_device(&self) -> Option<(usize, &DeviceStatus)> {
-        if let Some(key) = &self.selected_device
-            && let Some((i, (d, _))) = self.snap.devices.iter().enumerate().find(|(_, (d, _))| &d.key == key)
+        let is_system = self.section == Section::Sensors;
+        let selected = if is_system { self.selected_sensor.as_deref() } else { self.selected_device.as_deref() };
+        if let Some(key) = selected
+            && let Some((i, (d, _))) = self.snap.devices.iter().enumerate().find(|(_, (d, _))| d.is_system() == is_system && d.key == key)
         {
             return Some((i, d));
         }
-        self.snap.devices.first().map(|(d, _)| (0, d))
+        self.snap.devices.iter().enumerate().find(|(_, (d, _))| d.is_system() == is_system).map(|(i, (d, _))| (i, d))
     }
 
     fn max_scroll(&self, client_h: i32) -> f32 {
@@ -1410,7 +1425,7 @@ impl Win {
             };
             match self.section {
                 Section::Widget => paint_widget(&mut ctx, &self.snap),
-                Section::Sensors => paint_sensors(&mut ctx, &self.snap),
+                Section::Sensors => paint_sensors(&mut ctx, &self.snap, self.selected_sensor.as_deref(), self.cached_sensor.as_ref()),
                 Section::Devices => paint_devices(&mut ctx, &self.snap, self.selected_device.as_deref(), self.cached_device.as_ref()),
                 Section::Defaults => paint_defaults(&mut ctx, self.selected_profile, &self.cached_profile),
                 Section::General => paint_general(&mut ctx, &self.snap, &self.cached_langs),
@@ -1601,11 +1616,15 @@ impl Win {
             }
             ID_UNIT_C => cmd("set:temp_unit:c"),
             ID_UNIT_F => cmd("set:temp_unit:f"),
-            // Devices
+            // Devices & system sensors
             id if (ID_DEV_PICK_BASE..ID_DEV_PICK_BASE + 64).contains(&id) => {
                 let idx = (id - ID_DEV_PICK_BASE) as usize;
                 if let Some((d, _)) = self.snap.devices.get(idx) {
-                    self.selected_device = Some(d.key.clone());
+                    if d.is_system() {
+                        self.selected_sensor = Some(d.key.clone());
+                    } else {
+                        self.selected_device = Some(d.key.clone());
+                    }
                     self.refresh_device_cache();
                     self.mark_dirty();
                 }
@@ -2063,7 +2082,7 @@ fn paint_widget(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     c.toggle_row(ID_LOCK_ORDER, &tr("Lock device positions"), s.lock_order, true);
 }
 
-fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot) {
+fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
     c.toggle_row(ID_LOADS, &tr("Show CPU, GPU and RAM"), s.loads, true);
     c.toggle_row(ID_NET, &tr("Show network speed"), s.net, true);
     c.section_heading(&tr("Temperature"));
@@ -2072,9 +2091,9 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     if !s.cpu_ready {
         c.button_row(ID_CPU_ADMIN, &tr("CPU temperature: allow with administrator rights..."), &tr("Temperature"), false, true);
     }
-        if s.cpu_installed {
-            c.button_row(ID_CPU_REMOVE, &tr("Remove the CPU temperature driver..."), &tr("Remove the CPU temperature driver..."), false, true);
-        }
+    if s.cpu_installed {
+        c.button_row(ID_CPU_REMOVE, &tr("Remove the CPU temperature driver..."), &tr("Remove the CPU temperature driver..."), false, true);
+    }
     c.toggle_row(ID_TEMP_TEXT, &tr("Show the temperature beside the ring"), s.temp_text, s.ring);
     let chosen = if s.hot_from == 0 { crate::sysmon::HOT_C } else { s.hot_from };
     let units = s.units();
@@ -2087,24 +2106,24 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot) {
             (ID_UNIT_F, TemperatureUnit::Fahrenheit.symbol().to_string(), s.temp_unit_f, true),
         ],
     );
-}
 
-fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
-    if s.devices.is_empty() {
-        c.info_row(&tr("BatteryHub: no devices found"));
+    // Per-sensor display customization (only system monitors: CPU, GPU, RAM, temperatures, network)
+    let sensors: Vec<(usize, &DeviceStatus)> = s.devices.iter().enumerate().take(64).filter(|(_, (d, _))| d.is_system()).map(|(i, (d, _))| (i, d)).collect();
+    if sensors.is_empty() {
         return;
     }
     let Some(cd) = cached else { return };
-    // Device selector chip bar
+    c.section_heading(&tr("Widget"));
     let mut cx = c.x;
-    let cy = c.y;
     let ch = c.px(32.0);
     let gap = c.px(6.0);
     let f = c.fonts.get(c.px(13.0), 400, Face::Text);
-    let sel_idx = selected_key.and_then(|k| s.devices.iter().position(|(d, _)| d.key == k)).unwrap_or(0);
-    let mut row_y = cy;
-    for (i, (d, _)) in s.devices.iter().enumerate().take(64) {
-        let lbl = format!("{}  ({})", d.name, if d.is_system() { d.level_in(s.units()) } else { d.charge_text() });
+    let sel_idx = selected_key
+        .and_then(|k| sensors.iter().find(|(_, d)| d.key == k).map(|(i, _)| *i))
+        .unwrap_or(sensors[0].0);
+    let mut row_y = c.y;
+    for &(i, d) in &sensors {
+        let lbl = format!("{}  ({})", d.name, d.level_in(s.units()));
         let pw = (c.b.measure(&lbl, f).cx + c.px(20.0)).min(c.w);
         if cx > c.x && cx + pw > c.x + c.w {
             cx = c.x;
@@ -2121,15 +2140,9 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     c.y = row_y + ch + c.px(12.0);
 
     let (d, _) = &s.devices[sel_idx];
-    let sys = d.is_system();
     let network = d.kind == DeviceKind::Network;
-    let only = cd.only;
 
-    // Quick actions row
     let mut quick: Vec<(u32, String, bool, bool)> = Vec::new();
-    if !sys {
-        quick.push((ID_DEV_DASHBOARD, tr("Dashboard..."), true, true));
-    }
     if network {
         quick.push((ID_DEV_SPEED_TEST, tr("Internet speed test (browser)..."), false, true));
     }
@@ -2142,13 +2155,98 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
 
     let shown = !s.hidden.contains(&d.key);
     c.toggle_row(ID_DEV_SHOW, &tr("Show on the taskbar"), shown, true);
-    if !sys {
-        c.toggle_row(ID_DEV_KEEP, &tr("Keep on the taskbar when disconnected"), cd.is_kept, true);
+
+    let free = !s.lock_order;
+    let same = |j: usize| s.devices.get(j).is_some_and(|(o, _)| o.is_system());
+    let (back_lbl, on_lbl) = if s.vertical { (tr("Move up"), tr("Move down")) } else { (tr("Move left"), tr("Move right")) };
+    c.action_buttons_row(
+        &tr("Position on the taskbar"),
+        &[
+            (ID_DEV_MOVE_BACK, &back_lbl, false, free && sel_idx > 0 && same(sel_idx - 1)),
+            (ID_DEV_MOVE_ON, &on_lbl, false, free && same(sel_idx + 1)),
+        ],
+    );
+
+    if !network {
+        let custom_lbl = tr("Custom icon...");
+        let reset_lbl = tr("Use the built-in icon");
+        c.action_buttons_row(
+            &tr("Custom icon..."),
+            &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, true), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
+        );
     }
+
+    let mode = cd.card_open;
+    c.dropdown_row(ID_DEV_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(mode), true);
+    if mode == CardOpen::Click {
+        let dismiss_lbl = if cd.card_dismiss == CardDismiss::Away {
+            tr("When the mouse leaves the card")
+        } else {
+            tr("When I click elsewhere (like Control Center)")
+        };
+        c.dropdown_row(ID_DEV_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, true);
+    }
+    c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(cd.icon_color), true);
+    if !network {
+        c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), cd.glow, true);
+    }
+}
+
+fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
+    let devices: Vec<(usize, &DeviceStatus)> = s.devices.iter().enumerate().take(64).filter(|(_, (d, _))| !d.is_system()).map(|(i, (d, _))| (i, d)).collect();
+    if devices.is_empty() {
+        c.info_row(&tr("BatteryHub: no devices found"));
+        return;
+    }
+    let Some(cd) = cached else { return };
+    // Device selector chip bar (wireless / battery devices only)
+    let mut cx = c.x;
+    let cy = c.y;
+    let ch = c.px(32.0);
+    let gap = c.px(6.0);
+    let f = c.fonts.get(c.px(13.0), 400, Face::Text);
+    let sel_idx = selected_key
+        .and_then(|k| devices.iter().find(|(_, d)| d.key == k).map(|(i, _)| *i))
+        .unwrap_or(devices[0].0);
+    let mut row_y = cy;
+    for &(i, d) in &devices {
+        let lbl = format!("{}  ({})", d.name, d.charge_text());
+        let pw = (c.b.measure(&lbl, f).cx + c.px(20.0)).min(c.w);
+        if cx > c.x && cx + pw > c.x + c.w {
+            cx = c.x;
+            row_y += ch + gap;
+        }
+        let id = ID_DEV_PICK_BASE + i as u32;
+        let prc = rect(cx, row_y, pw, ch);
+        if c.visible(prc.top, ch) {
+            gui::pill(c.b, c.fonts, &c.theme, c.s, prc, &lbl, i == sel_idx, c.hover_f(id), true);
+            c.hit(prc, id);
+        }
+        cx += pw + gap;
+    }
+    c.y = row_y + ch + c.px(12.0);
+
+    let (d, _) = &s.devices[sel_idx];
+    let only = cd.only;
+
+    // Quick actions row
+    let mut quick: Vec<(u32, String, bool, bool)> = vec![
+        (ID_DEV_DASHBOARD, tr("Dashboard..."), true, true),
+        (ID_DEV_RENAME, tr("Rename device..."), false, true),
+    ];
+    if s.renamed.contains(&d.key) {
+        quick.push((ID_DEV_RESET_NAME, tr("Use the device's own name"), false, true));
+    }
+    let refs: Vec<(u32, &str, bool, bool)> = quick.iter().map(|(id, l, p, e)| (*id, l.as_str(), *p, *e)).collect();
+    c.action_buttons_row(&d.name, &refs);
+
+    let shown = !s.hidden.contains(&d.key);
+    c.toggle_row(ID_DEV_SHOW, &tr("Show on the taskbar"), shown, true);
+    c.toggle_row(ID_DEV_KEEP, &tr("Keep on the taskbar when disconnected"), cd.is_kept, true);
 
     // Order
     let free = !s.lock_order;
-    let same = |j: usize| s.devices.get(j).is_some_and(|(o, _)| o.is_system() == sys);
+    let same = |j: usize| s.devices.get(j).is_some_and(|(o, _)| !o.is_system());
     let (back_lbl, on_lbl) = if s.vertical { (tr("Move up"), tr("Move down")) } else { (tr("Move left"), tr("Move right")) };
     c.action_buttons_row(
         &tr("Position on the taskbar"),
@@ -2163,7 +2261,7 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     let reset_lbl = tr("Use the built-in icon");
     c.action_buttons_row(
         &tr("Custom icon..."),
-        &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, !network), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
+        &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, true), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
     );
     if d.kind == DeviceKind::Earbuds && d.buds.is_some() {
         let cur_lbl = BudsStyle::ALL.iter().find(|(st, _)| *st == cd.buds_style).map_or_else(String::new, |(_, l)| tr(l));
@@ -2182,34 +2280,32 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
         };
         c.dropdown_row(ID_DEV_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, true);
     }
-    if mode.details() && !sys && !only {
+    if mode.details() && !only {
         c.toggle_row(ID_DEV_CARD_CHART, &tr("Battery chart on the card"), cd.card_chart, true);
         c.toggle_row(ID_DEV_CARD_TIME, &tr("Time left on the card"), cd.card_time, true);
     }
     c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(cd.icon_color), true);
-    c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), cd.glow, !network);
+    c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), cd.glow, true);
 
-    if !sys {
-        let th = cd.threshold;
-        c.dropdown_row(ID_DEV_THRESHOLD_DROP, &trf("Red warning at or below {level}%", &[("level", &th.to_string())]), &format!("{th}%"), true);
-        c.toggle_row(ID_DEV_RED_ICON, &tr("Red icon at the warning level"), cd.red_icon, true);
-        let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), cd.notify_threshold);
-        c.button_row(ID_DEV_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
-        c.toggle_row(ID_DEV_BATTERY_ONLY, &tr("Battery only (no history, statistics or forecast)"), only, true);
-        if d.kind == DeviceKind::Phone {
-            c.toggle_row(ID_DEV_RISE_CHARGING, &tr("Rising level means charging (experimental)"), cd.rise_charging, true);
-        }
-
-        // Connection merging
-        if cd.is_merged && !cd.was_separated {
-            c.button_row(ID_DEV_UNMERGE, &tr("Separate the connections again"), &tr("Separate the connections again"), false, true);
-        } else if cd.has_join_targets {
-            c.dropdown_row(ID_DEV_JOIN_DROP, &tr("Join with another connection"), &tr("Join with another connection"), true);
-        }
-
-        c.dropdown_row(ID_DEV_SAVE_PROFILE_DROP, &tr("Set as defaults for new devices"), &tr(settings::NEW_DEVICE_PROFILES), true);
-        c.button_row(ID_DEV_RESET_HISTORY, &tr("Reset measurements..."), &tr("Reset measurements..."), false, true);
+    let th = cd.threshold;
+    c.dropdown_row(ID_DEV_THRESHOLD_DROP, &trf("Red warning at or below {level}%", &[("level", &th.to_string())]), &format!("{th}%"), true);
+    c.toggle_row(ID_DEV_RED_ICON, &tr("Red icon at the warning level"), cd.red_icon, true);
+    let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), cd.notify_threshold);
+    c.button_row(ID_DEV_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
+    c.toggle_row(ID_DEV_BATTERY_ONLY, &tr("Battery only (no history, statistics or forecast)"), only, true);
+    if d.kind == DeviceKind::Phone {
+        c.toggle_row(ID_DEV_RISE_CHARGING, &tr("Rising level means charging (experimental)"), cd.rise_charging, true);
     }
+
+    // Connection merging
+    if cd.is_merged && !cd.was_separated {
+        c.button_row(ID_DEV_UNMERGE, &tr("Separate the connections again"), &tr("Separate the connections again"), false, true);
+    } else if cd.has_join_targets {
+        c.dropdown_row(ID_DEV_JOIN_DROP, &tr("Join with another connection"), &tr("Join with another connection"), true);
+    }
+
+    c.dropdown_row(ID_DEV_SAVE_PROFILE_DROP, &tr("Set as defaults for new devices"), &tr(settings::NEW_DEVICE_PROFILES), true);
+    c.button_row(ID_DEV_RESET_HISTORY, &tr("Reset measurements..."), &tr("Reset measurements..."), false, true);
 }
 
 fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize, cached: &CachedProfile) {
@@ -2698,9 +2794,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                     let _ = SetForegroundWindow(hwnd);
                     with(|w| {
-                        w.switch_section(Section::from_slug(sec));
+                        let target_sec = Section::from_slug(sec);
+                        w.switch_section(target_sec);
                         if !dev.is_empty() {
-                            w.selected_device = Some(dev.to_string());
+                            if target_sec == Section::Sensors {
+                                w.selected_sensor = Some(dev.to_string());
+                            } else {
+                                w.selected_device = Some(dev.to_string());
+                            }
                             w.refresh_device_cache();
                         }
                         w.mark_dirty();
