@@ -13,11 +13,13 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, CreateWaitableTimerW, SetWaitableTimer, TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -398,17 +400,40 @@ pub fn open(section: Section, device_key: Option<&str>) {
     }
 }
 
-/// Pushes a fresh `Snapshot` to any currently open Settings window.
+struct SnapshotDelivery {
+    running: bool,
+    latest: Option<String>,
+}
+
+static SNAPSHOT_DELIVERY: std::sync::Mutex<SnapshotDelivery> = std::sync::Mutex::new(SnapshotDelivery { running: false, latest: None });
+
+/// Queues the latest `Snapshot` for any currently open Settings window without blocking or re-entering.
 pub fn send_snapshot(snap: &Snapshot) {
-    unsafe {
-        let Ok(h) = FindWindowW(CLASS, None) else { return };
-        if h.0.is_null() {
-            return;
-        }
-        let bytes = snap.encode();
-        let cds = COPYDATASTRUCT { dwData: COPY_SNAPSHOT, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut c_void };
-        let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, None);
+    let bytes = snap.encode();
+    let mut delivery = SNAPSHOT_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+    delivery.latest = Some(bytes);
+    if delivery.running {
+        return;
     }
+    delivery.running = true;
+    std::thread::spawn(|| loop {
+        let bytes = {
+            let mut delivery = SNAPSHOT_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(bytes) = delivery.latest.take() else {
+                delivery.running = false;
+                return;
+            };
+            bytes
+        };
+        unsafe {
+            let Ok(h) = FindWindowW(CLASS, None) else { continue };
+            if h.0.is_null() {
+                continue;
+            }
+            let cds = COPYDATASTRUCT { dwData: COPY_SNAPSHOT, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut c_void };
+            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, None);
+        }
+    });
 }
 
 fn send_to_taskbar(from: HWND, kind: usize, data: &[u8]) -> bool {
@@ -535,6 +560,112 @@ const ID_HELP_DISCORD: u32 = 604;
 const ID_HELP_FREE: u32 = 605;
 const ID_RELEASE_BASE: u32 = 610; // + index (0..5)
 
+struct CachedLangs {
+    langs: Vec<(String, String)>,
+    auto_name: String,
+}
+
+impl CachedLangs {
+    fn load() -> Self {
+        let langs = crate::i18n::available();
+        let codes: Vec<String> = langs.iter().map(|(c, _)| c.clone()).collect();
+        let auto = crate::i18n::pick(&crate::i18n::windows_language(), &codes);
+        let auto_name = langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto, |(_, n)| n.clone());
+        Self { langs, auto_name }
+    }
+}
+
+struct CachedDevice {
+    only: bool,
+    is_kept: bool,
+    has_custom_icon: bool,
+    buds_style: BudsStyle,
+    card_open: CardOpen,
+    card_dismiss: CardDismiss,
+    card_chart: bool,
+    card_time: bool,
+    icon_color: IconColor,
+    glow: bool,
+    threshold: i32,
+    red_icon: bool,
+    notify_threshold: u32,
+    rise_charging: bool,
+    is_merged: bool,
+    was_separated: bool,
+    has_join_targets: bool,
+}
+
+impl CachedDevice {
+    fn load(snap: &Snapshot, selected_key: Option<&str>) -> Option<Self> {
+        if snap.devices.is_empty() {
+            return None;
+        }
+        let sel_idx = selected_key.and_then(|k| snap.devices.iter().position(|(d, _)| d.key == k)).unwrap_or(0);
+        let (d, _) = &snap.devices[sel_idx];
+        let sys = d.is_system();
+        let merged = settings::merged_targets(SETTINGS_KEY);
+        let is_merged = !sys && settings::is_merged(&merged, &d.key);
+        let was_separated = is_merged && settings::was_separated(SETTINGS_KEY, &d.key);
+        let has_join_targets = !sys
+            && !is_merged
+            && snap
+                .devices
+                .iter()
+                .map(|(x, _)| x)
+                .chain(snap.off.iter())
+                .enumerate()
+                .any(|(j, o)| j != sel_idx && !o.is_system() && !settings::is_merged(&merged, &o.key));
+        Some(Self {
+            only: settings::battery_only(SETTINGS_KEY, &d.key),
+            is_kept: !sys && settings::kept(SETTINGS_KEY).contains(&d.key),
+            has_custom_icon: settings::icon_file(SETTINGS_KEY, &d.key).is_some(),
+            buds_style: settings::buds_style(SETTINGS_KEY, &d.key),
+            card_open: settings::card_open(SETTINGS_KEY, &d.key),
+            card_dismiss: settings::card_dismiss(SETTINGS_KEY, &d.key),
+            card_chart: settings::card_chart(SETTINGS_KEY, &d.key),
+            card_time: settings::card_time(SETTINGS_KEY, &d.key),
+            icon_color: settings::icon_color(SETTINGS_KEY, &d.key),
+            glow: settings::glow(SETTINGS_KEY, &d.key),
+            threshold: settings::threshold(SETTINGS_KEY, &d.key),
+            red_icon: settings::red_icon(SETTINGS_KEY, &d.key),
+            notify_threshold: if sys { 0 } else { settings::battery_alerts(SETTINGS_KEY, &d.key).notify_threshold },
+            rise_charging: d.kind == DeviceKind::Phone && settings::rise_charging(SETTINGS_KEY, &d.key),
+            is_merged,
+            was_separated,
+            has_join_targets,
+        })
+    }
+}
+
+struct CachedProfile {
+    values: settings::NewDeviceDefaults,
+    following: bool,
+}
+
+impl CachedProfile {
+    fn load(selected_profile: usize) -> Self {
+        let p_idx = selected_profile.min(DeviceProfile::ALL.len() - 1);
+        let profile = DeviceProfile::ALL[p_idx];
+        Self {
+            values: profile.current(SETTINGS_KEY),
+            following: profile != DeviceProfile::Default && profile.stored(SETTINGS_KEY).is_none(),
+        }
+    }
+}
+
+enum ClickAction {
+    None,
+    SendCmd(String),
+    OpenReport,
+    Popup {
+        hwnd: HWND,
+        dark: bool,
+        anchor: RECT,
+        items: Vec<(String, bool, bool)>,
+        commands: Vec<String>,
+    },
+}
+
 struct Win {
     hwnd: HWND,
     theme: Theme,
@@ -543,6 +674,7 @@ struct Win {
     refresh_hz: u32,
     fonts: Fonts,
     buf: Option<Buffer>,
+    dirty: bool,
     hits: Hits,
     hover: Option<u32>,
     tracking: bool,
@@ -567,6 +699,9 @@ struct Win {
     anim_running: bool,
     last_frame: Instant,
     snap: Snapshot,
+    cached_langs: CachedLangs,
+    cached_device: Option<CachedDevice>,
+    cached_profile: CachedProfile,
 }
 
 thread_local! {
@@ -808,6 +943,10 @@ impl Win {
     fn new(hwnd: HWND, theme: Theme, mica: bool, s: f32, section: Section, device_key: Option<String>) -> Self {
         let nav_y = Self::nav_item_center_y(s, section);
         let refresh_hz = gui::monitor_refresh_hz(hwnd);
+        let snap = Snapshot::default();
+        let cached_langs = CachedLangs::load();
+        let cached_device = CachedDevice::load(&snap, device_key.as_deref());
+        let cached_profile = CachedProfile::load(0);
         Self {
             hwnd,
             theme,
@@ -816,6 +955,7 @@ impl Win {
             refresh_hz,
             fonts: Fonts::default(),
             buf: None,
+            dirty: true,
             hits: Hits::default(),
             hover: None,
             tracking: false,
@@ -836,7 +976,10 @@ impl Win {
             toggles: HashMap::new(),
             anim_running: false,
             last_frame: Instant::now(),
-            snap: Snapshot::default(),
+            snap,
+            cached_langs,
+            cached_device,
+            cached_profile,
         }
     }
 
@@ -849,15 +992,10 @@ impl Win {
         (v * self.s).round() as i32
     }
 
-    fn invalidate(&self) {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
-    fn repaint_now(&self) {
-        unsafe {
-            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
         }
     }
 
@@ -879,11 +1017,25 @@ impl Win {
         self.refresh_hz = gui::monitor_refresh_hz(self.hwnd);
     }
 
+    fn refresh_device_cache(&mut self) {
+        self.cached_device = CachedDevice::load(&self.snap, self.selected_device.as_deref());
+    }
+
+    fn refresh_profile_cache(&mut self) {
+        self.cached_profile = CachedProfile::load(self.selected_profile);
+    }
+
     fn step_anim(&mut self) {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = now;
         let mut active = false;
+
+        let old_scroll = self.scroll_pos.round() as i32;
+        let old_nav = self.nav_bar_y.round() as i32;
+        let old_slide = self.page_slide.round() as i32;
+        let old_sb = (self.sb_expand * 100.0).round() as i32;
+        let mut toggles_changed = false;
 
         // Smooth scroll inertia
         let k_scroll = 1.0 - (-dt * 20.0).exp();
@@ -922,18 +1074,29 @@ impl Win {
 
         // Toggle switch thumbs
         for (cur, target) in self.toggles.values_mut() {
+            let prev = (*cur * 200.0).round() as i32;
             if (*target - *cur).abs() > 0.01 {
                 *cur += (*target - *cur) * k_fast;
                 active = true;
             } else {
                 *cur = *target;
             }
+            if (*cur * 200.0).round() as i32 != prev {
+                toggles_changed = true;
+            }
         }
 
         if !active {
             self.stop_anim();
         }
-        self.repaint_now();
+        let changed = self.scroll_pos.round() as i32 != old_scroll
+            || self.nav_bar_y.round() as i32 != old_nav
+            || self.page_slide.round() as i32 != old_slide
+            || (self.sb_expand * 100.0).round() as i32 != old_sb
+            || toggles_changed;
+        if changed {
+            self.mark_dirty();
+        }
     }
 
     fn switch_section(&mut self, sec: Section) {
@@ -946,12 +1109,8 @@ impl Win {
             self.nav_bar_target = Self::nav_item_center_y(self.s, sec);
             self.page_slide = 14.0 * self.s;
             self.ensure_anim();
-            self.invalidate();
+            self.mark_dirty();
         }
-    }
-
-    fn send_cmd(&self, cmd: &str) {
-        let _ = send_to_taskbar(self.hwnd, COPY_CMD, cmd.as_bytes());
     }
 
     fn apply_snapshot(&mut self, snap: Snapshot) {
@@ -959,6 +1118,7 @@ impl Win {
         self.snap = snap;
         if lang_changed {
             crate::i18n::set_language(&self.snap.lang);
+            self.cached_langs = CachedLangs::load();
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{} - BatteryHub", tr("Settings"))));
             }
@@ -970,8 +1130,9 @@ impl Win {
         } else {
             self.selected_device = self.snap.devices.first().map(|(d, _)| d.key.clone());
         }
-        self.ensure_anim();
-        self.invalidate();
+        self.refresh_device_cache();
+        self.refresh_profile_cache();
+        self.mark_dirty();
     }
 
     fn current_device(&self) -> Option<(usize, &DeviceStatus)> {
@@ -999,10 +1160,18 @@ impl Win {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right.max(1), rc.bottom.max(1));
-        if self.buf.as_ref().is_none_or(|b| b.size() != (w, h)) {
-            self.buf = Buffer::new(w, h);
+        if !self.dirty
+            && let Some(b) = self.buf.as_ref()
+            && b.size() == (w, h)
+        {
+            b.blit(hdc);
+            return;
+        }
+        if Buffer::resize_or_new(&mut self.buf, w, h).is_none() {
+            return;
         }
         let Some(mut b) = self.buf.take() else { return };
+        self.dirty = false;
         let t = self.theme;
         b.set_alpha_mode(self.mica);
         b.set_clip(None);
@@ -1047,9 +1216,9 @@ impl Win {
             match self.section {
                 Section::Widget => paint_widget(&mut ctx, &self.snap),
                 Section::Sensors => paint_sensors(&mut ctx, &self.snap),
-                Section::Devices => paint_devices(&mut ctx, &self.snap, self.selected_device.as_deref()),
-                Section::Defaults => paint_defaults(&mut ctx, self.selected_profile),
-                Section::General => paint_general(&mut ctx, &self.snap),
+                Section::Devices => paint_devices(&mut ctx, &self.snap, self.selected_device.as_deref(), self.cached_device.as_ref()),
+                Section::Defaults => paint_defaults(&mut ctx, self.selected_profile, &self.cached_profile),
+                Section::General => paint_general(&mut ctx, &self.snap, &self.cached_langs),
                 Section::Help => paint_help(&mut ctx, &self.snap),
             }
             ctx.y + self.px(16.0)
@@ -1126,256 +1295,216 @@ impl Win {
         self.buf = Some(b);
     }
 
-    fn popup_choice(&self, anchor: RECT, items: &[(String, bool, bool)]) -> Option<usize> {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return None };
-            for (i, (label, checked, enabled)) in items.iter().enumerate() {
-                let mut flags = MF_STRING;
-                if *checked {
-                    flags |= MF_CHECKED;
-                }
-                if !*enabled {
-                    flags |= MF_GRAYED;
-                }
-                let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(label.as_str()));
-            }
-            let mut pt = POINT { x: anchor.left, y: anchor.bottom };
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            ui::set_menu_theme(self.hwnd, self.theme.dark);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, None, self.hwnd, None).0 as usize;
-            let _ = DestroyMenu(menu);
-            cmd.checked_sub(1)
-        }
+    fn popup(&self, anchor: RECT, items: Vec<(String, bool, bool)>, commands: Vec<String>) -> ClickAction {
+        ClickAction::Popup { hwnd: self.hwnd, dark: self.theme.dark, anchor, items, commands }
     }
 
-    fn on_click(&mut self, id: u32) {
+    fn prepare_click(&mut self, id: u32) -> ClickAction {
         let anchor = self.hits.rect_of(id).unwrap_or_default();
+        let cmd = |s: &str| ClickAction::SendCmd(s.to_string());
         match id {
             id if (ID_NAV_BASE..ID_NAV_BASE + Section::ALL.len() as u32).contains(&id) => {
                 let sec = Section::ALL[(id - ID_NAV_BASE) as usize];
                 self.switch_section(sec);
+                ClickAction::None
             }
             // Widget
-            ID_SHOW_EMPTY => self.send_cmd("toggle:show_empty"),
-            ID_ICONS_MODE => self.send_cmd("toggle:icons_mode"),
-            ID_BACKGROUND => self.send_cmd("toggle:background"),
-            ID_GREY_CARD => self.send_cmd("toggle:grey_card"),
-            ID_COMPACT => self.send_cmd("toggle:compact"),
-            id if (ID_SIDE_BASE..ID_SIDE_BASE + 4).contains(&id) => {
-                self.send_cmd(&format!("set:side:{}", id - ID_SIDE_BASE));
-            }
-            ID_OFFSET_DEC => self.send_cmd("action:offset_right"),
-            ID_OFFSET_INC => self.send_cmd("action:offset_left"),
+            ID_SHOW_EMPTY => cmd("toggle:show_empty"),
+            ID_ICONS_MODE => cmd("toggle:icons_mode"),
+            ID_BACKGROUND => cmd("toggle:background"),
+            ID_GREY_CARD => cmd("toggle:grey_card"),
+            ID_COMPACT => cmd("toggle:compact"),
+            id if (ID_SIDE_BASE..ID_SIDE_BASE + 4).contains(&id) => ClickAction::SendCmd(format!("set:side:{}", id - ID_SIDE_BASE)),
+            ID_OFFSET_DEC => cmd("action:offset_right"),
+            ID_OFFSET_INC => cmd("action:offset_left"),
             ID_OFFSET_DROP => {
                 let presets: [u32; 11] = [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200];
-                let mut items: Vec<_> = presets
-                    .iter()
-                    .map(|&px| {
-                        let lbl = if px == 0 { tr("Next to the notification area") } else { trf("{px} px to the left", &[("px", &px.to_string())]) };
-                        (lbl, px == self.snap.offset, true)
-                    })
-                    .collect();
-                items.push((tr("Move 10 px left"), false, self.snap.offset < POSITION_MAX));
-                items.push((tr("Move 10 px right"), false, self.snap.offset > 0));
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    if i < presets.len() {
-                        self.send_cmd(&format!("set:offset:{}", presets[i]));
-                    } else if i == presets.len() {
-                        self.send_cmd("action:offset_left");
-                    } else {
-                        self.send_cmd("action:offset_right");
-                    }
+                let mut items = Vec::with_capacity(presets.len() + 2);
+                let mut cmds = Vec::with_capacity(presets.len() + 2);
+                for &px in &presets {
+                    let lbl = if px == 0 { tr("Next to the notification area") } else { trf("{px} px to the left", &[("px", &px.to_string())]) };
+                    items.push((lbl, px == self.snap.offset, true));
+                    cmds.push(format!("set:offset:{px}"));
                 }
+                items.push((tr("Move 10 px left"), false, self.snap.offset < POSITION_MAX));
+                cmds.push("action:offset_left".to_string());
+                items.push((tr("Move 10 px right"), false, self.snap.offset > 0));
+                cmds.push("action:offset_right".to_string());
+                self.popup(anchor, items, cmds)
             }
-            ID_BEGIN_MOVE => self.send_cmd("action:begin_move"),
-            ID_HEIGHT_DEC => self.send_cmd("action:height_up"),
-            ID_HEIGHT_INC => self.send_cmd("action:height_down"),
+            ID_BEGIN_MOVE => cmd("action:begin_move"),
+            ID_HEIGHT_DEC => cmd("action:height_up"),
+            ID_HEIGHT_INC => cmd("action:height_down"),
             ID_HEIGHT_DROP => {
                 let presets: [i32; 7] = [-15, -10, -5, 0, 5, 10, 15];
-                let mut items: Vec<_> = presets.iter().map(|&px| (height_label(px), px == self.snap.offset_y, true)).collect();
-                items.push((tr("Move 10 px up"), false, self.snap.offset_y > -HEIGHT_MAX));
-                items.push((tr("Move 10 px down"), false, self.snap.offset_y < HEIGHT_MAX));
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    if i < presets.len() {
-                        self.send_cmd(&format!("set:offset_y:{}", presets[i]));
-                    } else if i == presets.len() {
-                        self.send_cmd("action:height_up");
-                    } else {
-                        self.send_cmd("action:height_down");
-                    }
+                let mut items = Vec::with_capacity(presets.len() + 2);
+                let mut cmds = Vec::with_capacity(presets.len() + 2);
+                for &px in &presets {
+                    items.push((height_label(px), px == self.snap.offset_y, true));
+                    cmds.push(format!("set:offset_y:{px}"));
                 }
+                items.push((tr("Move 10 px up"), false, self.snap.offset_y > -HEIGHT_MAX));
+                cmds.push("action:height_up".to_string());
+                items.push((tr("Move 10 px down"), false, self.snap.offset_y < HEIGHT_MAX));
+                cmds.push("action:height_down".to_string());
+                self.popup(anchor, items, cmds)
             }
             ID_MONITOR_DROP => {
                 let mut items = vec![
                     (tr("All monitors"), self.snap.choice == "all", true),
                     (tr("Main monitor only"), self.snap.choice == "main" || self.snap.choice == self.snap.primary_monitor_id, true),
                 ];
-                for (id, label) in &self.snap.monitors {
-                    items.push((trf("{monitor} only", &[("monitor", label)]), self.snap.choice == *id, true));
+                let mut cmds = vec!["set:monitor:all".to_string(), "set:monitor:main".to_string()];
+                for (mid, label) in &self.snap.monitors {
+                    items.push((trf("{monitor} only", &[("monitor", label)]), self.snap.choice == *mid, true));
+                    cmds.push(format!("set:monitor:{mid}"));
                 }
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    let val = match i {
-                        0 => "all",
-                        1 => "main",
-                        n => self.snap.monitors[n - 2].0.as_str(),
-                    };
-                    self.send_cmd(&format!("set:monitor:{val}"));
-                }
+                self.popup(anchor, items, cmds)
             }
-            ID_MIRRORING => self.send_cmd("toggle:mirroring"),
-            ID_LOCK_ORDER => self.send_cmd("toggle:lock_order"),
-            ID_RING => self.send_cmd("toggle:ring"),
-            ID_SHOW_BAR => self.send_cmd("toggle:show_bar"),
-            ID_SHOW_PERCENT => self.send_cmd("toggle:show_percent"),
+            ID_MIRRORING => cmd("toggle:mirroring"),
+            ID_LOCK_ORDER => cmd("toggle:lock_order"),
+            ID_RING => cmd("toggle:ring"),
+            ID_SHOW_BAR => cmd("toggle:show_bar"),
+            ID_SHOW_PERCENT => cmd("toggle:show_percent"),
             ID_TEXT_SIZE_DROP => {
                 let cur = if self.snap.text_size == 0 { TEXT_SIZE_DEFAULT } else { self.snap.text_size };
-                let items: Vec<_> = TEXT_SIZES.iter().map(|(sz, lbl)| (tr(lbl), *sz == cur, true)).collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    self.send_cmd(&format!("set:text_size:{}", TEXT_SIZES[i].0));
-                }
+                let items = TEXT_SIZES.iter().map(|(sz, lbl)| (tr(lbl), *sz == cur, true)).collect();
+                let cmds = TEXT_SIZES.iter().map(|(sz, _)| format!("set:text_size:{sz}")).collect();
+                self.popup(anchor, items, cmds)
             }
-            ID_TEXT_BOLD => self.send_cmd("toggle:text_bold"),
-            ID_CHARGE_ANIM => self.send_cmd("toggle:charge_anim"),
-            ID_LEVEL_COLORS => self.send_cmd("toggle:level_colors"),
-            ID_BADGES => self.send_cmd("toggle:badges"),
-            ID_CAPTIONS => self.send_cmd("toggle:captions"),
+            ID_TEXT_BOLD => cmd("toggle:text_bold"),
+            ID_CHARGE_ANIM => cmd("toggle:charge_anim"),
+            ID_LEVEL_COLORS => cmd("toggle:level_colors"),
+            ID_BADGES => cmd("toggle:badges"),
+            ID_CAPTIONS => cmd("toggle:captions"),
             // Sensors & Temperature
-            ID_LOADS => self.send_cmd("toggle:loads"),
-            ID_NET => self.send_cmd("toggle:net"),
-            ID_CPU_TEMP => self.send_cmd("toggle:cpu_temp"),
-            ID_GPU_TEMP => self.send_cmd("toggle:gpu_temp"),
-            ID_CPU_ADMIN => self.send_cmd("action:cpu_admin"),
-            ID_CPU_REMOVE => self.send_cmd("action:cpu_remove"),
-            ID_TEMP_TEXT => self.send_cmd("toggle:temp_text"),
+            ID_LOADS => cmd("toggle:loads"),
+            ID_NET => cmd("toggle:net"),
+            ID_CPU_TEMP => cmd("toggle:cpu_temp"),
+            ID_GPU_TEMP => cmd("toggle:gpu_temp"),
+            ID_CPU_ADMIN => cmd("action:cpu_admin"),
+            ID_CPU_REMOVE => cmd("action:cpu_remove"),
+            ID_TEMP_TEXT => cmd("toggle:temp_text"),
             ID_HOT_DROP => {
                 let chosen = if self.snap.hot_from == 0 { crate::sysmon::HOT_C } else { self.snap.hot_from };
                 let units = self.snap.units();
-                let items: Vec<_> = HOT_CHOICES
+                let items = HOT_CHOICES
                     .iter()
                     .map(|&t| (if t < 0 { tr("Never") } else { units.display(f64::from(t)) }, t == chosen, true))
                     .collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    self.send_cmd(&format!("set:hot_from:{}", HOT_CHOICES[i]));
-                }
+                let cmds = HOT_CHOICES.iter().map(|&t| format!("set:hot_from:{t}")).collect();
+                self.popup(anchor, items, cmds)
             }
-            ID_UNIT_C => self.send_cmd("set:temp_unit:c"),
-            ID_UNIT_F => self.send_cmd("set:temp_unit:f"),
+            ID_UNIT_C => cmd("set:temp_unit:c"),
+            ID_UNIT_F => cmd("set:temp_unit:f"),
             // Devices
             id if (ID_DEV_PICK_BASE..ID_DEV_PICK_BASE + 64).contains(&id) => {
                 let idx = (id - ID_DEV_PICK_BASE) as usize;
                 if let Some((d, _)) = self.snap.devices.get(idx) {
                     self.selected_device = Some(d.key.clone());
-                    self.invalidate();
+                    self.refresh_device_cache();
+                    self.mark_dirty();
                 }
+                ClickAction::None
             }
             ID_DEV_DASHBOARD | ID_DEV_SPEED_TEST | ID_DEV_RENAME | ID_DEV_RESET_NAME | ID_DEV_CUSTOM_ICON | ID_DEV_RESET_ICON | ID_DEV_BUDS_DROP | ID_DEV_SHOW | ID_DEV_KEEP
             | ID_DEV_BATTERY_ONLY | ID_DEV_RISE_CHARGING | ID_DEV_MOVE_BACK | ID_DEV_MOVE_ON | ID_DEV_CARD_OPEN_DROP | ID_DEV_CARD_DISMISS_DROP | ID_DEV_CARD_CHART
             | ID_DEV_CARD_TIME | ID_DEV_COLOR_DROP | ID_DEV_GLOW | ID_DEV_THRESHOLD_DROP | ID_DEV_RED_ICON | ID_DEV_ALERTS | ID_DEV_JOIN_DROP | ID_DEV_UNMERGE
             | ID_DEV_RESET_HISTORY | ID_DEV_SAVE_PROFILE_DROP => {
-                let Some((idx, dev)) = self.current_device().map(|(i, d)| (i, d.clone())) else { return };
-                self.handle_device_click(id, idx, &dev, anchor);
+                let Some((idx, dev)) = self.current_device().map(|(i, d)| (i, d.clone())) else { return ClickAction::None };
+                self.prepare_device_click(id, idx, &dev, anchor)
             }
             // New-device defaults
             id if (ID_PROF_TAB_BASE..ID_PROF_TAB_BASE + DeviceProfile::ALL.len() as u32).contains(&id) => {
                 self.selected_profile = (id - ID_PROF_TAB_BASE) as usize;
-                self.invalidate();
+                self.refresh_profile_cache();
+                self.mark_dirty();
+                ClickAction::None
             }
             ID_PROF_FOLLOW | ID_PROF_CARD_OPEN_DROP | ID_PROF_CARD_CHART | ID_PROF_CARD_TIME | ID_PROF_COLOR_DROP | ID_PROF_GLOW | ID_PROF_THRESHOLD_DROP | ID_PROF_RED_ICON
-            | ID_PROF_ALERTS => {
-                self.handle_profile_click(id, anchor);
-            }
+            | ID_PROF_ALERTS => self.prepare_profile_click(id, anchor),
             // General
             ID_INTERVAL_DROP => {
-                let items: Vec<_> = INTERVALS.iter().map(|(m, lbl)| (tr(lbl), *m == self.snap.refresh_minutes, true)).collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    self.send_cmd(&format!("set:interval:{}", INTERVALS[i].0));
-                }
+                let items = INTERVALS.iter().map(|(m, lbl)| (tr(lbl), *m == self.snap.refresh_minutes, true)).collect();
+                let cmds = INTERVALS.iter().map(|(m, _)| format!("set:interval:{m}")).collect();
+                self.popup(anchor, items, cmds)
             }
             ID_KEEP_LEVEL_DROP => {
-                let items: Vec<_> = KEEP_LEVEL_HOURS.iter().map(|(h, lbl)| (tr(lbl), *h == self.snap.keep_hours, true)).collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    self.send_cmd(&format!("set:keep_hours:{}", KEEP_LEVEL_HOURS[i].0));
-                }
+                let items = KEEP_LEVEL_HOURS.iter().map(|(h, lbl)| (tr(lbl), *h == self.snap.keep_hours, true)).collect();
+                let cmds = KEEP_LEVEL_HOURS.iter().map(|(h, _)| format!("set:keep_hours:{h}")).collect();
+                self.popup(anchor, items, cmds)
             }
-            ID_ON_CHANGE => self.send_cmd("toggle:on_change"),
-            ID_PAUSE_IN_GAMES => self.send_cmd("toggle:pause_in_games"),
-            ID_MOUSE_DPI => self.send_cmd("toggle:mouse_dpi"),
-            ID_PS_BT => self.send_cmd("toggle:ps_bt"),
-            ID_SAME_NAME_PROMPT => self.send_cmd("toggle:same_name_prompt"),
-            ID_SOUND_TOGGLE => self.send_cmd("toggle:sound"),
-            ID_SOUND_IMPORT => self.send_cmd("action:sound_import"),
-            ID_SOUND_TEST => self.send_cmd("action:sound_test"),
-            ID_SOUND_RESET => self.send_cmd("action:sound_reset"),
+            ID_ON_CHANGE => cmd("toggle:on_change"),
+            ID_PAUSE_IN_GAMES => cmd("toggle:pause_in_games"),
+            ID_MOUSE_DPI => cmd("toggle:mouse_dpi"),
+            ID_PS_BT => cmd("toggle:ps_bt"),
+            ID_SAME_NAME_PROMPT => cmd("toggle:same_name_prompt"),
+            ID_SOUND_TOGGLE => cmd("toggle:sound"),
+            ID_SOUND_IMPORT => cmd("action:sound_import"),
+            ID_SOUND_TEST => cmd("action:sound_test"),
+            ID_SOUND_RESET => cmd("action:sound_reset"),
             ID_LANG_DROP => {
-                let langs = crate::i18n::available();
-                let codes: Vec<String> = langs.iter().map(|(c, _)| c.clone()).collect();
-                let auto = crate::i18n::pick(&crate::i18n::windows_language(), &codes);
-                let auto_name = langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto.as_str(), |(_, n)| n.as_str());
-                let mut items = vec![(format!("{} ({auto_name})", tr("Windows language")), self.snap.lang.is_empty(), true)];
-                for (code, name) in &langs {
+                self.cached_langs = CachedLangs::load();
+                let mut items = vec![(format!("{} ({})", tr("Windows language"), self.cached_langs.auto_name), self.snap.lang.is_empty(), true)];
+                let mut cmds = vec!["set:lang:".to_string()];
+                for (code, name) in &self.cached_langs.langs {
                     items.push((name.clone(), self.snap.lang.eq_ignore_ascii_case(code), true));
+                    cmds.push(format!("set:lang:{code}"));
                 }
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    let code = if i == 0 { "" } else { langs[i - 1].0.as_str() };
-                    self.send_cmd(&format!("set:lang:{code}"));
-                }
+                self.popup(anchor, items, cmds)
             }
-            ID_LANG_NEW => self.send_cmd("action:lang_new"),
-            ID_LANG_FOLDER => self.send_cmd("action:lang_folder"),
-            ID_AUTOSTART => self.send_cmd("toggle:autostart"),
-            ID_AUTO_UPDATE => self.send_cmd("toggle:auto_update"),
-            ID_SILENT_UPDATE => self.send_cmd("toggle:silent_update"),
+            ID_LANG_NEW => cmd("action:lang_new"),
+            ID_LANG_FOLDER => cmd("action:lang_folder"),
+            ID_AUTOSTART => cmd("toggle:autostart"),
+            ID_AUTO_UPDATE => cmd("toggle:auto_update"),
+            ID_SILENT_UPDATE => cmd("toggle:silent_update"),
             // Help
-            ID_CHECK_UPDATES => self.send_cmd("action:check_updates"),
-            ID_VERSIONS => self.send_cmd("action:versions"),
-            ID_REQUEST => crate::report_window::show(),
-            ID_HELP_GITHUB => self.send_cmd("action:help_github"),
-            ID_HELP_DISCORD => self.send_cmd("action:help_discord"),
-            ID_HELP_FREE => self.send_cmd("action:help_free"),
-            id if (ID_RELEASE_BASE..ID_RELEASE_BASE + 5).contains(&id) => {
-                self.send_cmd(&format!("action:help_release:{}", id - ID_RELEASE_BASE));
-            }
-            _ => {}
+            ID_CHECK_UPDATES => cmd("action:check_updates"),
+            ID_VERSIONS => cmd("action:versions"),
+            ID_REQUEST => ClickAction::OpenReport,
+            ID_HELP_GITHUB => cmd("action:help_github"),
+            ID_HELP_DISCORD => cmd("action:help_discord"),
+            ID_HELP_FREE => cmd("action:help_free"),
+            id if (ID_RELEASE_BASE..ID_RELEASE_BASE + 5).contains(&id) => ClickAction::SendCmd(format!("action:help_release:{}", id - ID_RELEASE_BASE)),
+            _ => ClickAction::None,
         }
     }
 
-    fn handle_device_click(&self, id: u32, idx: usize, d: &DeviceStatus, anchor: RECT) {
+    fn prepare_device_click(&self, id: u32, idx: usize, d: &DeviceStatus, anchor: RECT) -> ClickAction {
         let key = &d.key;
-        let send = |action: &str| self.send_cmd(&format!("dev:{idx}:{action}"));
+        let cmd = |action: &str| ClickAction::SendCmd(format!("dev:{idx}:{action}"));
         match id {
-            ID_DEV_DASHBOARD => send("dashboard"),
-            ID_DEV_SPEED_TEST => send("speed_test"),
-            ID_DEV_RENAME => send("rename"),
-            ID_DEV_RESET_NAME => send("reset_name"),
-            ID_DEV_CUSTOM_ICON => send("custom_icon"),
-            ID_DEV_RESET_ICON => send("reset_icon"),
-            ID_DEV_SHOW => send("toggle_show"),
-            ID_DEV_KEEP => send("toggle_keep"),
-            ID_DEV_BATTERY_ONLY => send("toggle_battery_only"),
-            ID_DEV_RISE_CHARGING => send("toggle_rise_charging"),
-            ID_DEV_MOVE_BACK => send("move_back"),
-            ID_DEV_MOVE_ON => send("move_on"),
-            ID_DEV_CARD_CHART => send("toggle_card_chart"),
-            ID_DEV_CARD_TIME => send("toggle_card_time"),
-            ID_DEV_GLOW => send("toggle_glow"),
-            ID_DEV_RED_ICON => send("toggle_red_icon"),
-            ID_DEV_ALERTS => send("alerts"),
-            ID_DEV_UNMERGE => send("unmerge"),
-            ID_DEV_RESET_HISTORY => send("reset_history"),
+            ID_DEV_DASHBOARD => cmd("dashboard"),
+            ID_DEV_SPEED_TEST => cmd("speed_test"),
+            ID_DEV_RENAME => cmd("rename"),
+            ID_DEV_RESET_NAME => cmd("reset_name"),
+            ID_DEV_CUSTOM_ICON => cmd("custom_icon"),
+            ID_DEV_RESET_ICON => cmd("reset_icon"),
+            ID_DEV_SHOW => cmd("toggle_show"),
+            ID_DEV_KEEP => cmd("toggle_keep"),
+            ID_DEV_BATTERY_ONLY => cmd("toggle_battery_only"),
+            ID_DEV_RISE_CHARGING => cmd("toggle_rise_charging"),
+            ID_DEV_MOVE_BACK => cmd("move_back"),
+            ID_DEV_MOVE_ON => cmd("move_on"),
+            ID_DEV_CARD_CHART => cmd("toggle_card_chart"),
+            ID_DEV_CARD_TIME => cmd("toggle_card_time"),
+            ID_DEV_GLOW => cmd("toggle_glow"),
+            ID_DEV_RED_ICON => cmd("toggle_red_icon"),
+            ID_DEV_ALERTS => cmd("alerts"),
+            ID_DEV_UNMERGE => cmd("unmerge"),
+            ID_DEV_RESET_HISTORY => cmd("reset_history"),
             ID_DEV_BUDS_DROP => {
                 let cur = settings::buds_style(SETTINGS_KEY, key);
-                let items: Vec<_> = BudsStyle::ALL.iter().map(|(st, lbl)| (tr(lbl), *st == cur, true)).collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("buds:{i}"));
-                }
+                let items = BudsStyle::ALL.iter().map(|(st, lbl)| (tr(lbl), *st == cur, true)).collect();
+                let cmds = (0..BudsStyle::ALL.len()).map(|i| format!("dev:{idx}:buds:{i}")).collect();
+                self.popup(anchor, items, cmds)
             }
             ID_DEV_CARD_OPEN_DROP => {
                 let cur = settings::card_open(SETTINGS_KEY, key);
                 let modes = [CardOpen::HoverCard, CardOpen::HoverTip, CardOpen::Click, CardOpen::Nothing];
-                let items: Vec<_> = modes.iter().map(|m| (card_open_label(*m), *m == cur, true)).collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("card_open:{}", modes[i] as u32));
-                }
+                let items = modes.iter().map(|m| (card_open_label(*m), *m == cur, true)).collect();
+                let cmds = modes.iter().map(|m| format!("dev:{idx}:card_open:{}", *m as u32)).collect();
+                self.popup(anchor, items, cmds)
             }
             ID_DEV_CARD_DISMISS_DROP => {
                 let cur = settings::card_dismiss(SETTINGS_KEY, key);
@@ -1383,9 +1512,8 @@ impl Win {
                     (tr("When the mouse leaves the card"), cur == CardDismiss::Away, true),
                     (tr("When I click elsewhere (like Control Center)"), cur == CardDismiss::OutsideClick, true),
                 ];
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(if i == 0 { "card_dismiss:away" } else { "card_dismiss:click" });
-                }
+                let cmds = vec![format!("dev:{idx}:card_dismiss:away"), format!("dev:{idx}:card_dismiss:click")];
+                self.popup(anchor, items, cmds)
             }
             ID_DEV_COLOR_DROP => {
                 let cur = settings::icon_color(SETTINGS_KEY, key);
@@ -1394,41 +1522,36 @@ impl Win {
                     (tr("Taskbar colour"), cur == IconColor::Taskbar, true),
                     (tr("Brand colour"), cur == IconColor::Brand && brand_ok, brand_ok),
                 ];
+                let mut cmds = vec![format!("dev:{idx}:color:taskbar"), format!("dev:{idx}:color:brand")];
                 let mut preset = false;
-                for (name, (r, g, b)) in settings::PRESETS {
-                    let on = cur == IconColor::Rgb(r, g, b);
+                for (pi, (name, (r, g, b))) in settings::PRESETS.iter().enumerate() {
+                    let on = cur == IconColor::Rgb(*r, *g, *b);
                     preset |= on;
                     items.push((tr(name), on, true));
+                    cmds.push(format!("dev:{idx}:color:preset:{pi}"));
                 }
                 let own = matches!(cur, IconColor::Rgb(..)) && !preset;
                 items.push((tr("Custom colour..."), own, true));
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    match i {
-                        0 => send("color:taskbar"),
-                        1 => send("color:brand"),
-                        n if n >= 2 && n < 2 + settings::PRESETS.len() => send(&format!("color:preset:{}", n - 2)),
-                        _ => send("color:custom"),
-                    }
-                }
+                cmds.push(format!("dev:{idx}:color:custom"));
+                self.popup(anchor, items, cmds)
             }
             ID_DEV_THRESHOLD_DROP => {
                 let cur = settings::threshold(SETTINGS_KEY, key);
-                let items: Vec<_> = settings::THRESHOLDS
+                let items = settings::THRESHOLDS
                     .iter()
                     .map(|t| {
                         let def = if *t == settings::DEFAULT_THRESHOLD { format!("  ({})", tr("default")) } else { String::new() };
                         (format!("{t}%{def}"), *t == cur, true)
                     })
                     .collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("threshold:{}", settings::THRESHOLDS[i]));
-                }
+                let cmds = settings::THRESHOLDS.iter().map(|t| format!("dev:{idx}:threshold:{t}")).collect();
+                self.popup(anchor, items, cmds)
             }
             ID_DEV_JOIN_DROP => {
                 let merged = settings::merged_targets(SETTINGS_KEY);
                 let all: Vec<&DeviceStatus> = self.snap.devices.iter().map(|(x, _)| x).chain(self.snap.off.iter()).take(settings::MERGE_STRIDE).collect();
                 let targets: Vec<usize> = (0..all.len()).filter(|&j| j != idx && !all[j].is_system() && !settings::is_merged(&merged, &all[j].key)).collect();
-                let items: Vec<_> = targets
+                let items = targets
                     .iter()
                     .map(|&j| {
                         let other = all[j];
@@ -1436,77 +1559,88 @@ impl Win {
                         (format!("{} ({}{gone})", other.name, other.via), false, true)
                     })
                     .collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("join:{}", targets[i]));
-                }
+                let cmds = targets.iter().map(|&j| format!("dev:{idx}:join:{j}")).collect();
+                self.popup(anchor, items, cmds)
             }
             ID_DEV_SAVE_PROFILE_DROP => {
                 let defaults = settings::NewDeviceDefaults::from_device(SETTINGS_KEY, key);
-                let items: Vec<_> = DeviceProfile::ALL
-                    .iter()
-                    .map(|p| (p.label(), p.stored(SETTINGS_KEY) == Some(defaults), true))
-                    .collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("save_profile:{i}"));
-                }
+                let items = DeviceProfile::ALL.iter().map(|p| (p.label(), p.stored(SETTINGS_KEY) == Some(defaults), true)).collect();
+                let cmds = (0..DeviceProfile::ALL.len()).map(|i| format!("dev:{idx}:save_profile:{i}")).collect();
+                self.popup(anchor, items, cmds)
             }
-            _ => {}
+            _ => ClickAction::None,
         }
     }
 
-    fn handle_profile_click(&self, id: u32, anchor: RECT) {
+    fn prepare_profile_click(&self, id: u32, anchor: RECT) -> ClickAction {
         let p_idx = self.selected_profile.min(DeviceProfile::ALL.len() - 1);
         let profile = DeviceProfile::ALL[p_idx];
         let values = profile.current(SETTINGS_KEY);
-        let send = |action: &str| self.send_cmd(&format!("profile:{p_idx}:{action}"));
+        let cmd = |action: &str| ClickAction::SendCmd(format!("profile:{p_idx}:{action}"));
         match id {
-            ID_PROF_FOLLOW => send("follow"),
-            ID_PROF_CARD_CHART => send("toggle_chart"),
-            ID_PROF_CARD_TIME => send("toggle_time"),
-            ID_PROF_GLOW => send("toggle_glow"),
-            ID_PROF_RED_ICON => send("toggle_red"),
-            ID_PROF_ALERTS => send("alerts"),
+            ID_PROF_FOLLOW => cmd("follow"),
+            ID_PROF_CARD_CHART => cmd("toggle_chart"),
+            ID_PROF_CARD_TIME => cmd("toggle_time"),
+            ID_PROF_GLOW => cmd("toggle_glow"),
+            ID_PROF_RED_ICON => cmd("toggle_red"),
+            ID_PROF_ALERTS => cmd("alerts"),
             ID_PROF_CARD_OPEN_DROP => {
                 let modes = [CardOpen::HoverCard, CardOpen::HoverTip, CardOpen::Click, CardOpen::Nothing];
-                let items: Vec<_> = modes.iter().map(|m| (card_open_label(*m), *m == values.open, true)).collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("card_open:{}", modes[i] as u32));
-                }
+                let items = modes.iter().map(|m| (card_open_label(*m), *m == values.open, true)).collect();
+                let cmds = modes.iter().map(|m| format!("profile:{p_idx}:card_open:{}", *m as u32)).collect();
+                self.popup(anchor, items, cmds)
             }
             ID_PROF_COLOR_DROP => {
                 let cur = values.color;
                 let mut items = vec![(tr("Taskbar colour"), cur == IconColor::Taskbar, true), (tr("Brand colour"), cur == IconColor::Brand, true)];
+                let mut cmds = vec![format!("profile:{p_idx}:color:taskbar"), format!("profile:{p_idx}:color:brand")];
                 let mut preset = false;
-                for (name, (r, g, b)) in settings::PRESETS {
-                    let on = cur == IconColor::Rgb(r, g, b);
+                for (pi, (name, (r, g, b))) in settings::PRESETS.iter().enumerate() {
+                    let on = cur == IconColor::Rgb(*r, *g, *b);
                     preset |= on;
                     items.push((tr(name), on, true));
+                    cmds.push(format!("profile:{p_idx}:color:preset:{pi}"));
                 }
                 let own = matches!(cur, IconColor::Rgb(..)) && !preset;
                 items.push((tr("Custom colour..."), own, true));
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    match i {
-                        0 => send("color:taskbar"),
-                        1 => send("color:brand"),
-                        n if n >= 2 && n < 2 + settings::PRESETS.len() => send(&format!("color:preset:{}", n - 2)),
-                        _ => send("color:custom"),
-                    }
-                }
+                cmds.push(format!("profile:{p_idx}:color:custom"));
+                self.popup(anchor, items, cmds)
             }
             ID_PROF_THRESHOLD_DROP => {
-                let items: Vec<_> = settings::THRESHOLDS
+                let items = settings::THRESHOLDS
                     .iter()
                     .map(|t| {
                         let def = if *t == settings::DEFAULT_THRESHOLD { format!("  ({})", tr("default")) } else { String::new() };
                         (format!("{t}%{def}"), *t == values.threshold, true)
                     })
                     .collect();
-                if let Some(i) = self.popup_choice(anchor, &items) {
-                    send(&format!("threshold:{}", settings::THRESHOLDS[i]));
-                }
+                let cmds = settings::THRESHOLDS.iter().map(|t| format!("profile:{p_idx}:threshold:{t}")).collect();
+                self.popup(anchor, items, cmds)
             }
-            _ => {}
+            _ => ClickAction::None,
         }
+    }
+}
+
+fn popup_choice(hwnd: HWND, dark: bool, anchor: RECT, items: &[(String, bool, bool)]) -> Option<usize> {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return None };
+        for (i, (label, checked, enabled)) in items.iter().enumerate() {
+            let mut flags = MF_STRING;
+            if *checked {
+                flags |= MF_CHECKED;
+            }
+            if !*enabled {
+                flags |= MF_GRAYED;
+            }
+            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(label.as_str()));
+        }
+        let mut pt = POINT { x: anchor.left, y: anchor.bottom };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        ui::set_menu_theme(hwnd, dark);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, None, hwnd, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        cmd.checked_sub(1)
     }
 }
 
@@ -1641,11 +1775,12 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     );
 }
 
-fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>) {
+fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
     if s.devices.is_empty() {
         c.info_row(&tr("BatteryHub: no devices found"));
         return;
     }
+    let Some(cd) = cached else { return };
     // Device selector chip bar
     let mut cx = c.x;
     let cy = c.y;
@@ -1674,7 +1809,7 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     let (d, _) = &s.devices[sel_idx];
     let sys = d.is_system();
     let network = d.kind == DeviceKind::Network;
-    let only = settings::battery_only(SETTINGS_KEY, &d.key);
+    let only = cd.only;
 
     // Quick actions row
     let mut quick: Vec<(u32, String, bool, bool)> = Vec::new();
@@ -1694,8 +1829,7 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     let shown = !s.hidden.contains(&d.key);
     c.toggle_row(ID_DEV_SHOW, &tr("Show on the taskbar"), shown, true);
     if !sys {
-        let is_kept = settings::kept(SETTINGS_KEY).contains(&d.key);
-        c.toggle_row(ID_DEV_KEEP, &tr("Keep on the taskbar when disconnected"), is_kept, true);
+        c.toggle_row(ID_DEV_KEEP, &tr("Keep on the taskbar when disconnected"), cd.is_kept, true);
     }
 
     // Order
@@ -1711,26 +1845,23 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     );
 
     // Custom icon & earbuds layout
-    let has_custom = settings::icon_file(SETTINGS_KEY, &d.key).is_some();
     let custom_lbl = tr("Custom icon...");
     let reset_lbl = tr("Use the built-in icon");
     c.action_buttons_row(
         &tr("Custom icon..."),
-        &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, !network), (ID_DEV_RESET_ICON, &reset_lbl, false, has_custom)],
+        &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, !network), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
     );
     if d.kind == DeviceKind::Earbuds && d.buds.is_some() {
-        let cur = settings::buds_style(SETTINGS_KEY, &d.key);
-        let cur_lbl = BudsStyle::ALL.iter().find(|(st, _)| *st == cur).map_or_else(String::new, |(_, l)| tr(l));
+        let cur_lbl = BudsStyle::ALL.iter().find(|(st, _)| *st == cd.buds_style).map_or_else(String::new, |(_, l)| tr(l));
         c.dropdown_row(ID_DEV_BUDS_DROP, &tr("Earbuds battery layout"), &cur_lbl, true);
     }
 
     // Inheritable appearance & card options
     c.section_heading(&tr(settings::INFORMATION_DISPLAY));
-    let mode = settings::card_open(SETTINGS_KEY, &d.key);
+    let mode = cd.card_open;
     c.dropdown_row(ID_DEV_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(mode), true);
     if mode == CardOpen::Click {
-        let dismiss = settings::card_dismiss(SETTINGS_KEY, &d.key);
-        let dismiss_lbl = if dismiss == CardDismiss::Away {
+        let dismiss_lbl = if cd.card_dismiss == CardDismiss::Away {
             tr("When the mouse leaves the card")
         } else {
             tr("When I click elsewhere (like Control Center)")
@@ -1738,40 +1869,28 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
         c.dropdown_row(ID_DEV_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, true);
     }
     if mode.details() && !sys && !only {
-        c.toggle_row(ID_DEV_CARD_CHART, &tr("Battery chart on the card"), settings::card_chart(SETTINGS_KEY, &d.key), true);
-        c.toggle_row(ID_DEV_CARD_TIME, &tr("Time left on the card"), settings::card_time(SETTINGS_KEY, &d.key), true);
+        c.toggle_row(ID_DEV_CARD_CHART, &tr("Battery chart on the card"), cd.card_chart, true);
+        c.toggle_row(ID_DEV_CARD_TIME, &tr("Time left on the card"), cd.card_time, true);
     }
-    let col = settings::icon_color(SETTINGS_KEY, &d.key);
-    c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(col), true);
-    c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), settings::glow(SETTINGS_KEY, &d.key), !network);
+    c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(cd.icon_color), true);
+    c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), cd.glow, !network);
 
     if !sys {
-        let th = settings::threshold(SETTINGS_KEY, &d.key);
+        let th = cd.threshold;
         c.dropdown_row(ID_DEV_THRESHOLD_DROP, &trf("Red warning at or below {level}%", &[("level", &th.to_string())]), &format!("{th}%"), true);
-        c.toggle_row(ID_DEV_RED_ICON, &tr("Red icon at the warning level"), settings::red_icon(SETTINGS_KEY, &d.key), true);
-        let alerts = settings::battery_alerts(SETTINGS_KEY, &d.key);
-        let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), alerts.notify_threshold);
+        c.toggle_row(ID_DEV_RED_ICON, &tr("Red icon at the warning level"), cd.red_icon, true);
+        let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), cd.notify_threshold);
         c.button_row(ID_DEV_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
         c.toggle_row(ID_DEV_BATTERY_ONLY, &tr("Battery only (no history, statistics or forecast)"), only, true);
         if d.kind == DeviceKind::Phone {
-            c.toggle_row(ID_DEV_RISE_CHARGING, &tr("Rising level means charging (experimental)"), settings::rise_charging(SETTINGS_KEY, &d.key), true);
+            c.toggle_row(ID_DEV_RISE_CHARGING, &tr("Rising level means charging (experimental)"), cd.rise_charging, true);
         }
 
         // Connection merging
-        let merged = settings::merged_targets(SETTINGS_KEY);
-        if settings::is_merged(&merged, &d.key) && !settings::was_separated(SETTINGS_KEY, &d.key) {
+        if cd.is_merged && !cd.was_separated {
             c.button_row(ID_DEV_UNMERGE, &tr("Separate the connections again"), &tr("Separate the connections again"), false, true);
-        } else if !settings::is_merged(&merged, &d.key) {
-            let has_targets = s
-                .devices
-                .iter()
-                .map(|(x, _)| x)
-                .chain(s.off.iter())
-                .enumerate()
-                .any(|(j, o)| j != sel_idx && !o.is_system() && !settings::is_merged(&merged, &o.key));
-            if has_targets {
-                c.dropdown_row(ID_DEV_JOIN_DROP, &tr("Join with another connection"), &tr("Join with another connection"), true);
-            }
+        } else if cd.has_join_targets {
+            c.dropdown_row(ID_DEV_JOIN_DROP, &tr("Join with another connection"), &tr("Join with another connection"), true);
         }
 
         c.dropdown_row(ID_DEV_SAVE_PROFILE_DROP, &tr("Set as defaults for new devices"), &tr(settings::NEW_DEVICE_PROFILES), true);
@@ -1779,7 +1898,7 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     }
 }
 
-fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize) {
+fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize, cached: &CachedProfile) {
     let p_idx = selected_profile.min(DeviceProfile::ALL.len() - 1);
     let profile = DeviceProfile::ALL[p_idx];
     let items: Vec<(u32, String, bool, bool)> = DeviceProfile::ALL
@@ -1808,9 +1927,9 @@ fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize) {
     }
     c.y = row_y + ch + c.px(12.0);
 
-    let values = profile.current(SETTINGS_KEY);
+    let values = cached.values;
     if profile != DeviceProfile::Default {
-        c.toggle_row(ID_PROF_FOLLOW, &tr("Follow the defaults for all new devices"), profile.stored(SETTINGS_KEY).is_none(), true);
+        c.toggle_row(ID_PROF_FOLLOW, &tr("Follow the defaults for all new devices"), cached.following, true);
     }
     c.dropdown_row(ID_PROF_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(values.open), true);
     if values.open.details() {
@@ -1830,7 +1949,7 @@ fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize) {
     c.button_row(ID_PROF_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
 }
 
-fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot) {
+fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot, cached_langs: &CachedLangs) {
     let iv_lbl = INTERVALS.iter().find(|(m, _)| *m == s.refresh_minutes).map_or_else(|| format!("{} min", s.refresh_minutes), |(_, l)| tr(l));
     c.dropdown_row(ID_INTERVAL_DROP, &tr("Refresh battery every"), &iv_lbl, true);
     let keep_lbl = KEEP_LEVEL_HOURS.iter().find(|(h, _)| *h == s.keep_hours).map_or_else(|| format!("{} h", s.keep_hours), |(_, l)| tr(l));
@@ -1855,14 +1974,10 @@ fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     c.action_buttons_row(&sound_lbl, &[(ID_SOUND_IMPORT, &imp, false, true), (ID_SOUND_TEST, &tst, false, true), (ID_SOUND_RESET, &rst, false, s.has_custom_sound)]);
 
     c.section_heading(&tr("Language"));
-    let langs = crate::i18n::available();
     let cur_lang = if s.lang.is_empty() {
-        let codes: Vec<String> = langs.iter().map(|(c, _)| c.clone()).collect();
-        let auto = crate::i18n::pick(&crate::i18n::windows_language(), &codes);
-        let auto_name = langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto.as_str(), |(_, n)| n.as_str());
-        format!("{} ({auto_name})", tr("Windows language"))
+        format!("{} ({})", tr("Windows language"), cached_langs.auto_name)
     } else {
-        langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&s.lang)).map_or_else(|| s.lang.clone(), |(_, n)| n.clone())
+        cached_langs.langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&s.lang)).map_or_else(|| s.lang.clone(), |(_, n)| n.clone())
     };
     c.dropdown_row(ID_LANG_DROP, &tr("Language"), &cur_lang, true);
     let new_l = tr("Create your own language...");
@@ -1914,12 +2029,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 mmi.ptMinTrackSize = POINT { x: (700.0 * s) as i32, y: (460.0 * s) as i32 };
                 LRESULT(0)
             }
-        // On WM_SIZE, keep resize responsive without forcing double paints.
-        WM_SIZE => {
-                with(|w| w.invalidate());
+            WM_SIZE => {
+                with(|w| w.mark_dirty());
                 LRESULT(0)
             }
-            WM_MOVE | WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
                 with(|w| w.refresh_display_hz());
                 LRESULT(0)
             }
@@ -1933,7 +2047,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     w.nav_bar_y = w.nav_bar_target;
                     w.fonts.clear();
                     w.refresh_display_hz();
-                    w.repaint_now();
+                    w.mark_dirty();
                 });
                 LRESULT(0)
             }
@@ -1943,7 +2057,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if t.dark != w.theme.dark {
                         w.theme = t;
                         w.mica = gui::enable_mica(hwnd, &w.theme);
-                        w.invalidate();
+                        w.mark_dirty();
                     }
                 });
                 LRESULT(0)
@@ -1957,7 +2071,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         w.scroll_target = w.scroll_pos;
                         SetCapture(hwnd);
                         w.ensure_anim();
-                        w.invalidate();
+                        w.mark_dirty();
                     } else if Win::point_in_rect(w.sb_track, x, y) {
                         let mut rc = RECT::default();
                         let _ = GetClientRect(hwnd, &mut rc);
@@ -1966,12 +2080,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let thumb_h = (w.sb_thumb.bottom - w.sb_thumb.top).max(1) as f32;
                         let travel = (track_h - thumb_h).max(1.0);
                         let frac = ((y - w.sb_track.top) as f32 - thumb_h * 0.5) / travel;
-                        w.scroll_target = (frac.clamp(0.0, 1.0) * max_sc).clamp(0.0, max_sc);
-                        w.sb_drag = Some((y, w.scroll_target));
-                        w.scroll_pos = w.scroll_target;
+                        let next = (frac.clamp(0.0, 1.0) * max_sc).clamp(0.0, max_sc);
+                        w.scroll_target = next;
+                        w.sb_drag = Some((y, next));
+                        w.scroll_pos = next;
                         SetCapture(hwnd);
                         w.ensure_anim();
-                        w.repaint_now();
+                        w.mark_dirty();
                     }
                 });
                 LRESULT(0)
@@ -1992,10 +2107,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let track_h = (w.sb_track.bottom - w.sb_track.top).max(1) as f32;
                         let thumb_h = (w.sb_thumb.bottom - w.sb_thumb.top).max(1) as f32;
                         let travel = (track_h - thumb_h).max(1.0);
+                        let old_px = w.scroll_pos.round() as i32;
                         let next = (start_scroll + (y - start_y) as f32 * (max_sc / travel)).clamp(0.0, max_sc);
                         w.scroll_pos = next;
                         w.scroll_target = next;
-                        w.repaint_now();
+                        if next.round() as i32 != old_px {
+                            w.mark_dirty();
+                        }
                         return;
                     }
                     let over_sb = Win::point_in_rect(w.sb_track, x, y);
@@ -2006,7 +2124,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let next = if over_sb { None } else { w.hits.at(x, y) };
                     if next != w.hover {
                         w.hover = next;
-                        w.invalidate();
+                        w.mark_dirty();
                     }
                 });
                 LRESULT(0)
@@ -2021,7 +2139,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         changed = true;
                     }
                     if changed {
-                        w.invalidate();
+                        w.mark_dirty();
                     }
                 });
                 LRESULT(0)
@@ -2047,15 +2165,33 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let _ = ReleaseCapture();
                     with(|w| {
                         w.ensure_anim();
-                        w.invalidate();
+                        w.mark_dirty();
                     });
                     return LRESULT(0);
                 }
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-                let hit = with(|w| w.hits.at(x, y)).flatten();
-                if let Some(id) = hit {
-                    with(|w| w.on_click(id));
+                let action = with(|w| {
+                    let id = w.hits.at(x, y)?;
+                    Some(w.prepare_click(id))
+                })
+                .flatten()
+                .unwrap_or(ClickAction::None);
+                // WIN borrow is dropped before TrackPopupMenu or cross-process SendMessageTimeoutW
+                // so incoming WM_PAINT and COPY_SNAPSHOT messages are never blocked or dropped.
+                match action {
+                    ClickAction::None => {}
+                    ClickAction::SendCmd(cmd) => {
+                        let _ = send_to_taskbar(hwnd, COPY_CMD, cmd.as_bytes());
+                    }
+                    ClickAction::OpenReport => crate::report_window::show(),
+                    ClickAction::Popup { hwnd: phwnd, dark, anchor, items, commands } => {
+                        if let Some(i) = popup_choice(phwnd, dark, anchor, &items)
+                            && let Some(cmd) = commands.get(i)
+                        {
+                            let _ = send_to_taskbar(hwnd, COPY_CMD, cmd.as_bytes());
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -2063,7 +2199,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|w| {
                     if w.sb_drag.take().is_some() {
                         w.ensure_anim();
-                        w.invalidate();
+                        w.mark_dirty();
                     }
                 });
                 LRESULT(0)
@@ -2085,8 +2221,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         w.switch_section(Section::from_slug(sec));
                         if !dev.is_empty() {
                             w.selected_device = Some(dev.to_string());
+                            w.refresh_device_cache();
                         }
-                        w.invalidate();
+                        w.mark_dirty();
                     });
                     let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
                 }
@@ -2157,30 +2294,63 @@ pub fn run_standalone(args: &[String]) {
         let _ = SetForegroundWindow(hwnd);
         let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
 
+        let timer: Option<HANDLE> = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+            .or_else(|_| CreateWaitableTimerW(None, false, None))
+            .ok();
         let mut msg = MSG::default();
+        let mut next_tick = Instant::now();
+        let mut timer_armed = false;
         loop {
-            let animating = with(|w| w.anim_running).unwrap_or(false);
+            let (animating, hz) = with(|w| (w.anim_running, w.refresh_hz)).unwrap_or((false, 60));
             if animating {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
+                        if let Some(t) = timer {
+                            let _ = CloseHandle(t);
+                        }
                         return;
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                with(|w| {
-                    if w.anim_running {
-                        w.step_anim();
-                    }
-                });
-                let _ = DwmFlush();
+                let still_anim = with(|w| w.anim_running).unwrap_or(false);
+                if !still_anim {
+                    timer_armed = false;
+                    continue;
+                }
+                let frame_dur = std::time::Duration::from_nanos(1_000_000_000u64 / u64::from(hz.clamp(60, 240)));
+                let now = Instant::now();
+                if !timer_armed || now >= next_tick {
+                    with(|w| {
+                        if w.anim_running {
+                            w.step_anim();
+                        }
+                    });
+                    next_tick = now + frame_dur;
+                    timer_armed = true;
+                    continue;
+                }
+                let wait = next_tick.saturating_duration_since(now);
+                if let Some(t) = timer {
+                    let due = -((wait.as_nanos() / 100).max(1) as i64);
+                    let _ = SetWaitableTimer(t, &due, 0, None, None, false);
+                    let handles = [t];
+                    let _ = MsgWaitForMultipleObjects(Some(&handles), false, 50, QS_ALLINPUT);
+                } else {
+                    let ms = (wait.as_millis() as u32).clamp(1, 16);
+                    let _ = MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT);
+                }
             } else {
+                timer_armed = false;
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if let Some(t) = timer {
+            let _ = CloseHandle(t);
         }
     }
 }

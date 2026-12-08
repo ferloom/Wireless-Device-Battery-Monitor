@@ -312,7 +312,8 @@ struct TextMask {
 #[derive(Default)]
 struct TextCache {
     scratch: Option<TextScratch>,
-    masks: HashMap<(isize, i32, String), Rc<TextMask>>,
+    masks: HashMap<isize, HashMap<String, Rc<TextMask>>>,
+    total_masks: usize,
 }
 
 thread_local! {
@@ -320,18 +321,23 @@ thread_local! {
 }
 
 fn clear_text_cache() {
-    TEXT_CACHE.with(|c| c.borrow_mut().masks.clear());
+    TEXT_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.masks.clear();
+        cache.total_masks = 0;
+    });
 }
 
-fn rasterize_text(font: HFONT, text: &str, max_w: Option<i32>, ellipsis: bool) -> Option<Rc<TextMask>> {
-    let key_w = max_w.unwrap_or(0);
+fn rasterize_text(font: HFONT, text: &str) -> Option<Rc<TextMask>> {
+    let fkey = font.0 as isize;
     TEXT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(m) = cache.masks.get(&(font.0 as isize, key_w, text.to_string())) {
+        if let Some(m) = cache.masks.get(&fkey).and_then(|by_text| by_text.get(text)) {
             return Some(Rc::clone(m));
         }
-        if cache.masks.len() >= 512 {
+        if cache.total_masks >= 1024 {
             cache.masks.clear();
+            cache.total_masks = 0;
         }
         if cache.scratch.is_none() {
             cache.scratch = TextScratch::new(512, 64);
@@ -344,14 +350,10 @@ fn rasterize_text(font: HFONT, text: &str, max_w: Option<i32>, ellipsis: bool) -
             let _ = GetTextExtentPoint32W(sc.dc, &wide, &mut sz);
             SelectObject(sc.dc, old);
         }
-        let tw = (sz.cx + 2).max(1);
+        let rw = (sz.cx + 2).max(1);
         let th = (sz.cy + 2).max(1);
-        let rw = match max_w {
-            Some(mw) => tw.min(mw).max(1),
-            None => tw,
-        };
         if cache.scratch.as_ref().is_none_or(|s| s.w < rw || s.h < th) {
-            let nw = (cache.scratch.as_ref().map_or(rw, |s| s.w.max(rw)).max(64) as u32).next_power_of_two().min(2048) as i32;
+            let nw = (cache.scratch.as_ref().map_or(rw, |s| s.w.max(rw)).max(64) as u32).next_power_of_two().min(4096) as i32;
             let nh = (cache.scratch.as_ref().map_or(th, |s| s.h.max(th)).max(32) as u32).next_power_of_two().min(512) as i32;
             cache.scratch = TextScratch::new(nw.max(rw), nh.max(th));
         }
@@ -364,12 +366,8 @@ fn rasterize_text(font: HFONT, text: &str, max_w: Option<i32>, ellipsis: bool) -
             }
             let mut wbuf = wide;
             let mut local = RECT { left: 0, top: 0, right: rw, bottom: th };
-            let mut dt = DT_LEFT | DT_SINGLELINE | DT_NOPREFIX;
-            if ellipsis && max_w.is_some() {
-                dt |= DT_END_ELLIPSIS;
-            }
             let old = SelectObject(sc.dc, HGDIOBJ(font.0));
-            DrawTextW(sc.dc, &mut wbuf, &mut local, dt);
+            DrawTextW(sc.dc, &mut wbuf, &mut local, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(sc.dc, old);
             let _ = GdiFlush();
             for sy in 0..th as usize {
@@ -387,7 +385,8 @@ fn rasterize_text(font: HFONT, text: &str, max_w: Option<i32>, ellipsis: bool) -
             }
         }
         let rc = Rc::new(TextMask { w: rw, h: th, a: mask });
-        cache.masks.insert((font.0 as isize, key_w, text.to_string()), Rc::clone(&rc));
+        cache.masks.entry(fkey).or_default().insert(text.to_string(), Rc::clone(&rc));
+        cache.total_masks += 1;
         Some(rc)
     })
 }
@@ -408,6 +407,8 @@ pub struct Buffer {
     pixel_len: usize,
     w: i32,
     h: i32,
+    cap_w: i32,
+    cap_h: i32,
     alpha_mode: bool,
     gdi_dirty: bool,
     clip: Option<RECT>,
@@ -416,7 +417,13 @@ pub struct Buffer {
 impl Buffer {
     pub fn new(w: i32, h: i32) -> Option<Self> {
         let (w, h) = (w.max(1), h.max(1));
-        let pixel_len = (w as usize).checked_mul(h as usize)?;
+        Self::new_with_capacity(w, h, w, h)
+    }
+
+    fn new_with_capacity(w: i32, h: i32, cap_w: i32, cap_h: i32) -> Option<Self> {
+        let (w, h) = (w.max(1), h.max(1));
+        let (cap_w, cap_h) = (cap_w.max(w), cap_h.max(h));
+        let pixel_len = (cap_w as usize).checked_mul(cap_h as usize)?;
         let byte_len = pixel_len.checked_mul(size_of::<u32>())?;
         if byte_len > isize::MAX as usize {
             return None;
@@ -430,8 +437,8 @@ impl Buffer {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
+                    biWidth: cap_w,
+                    biHeight: -cap_h,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -459,8 +466,27 @@ impl Buffer {
             SetBkMode(dc, TRANSPARENT);
             let bits = bits.cast::<u32>();
             bits.write_bytes(0, pixel_len);
-            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h, alpha_mode: false, gdi_dirty: false, clip: None })
+            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h, cap_w, cap_h, alpha_mode: false, gdi_dirty: false, clip: None })
         }
+    }
+
+    /// Reuses an existing DIB buffer across resizes by allocating capacity in 256 px chunks,
+    /// eliminating per-pixel `CreateDIBSection` allocations during live window resizing.
+    pub fn resize_or_new(slot: &mut Option<Buffer>, w: i32, h: i32) -> Option<&mut Buffer> {
+        let (w, h) = (w.max(1), h.max(1));
+        let reuse = slot.as_ref().is_some_and(|b| w <= b.cap_w && h <= b.cap_h && b.cap_w <= w * 2 + 512 && b.cap_h <= h * 2 + 512);
+        if !reuse {
+            let alpha_mode = slot.as_ref().is_some_and(|b| b.alpha_mode);
+            let cap_w = ((w + 255) & !255).max(256);
+            let cap_h = ((h + 255) & !255).max(256);
+            let mut nb = Self::new_with_capacity(w, h, cap_w, cap_h)?;
+            nb.alpha_mode = alpha_mode;
+            *slot = Some(nb);
+        }
+        let b = slot.as_mut()?;
+        b.w = w;
+        b.h = h;
+        Some(b)
     }
 
     /// Enables premultiplied ARGB compositing for DWM Mica / translucent windows.
@@ -473,9 +499,17 @@ impl Buffer {
         self.clip = clip;
     }
 
-    /// Clears the entire buffer to transparent (`0x0000_0000`) so DWM Mica shows through.
+    /// Clears the visible `(w, h)` area to transparent (`0x0000_0000`) so DWM Mica shows through.
     pub fn clear_transparent(&mut self) {
-        self.px().fill(0);
+        let (w, h, stride) = (self.w as usize, self.h as usize, self.cap_w as usize);
+        let px = self.px();
+        if stride == w {
+            px[..w * h].fill(0);
+        } else {
+            for yy in 0..h {
+                px[yy * stride..yy * stride + w].fill(0);
+            }
+        }
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -498,7 +532,7 @@ impl Buffer {
         if w <= 0 || alpha <= 0.0 {
             return;
         }
-        let (bw, bh) = (self.w, self.h);
+        let (bw, bh, stride) = (self.w, self.h, self.cap_w as usize);
         let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
         if a == 0 {
             return;
@@ -516,7 +550,7 @@ impl Buffer {
                 if sa == 0 {
                     continue;
                 }
-                let d = &mut dst[(dy * bw + dx) as usize];
+                let d = &mut dst[dy as usize * stride + dx as usize];
                 let inv = 255 - sa;
                 let ch = |shift: u32| (((s >> shift) & 0xFF) * a / 255 + ((*d >> shift) & 0xFF) * inv / 255).min(255);
                 let na = (sa + ((*d >> 24) & 0xFF) * inv / 255).min(255);
@@ -525,11 +559,20 @@ impl Buffer {
         }
     }
 
-    /// Copies all pixels of `other` (same size) into this buffer.
+    /// Copies all visible pixels of `other` (same size) into this buffer.
     pub fn copy_from(&mut self, other: &mut Buffer) {
         if other.w == self.w && other.h == self.h {
-            let src = other.px().to_vec();
-            self.px().copy_from_slice(&src);
+            let (w, h) = (self.w as usize, self.h as usize);
+            let (ds, ss) = (self.cap_w as usize, other.cap_w as usize);
+            let src = other.px();
+            let mut copy = vec![0u32; w * h];
+            for yy in 0..h {
+                copy[yy * w..(yy + 1) * w].copy_from_slice(&src[yy * ss..yy * ss + w]);
+            }
+            let dst = self.px();
+            for yy in 0..h {
+                dst[yy * ds..yy * ds + w].copy_from_slice(&copy[yy * w..(yy + 1) * w]);
+            }
         }
     }
 
@@ -588,7 +631,7 @@ impl Buffer {
         if x < cx0 || y < cy0 || x >= cx1 || y >= cy1 || a <= 0.0 {
             return;
         }
-        let i = (y * self.w + x) as usize;
+        let i = (y as usize) * (self.cap_w as usize) + (x as usize);
         let d = unsafe { &mut *self.bits.add(i) };
         let ai = (a.min(1.0) * 255.0 + 0.5) as u32;
         Self::blend_pixel(d, c, ai, self.alpha_mode);
@@ -596,7 +639,15 @@ impl Buffer {
 
     pub fn clear(&mut self, c: COLORREF) {
         let v = pixel(c);
-        self.px().fill(v);
+        let (w, h, stride) = (self.w as usize, self.h as usize, self.cap_w as usize);
+        let px = self.px();
+        if stride == w {
+            px[..w * h].fill(v);
+        } else {
+            for yy in 0..h {
+                px[yy * stride..yy * stride + w].fill(v);
+            }
+        }
     }
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: COLORREF) {
@@ -607,7 +658,7 @@ impl Buffer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let stride = self.w as usize;
+        let stride = self.cap_w as usize;
         let px = self.px();
         for yy in y0..y1 {
             px[yy as usize * stride + x0 as usize..yy as usize * stride + x1 as usize].fill(v);
@@ -631,7 +682,7 @@ impl Buffer {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let stride = self.w as usize;
+        let stride = self.cap_w as usize;
         let alpha_mode = self.alpha_mode;
         let px = self.px();
         for yy in y0..y1 {
@@ -660,7 +711,7 @@ impl Buffer {
             return;
         }
         let _ = self.px();
-        let stride = self.w as usize;
+        let stride = self.cap_w as usize;
         let alpha_mode = self.alpha_mode;
         let full_ai = (alpha.min(1.0) * 255.0 + 0.5) as u32;
         // Safe interior bounds where coverage is guaranteed 1.0 (no edge or corner anti-aliasing needed).
@@ -764,7 +815,7 @@ impl Buffer {
             return;
         }
         let _ = self.px();
-        let stride = self.w as usize;
+        let stride = self.cap_w as usize;
         let alpha_mode = self.alpha_mode;
         let edge_ai = (alpha.min(1.0) * 255.0 + 0.5) as u32;
         let ix0 = (x + r + 1.0).ceil() as i32;
@@ -954,7 +1005,7 @@ impl Buffer {
         if rc.right <= cx0 || rc.left >= cx1 || rc.bottom <= cy0 || rc.top >= cy1 {
             return;
         }
-        if !self.alpha_mode {
+        if !self.alpha_mode && self.clip.is_none() {
             let mut w: Vec<u16> = text.encode_utf16().collect();
             let mut rc = rc;
             unsafe {
@@ -966,17 +1017,17 @@ impl Buffer {
             self.gdi_dirty = true;
             return;
         }
-        let ellipsis = (flags.0 & DT_END_ELLIPSIS.0) != 0;
-        let mut mask = match rasterize_text(font, text, None, false) {
+        let mask = match rasterize_text(font, text) {
             Some(m) => m,
             None => return,
         };
-        if mask.w > rw && ellipsis {
-            if let Some(m) = rasterize_text(font, text, Some(rw), true) {
-                mask = m;
-            }
-        }
-        let ox = if (flags.0 & DT_CENTER.0) != 0 {
+        let needs_ellipsis = (flags.0 & DT_END_ELLIPSIS.0) != 0 && mask.w > rw;
+        let ell_mask = if needs_ellipsis { rasterize_text(font, "\u{2026}") } else { None };
+        let ell_w = ell_mask.as_ref().map_or(0, |e| e.w);
+        let text_right = if needs_ellipsis && ell_w > 0 && ell_w < rw { rc.right - ell_w } else { rc.right };
+        let ox = if needs_ellipsis {
+            rc.left
+        } else if (flags.0 & DT_CENTER.0) != 0 {
             rc.left + (rw - mask.w) / 2
         } else if (flags.0 & DT_RIGHT.0) != 0 {
             rc.right - mask.w
@@ -988,28 +1039,42 @@ impl Buffer {
         } else {
             rc.top
         };
-        let x0 = cx0.max(rc.left).max(ox);
-        let x1 = cx1.min(rc.right).min(ox + mask.w);
-        let y0 = cy0.max(rc.top).max(oy);
-        let y1 = cy1.min(rc.bottom).min(oy + mask.h);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
         let _ = self.px();
         let v = pixel(c);
-        let d_stride = self.w as usize;
-        let m_stride = mask.w as usize;
-        for yy in y0..y1 {
-            let sy = (yy - oy) as usize;
-            let m_row = &mask.a[sy * m_stride..];
-            let dy = yy as usize * d_stride;
-            for xx in x0..x1 {
-                let cov = m_row[(xx - ox) as usize] as u32;
-                if cov > 0 {
-                    let d = unsafe { &mut *self.bits.add(dy + xx as usize) };
-                    Self::blend_pixel(d, v, cov, true);
+        let d_stride = self.cap_w as usize;
+        let alpha_mode = self.alpha_mode;
+        let blit_mask = |bits: *mut u32, m: &TextMask, mx: i32, my: i32, min_x: i32, max_x: i32| {
+            let x0 = cx0.max(min_x).max(mx);
+            let x1 = cx1.min(max_x).min(mx + m.w);
+            let y0 = cy0.max(rc.top).max(my);
+            let y1 = cy1.min(rc.bottom).min(my + m.h);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let m_stride = m.w as usize;
+            for yy in y0..y1 {
+                let sy = (yy - my) as usize;
+                let m_row = &m.a[sy * m_stride..];
+                let dy = yy as usize * d_stride;
+                for xx in x0..x1 {
+                    let cov = m_row[(xx - mx) as usize] as u32;
+                    if cov > 0 {
+                        let d = unsafe { &mut *bits.add(dy + xx as usize) };
+                        Self::blend_pixel(d, v, cov, alpha_mode);
+                    }
                 }
             }
+        };
+        blit_mask(self.bits, &mask, ox, oy, rc.left, text_right);
+        if let Some(em) = ell_mask
+            && text_right < rc.right
+        {
+            let eoy = if (flags.0 & DT_VCENTER.0) != 0 {
+                rc.top + (rh - em.h) / 2
+            } else {
+                rc.top
+            };
+            blit_mask(self.bits, &em, text_right, eoy, text_right, rc.right);
         }
     }
 
@@ -1021,8 +1086,8 @@ impl Buffer {
     }
 
     pub fn measure(&mut self, text: &str, font: HFONT) -> SIZE {
-        if self.alpha_mode
-            && let Some(m) = rasterize_text(font, text, None, false)
+        if (self.alpha_mode || self.clip.is_some())
+            && let Some(m) = rasterize_text(font, text)
         {
             return SIZE { cx: (m.w - 2).max(0), cy: (m.h - 2).max(0) };
         }
