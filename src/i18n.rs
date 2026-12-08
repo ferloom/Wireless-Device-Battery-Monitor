@@ -322,7 +322,7 @@ mod tests {
     fn source_keys() -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut files = vec![PathBuf::from("src/bin/taskbar.rs")];
-        let dirs = ["src", "installer/src", "installer/src/bin"];
+        let dirs = ["src", "src/bin/taskbar", "installer/src", "installer/src/bin"];
         for e in dirs.iter().flat_map(|d| std::fs::read_dir(d).unwrap().flatten()) {
             if e.path().extension().is_some_and(|x| x == "rs") && !e.path().ends_with("i18n.rs") {
                 files.push(e.path());
