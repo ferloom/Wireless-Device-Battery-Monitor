@@ -9,15 +9,17 @@
 //! single source of truth (animations, per-monitor layouts, timers, UAC helpers) and pushes back a
 //! fresh state snapshot.
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -26,7 +28,7 @@ use crate::device::{DeviceKind, DeviceStatus, TemperatureUnit};
 use crate::gui::{self, Buffer, Face, Fonts, Hits, Theme, rect};
 use crate::i18n::{n_, tr, trf};
 use crate::settings::{self, BudsStyle, CardDismiss, CardOpen, DeviceProfile, IconColor};
-use crate::ui::{self, glyph};
+use crate::ui::{self, glyph, rgb};
 
 pub const CLASS: PCWSTR = w!("BatteryHub.Settings");
 const TASKBAR_CLASS: PCWSTR = w!("BatteryHub.Taskbar.Main");
@@ -536,7 +538,9 @@ const ID_RELEASE_BASE: u32 = 610; // + index (0..5)
 struct Win {
     hwnd: HWND,
     theme: Theme,
+    mica: bool,
     s: f32,
+    refresh_hz: u32,
     fonts: Fonts,
     buf: Option<Buffer>,
     hits: Hits,
@@ -545,8 +549,23 @@ struct Win {
     section: Section,
     selected_device: Option<String>,
     selected_profile: usize,
-    scroll: i32,
+    /// Smoothly animated scroll offset (px) and its target.
+    scroll_pos: f32,
+    scroll_target: f32,
     content_h: i32,
+    /// Interactive overlay scrollbar geometry & state.
+    sb_track: RECT,
+    sb_thumb: RECT,
+    sb_hover: bool,
+    sb_expand: f32,
+    sb_drag: Option<(i32, f32)>,
+    /// Smooth micro-animations (sidebar accent pill, page slide-in, per-toggle progress).
+    nav_bar_y: f32,
+    nav_bar_target: f32,
+    page_slide: f32,
+    toggles: HashMap<u32, (f32, f32)>,
+    anim_running: bool,
+    last_frame: Instant,
     snap: Snapshot,
 }
 
@@ -562,7 +581,9 @@ struct LayoutCtx<'a> {
     b: &'a mut Buffer,
     fonts: &'a mut Fonts,
     hits: &'a mut Hits,
+    toggles: &'a mut HashMap<u32, (f32, f32)>,
     theme: Theme,
+    mica: bool,
     s: f32,
     hover: Option<u32>,
     x: i32,
@@ -609,7 +630,16 @@ impl LayoutCtx<'_> {
     fn card_frame(&mut self, h: i32) -> RECT {
         let r = rect(self.x, self.y, self.w, h);
         if self.visible(self.y, h) {
-            self.b.card(r.left as f32, r.top as f32, self.w as f32, h as f32, 6.0 * self.s, self.theme.card, self.theme.stroke);
+            if self.mica {
+                let (fc, fa, sc, sa) = if self.theme.dark {
+                    (rgb(255, 255, 255), 0.055, rgb(255, 255, 255), 0.08)
+                } else {
+                    (rgb(255, 255, 255), 0.72, rgb(0, 0, 0), 0.07)
+                };
+                self.b.card_glass(r.left as f32, r.top as f32, self.w as f32, h as f32, 6.0 * self.s, fc, fa, sc, sa);
+            } else {
+                self.b.card(r.left as f32, r.top as f32, self.w as f32, h as f32, 6.0 * self.s, self.theme.card, self.theme.stroke);
+            }
         }
         self.y += h + self.px(6.0);
         r
@@ -618,6 +648,12 @@ impl LayoutCtx<'_> {
     fn toggle_row(&mut self, id: u32, label: &str, on: bool, enabled: bool) {
         let h = self.px(48.0);
         let r = self.card_frame(h);
+        let target = if on { 1.0 } else { 0.0 };
+        let prog = {
+            let entry = self.toggles.entry(id).or_insert((target, target));
+            entry.1 = target;
+            entry.0
+        };
         if !self.visible(r.top, h) {
             return;
         }
@@ -628,7 +664,7 @@ impl LayoutCtx<'_> {
         let fg = if enabled { self.theme.text } else { self.theme.faint };
         self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: trc.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let hv = if enabled { self.hover_f(id) } else { 0.0 };
-        gui::toggle(self.b, &self.theme, self.s, trc, on, hv, enabled);
+        gui::toggle_animated(self.b, &self.theme, self.s, trc, prog, hv, enabled);
         if enabled {
             self.hit(r, id);
         }
@@ -769,11 +805,15 @@ impl LayoutCtx<'_> {
 }
 
 impl Win {
-    fn new(hwnd: HWND, theme: Theme, s: f32, section: Section, device_key: Option<String>) -> Self {
+    fn new(hwnd: HWND, theme: Theme, mica: bool, s: f32, section: Section, device_key: Option<String>) -> Self {
+        let nav_y = Self::nav_item_center_y(s, section);
+        let refresh_hz = gui::monitor_refresh_hz(hwnd);
         Self {
             hwnd,
             theme,
+            mica,
             s,
+            refresh_hz,
             fonts: Fonts::default(),
             buf: None,
             hits: Hits::default(),
@@ -782,10 +822,27 @@ impl Win {
             section,
             selected_device: device_key,
             selected_profile: 0,
-            scroll: 0,
+            scroll_pos: 0.0,
+            scroll_target: 0.0,
             content_h: 0,
+            sb_track: RECT::default(),
+            sb_thumb: RECT::default(),
+            sb_hover: false,
+            sb_expand: 0.0,
+            sb_drag: None,
+            nav_bar_y: nav_y,
+            nav_bar_target: nav_y,
+            page_slide: 0.0,
+            toggles: HashMap::new(),
+            anim_running: false,
+            last_frame: Instant::now(),
             snap: Snapshot::default(),
         }
+    }
+
+    fn nav_item_center_y(s: f32, section: Section) -> f32 {
+        let idx = Section::ALL.iter().position(|&x| x == section).unwrap_or(0) as f32;
+        (70.0 + idx * (38.0 + 4.0) + 19.0) * s
     }
 
     fn px(&self, v: f32) -> i32 {
@@ -795,6 +852,101 @@ impl Win {
     fn invalidate(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn repaint_now(&self) {
+        unsafe {
+            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+    }
+
+    fn ensure_anim(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            self.last_frame = Instant::now();
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn stop_anim(&mut self) {
+        self.anim_running = false;
+    }
+
+    fn refresh_display_hz(&mut self) {
+        self.refresh_hz = gui::monitor_refresh_hz(self.hwnd);
+    }
+
+    fn step_anim(&mut self) {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+        let mut active = false;
+
+        // Smooth scroll inertia
+        let k_scroll = 1.0 - (-dt * 20.0).exp();
+        if (self.scroll_target - self.scroll_pos).abs() > 0.35 {
+            self.scroll_pos += (self.scroll_target - self.scroll_pos) * k_scroll;
+            active = true;
+        } else {
+            self.scroll_pos = self.scroll_target;
+        }
+
+        // Gliding Win11 sidebar accent bar
+        let k_fast = 1.0 - (-dt * 24.0).exp();
+        if (self.nav_bar_target - self.nav_bar_y).abs() > 0.3 {
+            self.nav_bar_y += (self.nav_bar_target - self.nav_bar_y) * k_fast;
+            active = true;
+        } else {
+            self.nav_bar_y = self.nav_bar_target;
+        }
+
+        // Section entrance slide
+        if self.page_slide.abs() > 0.3 {
+            self.page_slide *= (-dt * 22.0).exp();
+            active = true;
+        } else {
+            self.page_slide = 0.0;
+        }
+
+        // Overlay scrollbar width expand/collapse
+        let sb_target = if self.sb_hover || self.sb_drag.is_some() { 1.0 } else { 0.0 };
+        if (sb_target - self.sb_expand).abs() > 0.01 {
+            self.sb_expand += (sb_target - self.sb_expand) * k_fast;
+            active = true;
+        } else {
+            self.sb_expand = sb_target;
+        }
+
+        // Toggle switch thumbs
+        for (cur, target) in self.toggles.values_mut() {
+            if (*target - *cur).abs() > 0.01 {
+                *cur += (*target - *cur) * k_fast;
+                active = true;
+            } else {
+                *cur = *target;
+            }
+        }
+
+        if !active {
+            self.stop_anim();
+        }
+        self.repaint_now();
+    }
+
+    fn switch_section(&mut self, sec: Section) {
+        if self.section != sec {
+            self.section = sec;
+            self.scroll_pos = 0.0;
+            self.scroll_target = 0.0;
+            self.hover = None;
+            self.sb_drag = None;
+            self.nav_bar_target = Self::nav_item_center_y(self.s, sec);
+            self.page_slide = 14.0 * self.s;
+            self.ensure_anim();
+            self.invalidate();
         }
     }
 
@@ -818,6 +970,7 @@ impl Win {
         } else {
             self.selected_device = self.snap.devices.first().map(|(d, _)| d.key.clone());
         }
+        self.ensure_anim();
         self.invalidate();
     }
 
@@ -830,10 +983,14 @@ impl Win {
         self.snap.devices.first().map(|(d, _)| (0, d))
     }
 
-    fn max_scroll(&self, client_h: i32) -> i32 {
+    fn max_scroll(&self, client_h: i32) -> f32 {
         let header_h = self.px(64.0);
         let view_h = (client_h - header_h - self.px(12.0)).max(1);
-        (self.content_h - view_h).max(0)
+        (self.content_h - view_h).max(0) as f32
+    }
+
+    fn point_in_rect(r: RECT, x: i32, y: i32) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
     }
 
     fn paint(&mut self, hdc: HDC) {
@@ -847,29 +1004,38 @@ impl Win {
         }
         let Some(mut b) = self.buf.take() else { return };
         let t = self.theme;
+        b.set_alpha_mode(self.mica);
+        b.set_clip(None);
         self.hits.clear();
-        b.clear(t.bg);
+        if self.mica {
+            b.clear_transparent();
+        } else {
+            b.clear(t.bg);
+        }
 
         let nav_w = self.px(218.0);
         let header_h = self.px(64.0);
         let pad = self.px(24.0);
         let content_x = nav_w + pad;
-        let content_w = (w - nav_w - 2 * pad - self.px(8.0)).max(self.px(260.0));
+        let content_w = (w - nav_w - 2 * pad - self.px(12.0)).max(self.px(260.0));
         let view_top = header_h;
         let view_bottom = h - self.px(10.0);
 
-        // Clamp scroll before drawing
         let max_sc = self.max_scroll(h);
-        self.scroll = self.scroll.clamp(0, max_sc);
+        self.scroll_target = self.scroll_target.clamp(0.0, max_sc);
+        self.scroll_pos = self.scroll_pos.clamp(0.0, max_sc);
 
-        // Paint scrollable page content first (painter's algorithm: header covers top overhang cleanly).
-        let start_y = view_top - self.scroll;
+        // Clip scrolled content cleanly so transparent Mica header & bottom edge stay untouched.
+        b.set_clip(Some(RECT { left: nav_w, top: view_top, right: w, bottom: view_bottom }));
+        let start_y = view_top - self.scroll_pos.round() as i32 + self.page_slide.round() as i32;
         let end_y = {
             let mut ctx = LayoutCtx {
                 b: &mut b,
                 fonts: &mut self.fonts,
                 hits: &mut self.hits,
+                toggles: &mut self.toggles,
                 theme: t,
+                mica: self.mica,
                 s: self.s,
                 hover: self.hover,
                 x: content_x,
@@ -888,31 +1054,55 @@ impl Win {
             }
             ctx.y + self.px(16.0)
         };
+        b.set_clip(None);
         self.content_h = (end_y - start_y).max(0);
         let max_sc = self.max_scroll(h);
-        if self.scroll > max_sc {
-            self.scroll = max_sc;
+        if self.scroll_target > max_sc {
+            self.scroll_target = max_sc;
+        }
+        if self.scroll_pos > max_sc {
+            self.scroll_pos = max_sc;
+        }
+        // Kick animation timer if any toggle target changed from its displayed value.
+        if self.toggles.values().any(|(cur, tar)| (*tar - *cur).abs() > 0.01) {
+            self.ensure_anim();
         }
 
-        // Paint fixed header band & bottom edge band over any scrolled overflow
-        b.fill(nav_w, 0, w - nav_w, view_top, t.bg);
-        b.fill(nav_w, view_bottom, w - nav_w, h - view_bottom, t.bg);
+        // Fixed header title over seamless Mica backdrop
         let tf = self.fonts.get(self.px(22.0), 600, Face::Display);
         b.text(&self.section.label(), tf, t.text, rect(content_x, self.px(18.0), content_w, self.px(34.0)), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        // Scrollbar thumb when needed
-        if max_sc > 0 {
+        // Interactive Windows 11 overlay scrollbar
+        if max_sc > 0.5 {
             let track_h = (view_bottom - view_top).max(1) as f32;
-            let thumb_h = (track_h * track_h / self.content_h.max(1) as f32).clamp(28.0 * self.s, track_h);
-            let frac = self.scroll as f32 / max_sc as f32;
+            let thumb_h = (track_h * track_h / self.content_h.max(1) as f32).clamp(32.0 * self.s, track_h);
+            let frac = (self.scroll_pos / max_sc).clamp(0.0, 1.0);
             let ty = view_top as f32 + frac * (track_h - thumb_h);
-            let tw = 4.0 * self.s;
-            b.rrect(w as f32 - 8.0 * self.s - tw, ty, tw, thumb_h, tw / 2.0, t.faint, 0.55);
+            let tw = (4.0 + 4.0 * self.sb_expand) * self.s;
+            let margin_r = 6.0 * self.s;
+            let tx = w as f32 - margin_r - tw;
+            let hit_w = self.px(18.0);
+            self.sb_track = RECT { left: w - hit_w, top: view_top, right: w, bottom: view_bottom };
+            self.sb_thumb = RECT { left: w - hit_w, top: ty.floor() as i32, right: w, bottom: (ty + thumb_h).ceil() as i32 };
+            if self.sb_expand > 0.05 {
+                let track_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+                b.rrect(tx - 1.0 * self.s, view_top as f32, tw + 2.0 * self.s, track_h, (tw + 2.0 * self.s) / 2.0, track_col, 0.05 * self.sb_expand);
+            }
+            let thumb_alpha = 0.45 + 0.30 * self.sb_expand;
+            b.rrect(tx, ty, tw, thumb_h, tw / 2.0, t.dim, thumb_alpha);
+        } else {
+            self.sb_track = RECT::default();
+            self.sb_thumb = RECT::default();
         }
 
-        // Left sidebar
-        b.fill(0, 0, nav_w, h, t.bg);
-        b.fill(nav_w - 1, 0, 1, h, t.stroke);
+        // Left sidebar (translucent Mica glass when enabled)
+        if self.mica {
+            let div_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+            b.fill_alpha(nav_w - 1, 0, 1, h, div_col, 0.08);
+        } else {
+            b.fill(0, 0, nav_w, h, t.bg);
+            b.fill(nav_w - 1, 0, 1, h, t.stroke);
+        }
         let brand_f = self.fonts.get(self.px(16.0), 600, Face::Display);
         b.text("BatteryHub", brand_f, t.text, rect(self.px(18.0), self.px(18.0), nav_w - self.px(36.0), self.px(24.0)), DT_LEFT | DT_SINGLELINE);
         let ver_f = self.fonts.get(self.px(11.0), 400, Face::Text);
@@ -924,10 +1114,13 @@ impl Win {
             let id = ID_NAV_BASE + i as u32;
             let nr = rect(self.px(10.0), ny, nav_w - self.px(20.0), nh);
             let hv = if self.hover == Some(id) { 1.0 } else { 0.0 };
-            gui::nav_item(&mut b, &mut self.fonts, &t, self.s, nr, sec.icon(), &sec.label(), self.section == sec, hv);
+            gui::nav_item(&mut b, &mut self.fonts, &t, self.s, nr, sec.icon(), &sec.label(), self.section == sec, hv, false);
             self.hits.add(nr, id);
             ny += nh + self.px(4.0);
         }
+        // Gliding Win11 active accent pill
+        let bar_h = 16.0 * self.s;
+        b.rrect(self.px(10.0) as f32 + 1.0 * self.s, self.nav_bar_y - bar_h / 2.0, 3.0 * self.s, bar_h, 1.5 * self.s, t.accent, 1.0);
 
         b.blit(hdc);
         self.buf = Some(b);
@@ -960,12 +1153,7 @@ impl Win {
         match id {
             id if (ID_NAV_BASE..ID_NAV_BASE + Section::ALL.len() as u32).contains(&id) => {
                 let sec = Section::ALL[(id - ID_NAV_BASE) as usize];
-                if self.section != sec {
-                    self.section = sec;
-                    self.scroll = 0;
-                    self.hover = None;
-                    self.invalidate();
-                }
+                self.switch_section(sec);
             }
             // Widget
             ID_SHOW_EMPTY => self.send_cmd("toggle:show_empty"),
@@ -1727,7 +1915,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SIZE => {
-                with(|w| w.invalidate());
+                with(|w| w.repaint_now());
+                LRESULT(0)
+            }
+            WM_MOVE | WM_DISPLAYCHANGE => {
+                with(|w| w.refresh_display_hz());
                 LRESULT(0)
             }
             WM_DPICHANGED => {
@@ -1736,8 +1928,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 with(|w| {
                     w.s = dpi.max(96) as f32 / 96.0;
+                    w.nav_bar_target = Win::nav_item_center_y(w.s, w.section);
+                    w.nav_bar_y = w.nav_bar_target;
                     w.fonts.clear();
-                    w.invalidate();
+                    w.refresh_display_hz();
+                    w.repaint_now();
                 });
                 LRESULT(0)
             }
@@ -1746,8 +1941,36 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let t = Theme::current();
                     if t.dark != w.theme.dark {
                         w.theme = t;
-                        gui::style_frame(hwnd, &w.theme);
+                        w.mica = gui::enable_mica(hwnd, &w.theme);
                         w.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                with(|w| {
+                    if Win::point_in_rect(w.sb_thumb, x, y) {
+                        w.sb_drag = Some((y, w.scroll_pos));
+                        w.scroll_target = w.scroll_pos;
+                        SetCapture(hwnd);
+                        w.ensure_anim();
+                        w.invalidate();
+                    } else if Win::point_in_rect(w.sb_track, x, y) {
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let max_sc = w.max_scroll(rc.bottom);
+                        let track_h = (w.sb_track.bottom - w.sb_track.top).max(1) as f32;
+                        let thumb_h = (w.sb_thumb.bottom - w.sb_thumb.top).max(1) as f32;
+                        let travel = (track_h - thumb_h).max(1.0);
+                        let frac = ((y - w.sb_track.top) as f32 - thumb_h * 0.5) / travel;
+                        w.scroll_target = (frac.clamp(0.0, 1.0) * max_sc).clamp(0.0, max_sc);
+                        w.sb_drag = Some((y, w.scroll_target));
+                        w.scroll_pos = w.scroll_target;
+                        SetCapture(hwnd);
+                        w.ensure_anim();
+                        w.repaint_now();
                     }
                 });
                 LRESULT(0)
@@ -1761,7 +1984,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = TrackMouseEvent(&mut tme);
                         w.tracking = true;
                     }
-                    let next = w.hits.at(x, y);
+                    if let Some((start_y, start_scroll)) = w.sb_drag {
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let max_sc = w.max_scroll(rc.bottom);
+                        let track_h = (w.sb_track.bottom - w.sb_track.top).max(1) as f32;
+                        let thumb_h = (w.sb_thumb.bottom - w.sb_thumb.top).max(1) as f32;
+                        let travel = (track_h - thumb_h).max(1.0);
+                        let next = (start_scroll + (y - start_y) as f32 * (max_sc / travel)).clamp(0.0, max_sc);
+                        w.scroll_pos = next;
+                        w.scroll_target = next;
+                        w.repaint_now();
+                        return;
+                    }
+                    let over_sb = Win::point_in_rect(w.sb_track, x, y);
+                    if over_sb != w.sb_hover {
+                        w.sb_hover = over_sb;
+                        w.ensure_anim();
+                    }
+                    let next = if over_sb { None } else { w.hits.at(x, y) };
                     if next != w.hover {
                         w.hover = next;
                         w.invalidate();
@@ -1772,34 +2013,58 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0x02A3 /* WM_MOUSELEAVE */ => {
                 with(|w| {
                     w.tracking = false;
-                    if w.hover.take().is_some() {
+                    let mut changed = w.hover.take().is_some();
+                    if w.sb_hover {
+                        w.sb_hover = false;
+                        w.ensure_anim();
+                        changed = true;
+                    }
+                    if changed {
                         w.invalidate();
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                let delta = ((wp.0 >> 16) as i16) as i32;
+                let delta = ((wp.0 >> 16) as i16) as f32;
                 with(|w| {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let step = w.px(48.0);
                     let max_sc = w.max_scroll(rc.bottom);
-                    let next = (w.scroll - delta * step / 120).clamp(0, max_sc);
-                    if next != w.scroll {
-                        w.scroll = next;
-                        w.invalidate();
+                    let step = 76.0 * w.s;
+                    let next = (w.scroll_target - (delta / 120.0) * step).clamp(0.0, max_sc);
+                    if (next - w.scroll_target).abs() > 0.1 {
+                        w.scroll_target = next;
+                        w.ensure_anim();
                     }
                 });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let was_drag = with(|w| w.sb_drag.take().is_some()).unwrap_or(false);
+                if was_drag {
+                    let _ = ReleaseCapture();
+                    with(|w| {
+                        w.ensure_anim();
+                        w.invalidate();
+                    });
+                    return LRESULT(0);
+                }
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
                 let hit = with(|w| w.hits.at(x, y)).flatten();
                 if let Some(id) = hit {
                     with(|w| w.on_click(id));
                 }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with(|w| {
+                    if w.sb_drag.take().is_some() {
+                        w.ensure_anim();
+                        w.invalidate();
+                    }
+                });
                 LRESULT(0)
             }
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
@@ -1816,8 +2081,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let raw = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
                     let (sec, dev) = raw.split_once('\t').unwrap_or((raw.as_str(), ""));
                     with(|w| {
-                        w.section = Section::from_slug(sec);
-                        w.scroll = 0;
+                        w.switch_section(Section::from_slug(sec));
                         if !dev.is_empty() {
                             w.selected_device = Some(dev.to_string());
                         }
@@ -1828,6 +2092,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(1)
             }
             WM_DESTROY => {
+                with(|w| w.stop_anim());
                 WIN.with(|w| *w.borrow_mut() = None);
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -1884,17 +2149,37 @@ pub fn run_standalone(args: &[String]) {
             return;
         };
         let theme = Theme::current();
-        gui::style_frame(hwnd, &theme);
+        let mica = gui::enable_mica(hwnd, &theme);
         let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        WIN.with(|cell| *cell.borrow_mut() = Some(Win::new(hwnd, theme, s, section, device_key)));
+        WIN.with(|cell| *cell.borrow_mut() = Some(Win::new(hwnd, theme, mica, s, section, device_key)));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        loop {
+            let animating = with(|w| w.anim_running).unwrap_or(false);
+            if animating {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = DwmFlush();
+                with(|w| {
+                    if w.anim_running {
+                        w.step_anim();
+                    }
+                });
+            } else {
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 }

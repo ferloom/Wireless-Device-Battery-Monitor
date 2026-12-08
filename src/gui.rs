@@ -6,8 +6,9 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
-use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::core::HSTRING;
 
 use crate::ui::{rgb, split};
@@ -232,8 +233,74 @@ impl Drop for Fonts {
 
 // ---- back buffer -------------------------------------------------------------------------------
 
+struct TextScratch {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl TextScratch {
+    fn new(w: i32, h: i32) -> Option<Self> {
+        let (w, h) = (w.max(64), h.max(32));
+        let pixel_len = (w as usize).checked_mul(h as usize)?;
+        let byte_len = pixel_len.checked_mul(size_of::<u32>())?;
+        let image_size = u32::try_from(byte_len).ok()?;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: image_size,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            if old.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, rgb(255, 255, 255));
+            Some(Self { dc, bmp, old, bits: bits.cast::<u32>(), w, h })
+        }
+    }
+}
+
+impl Drop for TextScratch {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 /// A 32-bit bitmap selected into a memory DC: shapes are written straight into its pixels, text
-/// is drawn with GDI. Opaque (the window shows it with BitBlt).
+/// is drawn with GDI. Opaque (the window shows it with BitBlt), or premultiplied ARGB in alpha mode.
 ///
 /// ```compile_fail,E0616
 /// use batteryhub::gui::Buffer;
@@ -248,6 +315,9 @@ pub struct Buffer {
     pixel_len: usize,
     w: i32,
     h: i32,
+    alpha_mode: bool,
+    clip: Option<RECT>,
+    scratch: Option<TextScratch>,
 }
 
 impl Buffer {
@@ -296,8 +366,23 @@ impl Buffer {
             SetBkMode(dc, TRANSPARENT);
             let bits = bits.cast::<u32>();
             bits.write_bytes(0, pixel_len);
-            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h })
+            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h, alpha_mode: false, clip: None, scratch: None })
         }
+    }
+
+    /// Enables premultiplied ARGB compositing for DWM Mica / translucent windows.
+    pub fn set_alpha_mode(&mut self, on: bool) {
+        self.alpha_mode = on;
+    }
+
+    /// Restricts subsequent pixel & text draws to `clip` (None removes clipping).
+    pub fn set_clip(&mut self, clip: Option<RECT>) {
+        self.clip = clip;
+    }
+
+    /// Clears the entire buffer to transparent (`0x0000_0000`) so DWM Mica shows through.
+    pub fn clear_transparent(&mut self) {
+        self.px().fill(0);
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -361,19 +446,56 @@ impl Buffer {
 
     // -- shapes (coordinates in px) --
 
+    #[inline(always)]
+    fn clip_bounds(&self) -> (i32, i32, i32, i32) {
+        match self.clip {
+            Some(r) => (r.left.max(0), r.top.max(0), r.right.min(self.w), r.bottom.min(self.h)),
+            None => (0, 0, self.w, self.h),
+        }
+    }
+
+    #[inline(always)]
+    fn blend_pixel(d: &mut u32, c: u32, ai: u32, alpha_mode: bool) {
+        if ai == 0 {
+            return;
+        }
+        if ai >= 255 {
+            *d = 0xFF00_0000 | (c & 0x00FF_FFFF);
+            return;
+        }
+        let inv = 255 - ai;
+        let dst = *d;
+        let sr = (c >> 16) & 0xFF;
+        let sg = (c >> 8) & 0xFF;
+        let sb = c & 0xFF;
+        let dr = (dst >> 16) & 0xFF;
+        let dg = (dst >> 8) & 0xFF;
+        let db = dst & 0xFF;
+        if alpha_mode {
+            let da = (dst >> 24) & 0xFF;
+            let oa = (ai + ((da * inv + 127) / 255)).min(255);
+            let or = (((sr * ai + 127) / 255) + ((dr * inv + 127) / 255)).min(255);
+            let og = (((sg * ai + 127) / 255) + ((dg * inv + 127) / 255)).min(255);
+            let ob = (((sb * ai + 127) / 255) + ((db * inv + 127) / 255)).min(255);
+            *d = oa << 24 | or << 16 | og << 8 | ob;
+        } else {
+            let or = (sr * ai + dr * inv + 127) / 255;
+            let og = (sg * ai + dg * inv + 127) / 255;
+            let ob = (sb * ai + db * inv + 127) / 255;
+            *d = 0xFF00_0000 | or << 16 | og << 8 | ob;
+        }
+    }
+
+    #[inline(always)]
     fn put(&mut self, x: i32, y: i32, c: u32, a: f32) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || a <= 0.0 {
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        if x < cx0 || y < cy0 || x >= cx1 || y >= cy1 || a <= 0.0 {
             return;
         }
         let i = (y * self.w + x) as usize;
         let d = unsafe { &mut *self.bits.add(i) };
-        if a >= 1.0 {
-            *d = c;
-            return;
-        }
-        let ai = (a * 256.0) as u32;
-        let ch = |sh: u32| ((((c >> sh) & 0xFF) * ai + ((*d >> sh) & 0xFF) * (256 - ai)) >> 8) & 0xFF;
-        *d = 0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0);
+        let ai = (a.min(1.0) * 255.0 + 0.5) as u32;
+        Self::blend_pixel(d, c, ai, self.alpha_mode);
     }
 
     pub fn clear(&mut self, c: COLORREF) {
@@ -383,9 +505,10 @@ impl Buffer {
 
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: COLORREF) {
         let v = pixel(c);
-        let (x0, x1) = (x.max(0), (x + w).min(self.w));
-        let (y0, y1) = (y.max(0), (y + h).min(self.h));
-        if x0 >= x1 {
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        let (x0, x1) = (x.max(cx0), (x + w).min(cx1));
+        let (y0, y1) = (y.max(cy0), (y + h).min(cy1));
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
         let stride = self.w as usize;
@@ -395,25 +518,170 @@ impl Buffer {
         }
     }
 
+    /// Translucent axis-aligned fill (premultiplied when `alpha_mode` is enabled).
+    pub fn fill_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: COLORREF, alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
+        if alpha >= 1.0 {
+            self.fill(x, y, w, h, c);
+            return;
+        }
+        let v = pixel(c);
+        let ai = (alpha * 255.0 + 0.5) as u32;
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        let (x0, x1) = (x.max(cx0), (x + w).min(cx1));
+        let (y0, y1) = (y.max(cy0), (y + h).min(cy1));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = self.w as usize;
+        let alpha_mode = self.alpha_mode;
+        let px = self.px();
+        for yy in y0..y1 {
+            let row = &mut px[yy as usize * stride + x0 as usize..yy as usize * stride + x1 as usize];
+            for d in row {
+                Self::blend_pixel(d, v, ai, alpha_mode);
+            }
+        }
+    }
+
     /// Filled rounded rectangle with anti-aliased corners, at opacity `alpha` (0..1).
+    /// Interior horizontal spans use fast slice fills; SDF `sqrt` runs only on the four corner boxes.
     #[allow(clippy::too_many_arguments)]
     pub fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: COLORREF, alpha: f32) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
         let v = pixel(c);
         let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        let x0 = (x.floor() as i32).max(cx0);
+        let x1 = ((x + w).ceil() as i32).min(cx1);
+        let y0 = (y.floor() as i32).max(cy0);
+        let y1 = ((y + h).ceil() as i32).min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let _ = self.px();
-        let (x0, x1) = (x.floor() as i32, (x + w).ceil() as i32);
-        let (y0, y1) = (y.floor() as i32, (y + h).ceil() as i32);
-        for yy in y0.max(0)..y1.min(self.h) {
-            let cy = yy as f32 + 0.5;
-            for xx in x0.max(0)..x1.min(self.w) {
-                let cx = xx as f32 + 0.5;
-                // Distance outside the shape (negative inside), rounded box SDF.
-                let qx = (cx - (x + w / 2.0)).abs() - (w / 2.0 - r);
-                let qy = (cy - (y + h / 2.0)).abs() - (h / 2.0 - r);
-                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-                let cov = (0.5 - outside).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.put(xx, yy, v, cov * alpha);
+        let stride = self.w as usize;
+        let alpha_mode = self.alpha_mode;
+        let full_ai = (alpha.min(1.0) * 255.0 + 0.5) as u32;
+        // Safe interior bounds where coverage is guaranteed 1.0 (no edge or corner anti-aliasing needed).
+        let sx0 = (x + 0.5).ceil() as i32;
+        let sx1 = (x + w - 0.5).floor() as i32;
+        let ix0 = (x + r + 0.5).ceil() as i32;
+        let ix1 = (x + w - r - 0.5).floor() as i32;
+        let iy0 = (y + r + 0.5).ceil() as i32;
+        let iy1 = (y + h - r - 0.5).floor() as i32;
+        let mx = x + w * 0.5;
+        let my = y + h * 0.5;
+        let hw = w * 0.5 - r;
+        let hh = h * 0.5 - r;
+
+        let fill_span = |bits: *mut u32, yy: i32, from: i32, to: i32| {
+            let a = from.max(x0);
+            let b = to.min(x1);
+            if a >= b {
+                return;
+            }
+            let row = unsafe { std::slice::from_raw_parts_mut(bits.add(yy as usize * stride + a as usize), (b - a) as usize) };
+            if full_ai >= 255 {
+                row.fill(v);
+            } else {
+                for d in row {
+                    Self::blend_pixel(d, v, full_ai, alpha_mode);
+                }
+            }
+        };
+
+        let sdf_pixel = |bits: *mut u32, xx: i32, yy: i32| {
+            let qx = (xx as f32 + 0.5 - mx).abs() - hw;
+            let qy = (yy as f32 + 0.5 - my).abs() - hh;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - outside).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let ai = (cov * alpha.min(1.0) * 255.0 + 0.5) as u32;
+                let d = unsafe { &mut *bits.add(yy as usize * stride + xx as usize) };
+                Self::blend_pixel(d, v, ai, alpha_mode);
+            }
+        };
+
+        for yy in y0..y1 {
+            if yy >= iy0 && yy < iy1 && sx0 < sx1 {
+                for xx in x0..sx0.min(x1) {
+                    sdf_pixel(self.bits, xx, yy);
+                }
+                fill_span(self.bits, yy, sx0, sx1);
+                for xx in sx1.max(x0)..x1 {
+                    sdf_pixel(self.bits, xx, yy);
+                }
+            } else if ix0 < ix1 && (yy as f32 + 0.5) >= y + 0.5 && (yy as f32 + 0.5) <= y + h - 0.5 {
+                for xx in x0..ix0.min(x1) {
+                    sdf_pixel(self.bits, xx, yy);
+                }
+                fill_span(self.bits, yy, ix0, ix1);
+                for xx in ix1.max(x0)..x1 {
+                    sdf_pixel(self.bits, xx, yy);
+                }
+            } else {
+                for xx in x0..x1 {
+                    sdf_pixel(self.bits, xx, yy);
+                }
+            }
+        }
+    }
+
+    /// 1 px anti-aliased rounded outline (used for translucent Mica cards without double-filling).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rrect_stroke(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: COLORREF, alpha: f32) {
+        if w <= 1.0 || h <= 1.0 || alpha <= 0.0 {
+            return;
+        }
+        let v = pixel(c);
+        let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        let x0 = (x.floor() as i32).max(cx0);
+        let x1 = ((x + w).ceil() as i32).min(cx1);
+        let y0 = (y.floor() as i32).max(cy0);
+        let y1 = ((y + h).ceil() as i32).min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let _ = self.px();
+        let stride = self.w as usize;
+        let alpha_mode = self.alpha_mode;
+        let mx = x + w * 0.5;
+        let my = y + h * 0.5;
+        let hw = w * 0.5 - r;
+        let hh = h * 0.5 - r;
+        let ix0 = (x + 2.0).ceil() as i32;
+        let ix1 = (x + w - 2.0).floor() as i32;
+        let iy0 = (y + r + 1.5).ceil() as i32;
+        let iy1 = (y + h - r - 1.5).floor() as i32;
+        let draw_pt = |xx: i32, yy: i32| {
+            let qx = (xx as f32 + 0.5 - mx).abs() - hw;
+            let qy = (yy as f32 + 0.5 - my).abs() - hh;
+            let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+            // Ring covering sd in [-1.0, 0.0]
+            let cov = ((0.5 - sd).clamp(0.0, 1.0) - (-0.5 - sd).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let ai = (cov * alpha.min(1.0) * 255.0 + 0.5) as u32;
+                let d = unsafe { &mut *self.bits.add(yy as usize * stride + xx as usize) };
+                Self::blend_pixel(d, v, ai, alpha_mode);
+            }
+        };
+        for yy in y0..y1 {
+            if yy >= iy0 && yy < iy1 && ix0 < ix1 {
+                for xx in x0..ix0.min(x1) {
+                    draw_pt(xx, yy);
+                }
+                for xx in ix1.max(x0)..x1 {
+                    draw_pt(xx, yy);
+                }
+            } else {
+                for xx in x0..x1 {
+                    draw_pt(xx, yy);
                 }
             }
         }
@@ -424,6 +692,13 @@ impl Buffer {
     pub fn card(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: COLORREF, stroke: COLORREF) {
         self.rrect(x, y, w, h, r, stroke, 1.0);
         self.rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, (r - 1.0).max(0.0), fill, 1.0);
+    }
+
+    /// Translucent Windows 11 card over Mica glass (avoids opaque border bleeding behind fill).
+    #[allow(clippy::too_many_arguments)]
+    pub fn card_glass(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: COLORREF, fill_a: f32, stroke: COLORREF, stroke_a: f32) {
+        self.rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, (r - 0.5).max(0.0), fill, fill_a);
+        self.rrect_stroke(x, y, w, h, r, stroke, stroke_a);
     }
 
     /// Anti-aliased ring of thickness `t` around (cx, cy): the arc runs clockwise from the top over
@@ -521,14 +796,70 @@ impl Buffer {
     // -- text --
 
     /// Draws `text` into `rc` (px) with GDI's DrawTextW and the given flags.
+    /// In `alpha_mode`, renders via an alpha-preserving coverage scratch DIB so DWM Mica stays crisp.
     pub fn text(&mut self, text: &str, font: HFONT, c: COLORREF, rc: RECT, flags: DRAW_TEXT_FORMAT) {
-        let mut w: Vec<u16> = text.encode_utf16().collect();
-        let mut rc = rc;
+        let rw = rc.right - rc.left;
+        let rh = rc.bottom - rc.top;
+        if rw <= 0 || rh <= 0 {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        if rc.right <= cx0 || rc.left >= cx1 || rc.bottom <= cy0 || rc.top >= cy1 {
+            return;
+        }
+        if !self.alpha_mode {
+            let mut w: Vec<u16> = text.encode_utf16().collect();
+            let mut rc = rc;
+            unsafe {
+                let old = SelectObject(self.dc, HGDIOBJ(font.0));
+                SetTextColor(self.dc, c);
+                DrawTextW(self.dc, &mut w, &mut rc, flags | DT_NOPREFIX);
+                SelectObject(self.dc, old);
+            }
+            return;
+        }
+        if self.scratch.as_ref().is_none_or(|s| s.w < rw || s.h < rh) {
+            let nw = (self.scratch.as_ref().map_or(rw, |s| s.w.max(rw)).max(64) as u32).next_power_of_two().min(2048) as i32;
+            let nh = (self.scratch.as_ref().map_or(rh, |s| s.h.max(rh)).max(32) as u32).next_power_of_two().min(512) as i32;
+            self.scratch = TextScratch::new(nw.max(rw), nh.max(rh));
+        }
+        let Some(sc) = self.scratch.as_mut() else { return };
+        let s_stride = sc.w as usize;
         unsafe {
-            let old = SelectObject(self.dc, HGDIOBJ(font.0));
-            SetTextColor(self.dc, c);
-            DrawTextW(self.dc, &mut w, &mut rc, flags | DT_NOPREFIX);
-            SelectObject(self.dc, old);
+            let _ = GdiFlush();
+            for sy in 0..rh as usize {
+                std::slice::from_raw_parts_mut(sc.bits.add(sy * s_stride), rw as usize).fill(0);
+            }
+            let mut w: Vec<u16> = text.encode_utf16().collect();
+            let mut local = RECT { left: 0, top: 0, right: rw, bottom: rh };
+            let old = SelectObject(sc.dc, HGDIOBJ(font.0));
+            DrawTextW(sc.dc, &mut w, &mut local, flags | DT_NOPREFIX);
+            SelectObject(sc.dc, old);
+            let _ = GdiFlush();
+            let v = pixel(c);
+            let d_stride = self.w as usize;
+            let sy_start = (cy0 - rc.top).max(0);
+            let sy_end = (cy1 - rc.top).min(rh);
+            let sx_start = (cx0 - rc.left).max(0);
+            let sx_end = (cx1 - rc.left).min(rw);
+            for sy in sy_start..sy_end {
+                let s_row = std::slice::from_raw_parts(sc.bits.add(sy as usize * s_stride), rw as usize);
+                let dy = (rc.top + sy) as usize * d_stride;
+                for sx in sx_start..sx_end {
+                    let p = s_row[sx as usize];
+                    if (p & 0x00FF_FFFF) == 0 {
+                        continue;
+                    }
+                    let r = (p >> 16) & 0xFF;
+                    let g = (p >> 8) & 0xFF;
+                    let b = p & 0xFF;
+                    let cov = ((r * 77 + g * 150 + b * 29 + 128) >> 8).min(255);
+                    if cov > 0 {
+                        let d = &mut *self.bits.add(dy + (rc.left + sx) as usize);
+                        Self::blend_pixel(d, v, cov, true);
+                    }
+                }
+            }
         }
     }
 
@@ -608,6 +939,47 @@ pub fn style_frame(hwnd: HWND, t: &Theme) {
     }
 }
 
+/// Enables real Windows 11 Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW`) and
+/// extends the DWM glass frame across the entire client area. Falls back to `style_frame` and
+/// returns `false` on Windows 10 or systems without Mica support.
+pub fn enable_mica(hwnd: HWND, t: &Theme) -> bool {
+    unsafe {
+        let dark: i32 = t.dark as i32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(20), &dark as *const i32 as *const c_void, 4);
+        let round: i32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(33), &round as *const i32 as *const c_void, 4);
+        let backdrop: i32 = 2; // DWMSBT_MAINWINDOW (Mica)
+        if DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(38), &backdrop as *const i32 as *const c_void, 4).is_ok() {
+            let default_caption: u32 = 0xFFFF_FFFF; // DWMWA_COLOR_DEFAULT (transparent Mica title bar)
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), &default_caption as *const u32 as *const c_void, 4);
+            let margins = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            return true;
+        }
+    }
+    style_frame(hwnd, t);
+    false
+}
+
+/// Current monitor's display refresh rate in Hz (e.g. 60, 120, 144, 165, 240) for smooth animations.
+pub fn monitor_refresh_hz(hwnd: HWND) -> u32 {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(mon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(windows::core::PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+                && dm.dmDisplayFrequency >= 30
+                && dm.dmDisplayFrequency <= 480
+            {
+                return dm.dmDisplayFrequency;
+            }
+        }
+    }
+    60
+}
+
 /// Drawn button: rounded, accent (primary) or neutral, with a hover tint.
 #[allow(clippy::too_many_arguments)]
 pub fn button(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label: &str, primary: bool, hover: f32, enabled: bool) {
@@ -620,6 +992,10 @@ pub fn button(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, lab
     let (fill, fg) = if enabled { (fill, fg) } else { (mix(t.button, t.bg, 0.5), t.faint) };
     if primary && enabled {
         b.rrect(x, y, w, h, 4.0 * s, fill, 1.0);
+    } else if b.alpha_mode {
+        let (fa, sa) = if t.dark { (0.09 + 0.05 * hover, 0.14) } else { (0.72 + 0.12 * hover, 0.10) };
+        let s_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+        b.card_glass(x, y, w, h, 4.0 * s, rgb(255, 255, 255), if enabled { fa } else { fa * 0.5 }, s_col, sa);
     } else {
         b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
     }
@@ -630,32 +1006,38 @@ pub fn button(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, lab
 /// Windows 11 pill toggle switch drawn centred inside `r`.
 #[allow(clippy::too_many_arguments)]
 pub fn toggle(b: &mut Buffer, t: &Theme, s: f32, r: RECT, on: bool, hover: f32, enabled: bool) {
+    toggle_animated(b, t, s, r, if on { 1.0 } else { 0.0 }, hover, enabled);
+}
+
+/// Windows 11 pill toggle switch with smooth thumb & colour interpolation (`progress` in 0.0..=1.0).
+#[allow(clippy::too_many_arguments)]
+pub fn toggle_animated(b: &mut Buffer, t: &Theme, s: f32, r: RECT, progress: f32, hover: f32, enabled: bool) {
+    let p = progress.clamp(0.0, 1.0);
     let tw = 40.0 * s;
     let th = 20.0 * s;
     let x = r.left as f32 + ((r.right - r.left) as f32 - tw) / 2.0;
     let y = r.top as f32 + ((r.bottom - r.top) as f32 - th) / 2.0;
     let rad = th / 2.0;
-    if on {
-        let fill = if !enabled {
-            mix(t.track, t.bg, 0.3)
-        } else if t.dark {
-            mix(t.accent, rgb(255, 255, 255), 0.12 * hover)
-        } else {
-            mix(t.accent, rgb(0, 0, 0), 0.12 * hover)
-        };
-        b.rrect(x, y, tw, th, rad, fill, 1.0);
-        let kr = (6.0 + 0.6 * hover) * s;
-        let thumb = if enabled { t.on_accent } else { t.faint };
-        b.circle(x + tw - rad, y + rad, kr, thumb, 1.0);
+    let on_fill = if !enabled {
+        mix(t.track, t.bg, 0.3)
+    } else if t.dark {
+        mix(t.accent, rgb(255, 255, 255), 0.12 * hover)
     } else {
-        let border = if !enabled { t.stroke } else { mix(t.dim, t.text, 0.35 * hover) };
-        let fill = if !enabled { t.bg } else { mix(t.card, t.card_hover, hover) };
-        b.rrect(x, y, tw, th, rad, border, 1.0);
-        b.rrect(x + 1.0, y + 1.0, tw - 2.0, th - 2.0, (rad - 1.0).max(0.0), fill, 1.0);
-        let kr = (5.5 + 0.6 * hover) * s;
-        let thumb = if enabled { border } else { t.faint };
-        b.circle(x + rad, y + rad, kr, thumb, 1.0);
+        mix(t.accent, rgb(0, 0, 0), 0.12 * hover)
+    };
+    let off_border = if !enabled { t.stroke } else { mix(t.dim, t.text, 0.35 * hover) };
+    let off_fill = if !enabled { t.bg } else { mix(t.card, t.card_hover, hover) };
+    if p < 1.0 {
+        b.rrect(x, y, tw, th, rad, off_border, 1.0 - p);
+        b.rrect(x + 1.0, y + 1.0, tw - 2.0, th - 2.0, (rad - 1.0).max(0.0), off_fill, (1.0 - p) * if b.alpha_mode { 0.72 } else { 1.0 });
     }
+    if p > 0.0 {
+        b.rrect(x, y, tw, th, rad, on_fill, p);
+    }
+    let thumb_x = x + rad + p * (tw - 2.0 * rad);
+    let kr = (5.5 + 0.5 * p + 0.6 * hover) * s;
+    let thumb = if !enabled { t.faint } else { mix(off_border, t.on_accent, p) };
+    b.circle(thumb_x, y + rad, kr, thumb, 1.0);
 }
 
 /// Windows 11 dropdown button: rounded box, left-aligned current choice and right-aligned chevron.
@@ -664,7 +1046,13 @@ pub fn dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, l
     let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
     let fill = if enabled { mix(t.button, t.button_hover, hover) } else { mix(t.button, t.bg, 0.5) };
     let fg = if enabled { t.text } else { t.faint };
-    b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+    if b.alpha_mode {
+        let (fa, sa) = if t.dark { (0.09 + 0.05 * hover, 0.14) } else { (0.72 + 0.12 * hover, 0.10) };
+        let s_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+        b.card_glass(x, y, w, h, 4.0 * s, rgb(255, 255, 255), if enabled { fa } else { fa * 0.5 }, s_col, sa);
+    } else {
+        b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+    }
     let pad = (10.0 * s).round() as i32;
     let chev_w = (22.0 * s).round() as i32;
     let f = fonts.get((13.0 * s).round() as i32, 400, Face::Text);
@@ -686,22 +1074,37 @@ pub fn pill(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label
     } else {
         let fill = if enabled { mix(t.button, t.button_hover, hover) } else { mix(t.button, t.bg, 0.5) };
         let fg = if enabled { t.text } else { t.faint };
-        b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+        if b.alpha_mode {
+            let (fa, sa) = if t.dark { (0.08 + 0.05 * hover, 0.13) } else { (0.68 + 0.14 * hover, 0.10) };
+            let s_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+            b.card_glass(x, y, w, h, 4.0 * s, rgb(255, 255, 255), if enabled { fa } else { fa * 0.5 }, s_col, sa);
+        } else {
+            b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+        }
         let f = fonts.get((13.0 * s).round() as i32, 400, Face::Text);
         b.text(label, f, fg, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 }
 
-/// Windows 11 Settings sidebar navigation row with active accent bar, Fluent icon and label.
+/// Windows 11 Settings sidebar navigation row with Fluent icon, label and optional active accent bar.
 #[allow(clippy::too_many_arguments)]
-pub fn nav_item(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, icon: char, label: &str, active: bool, hover: f32) {
+pub fn nav_item(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, icon: char, label: &str, active: bool, hover: f32, draw_bar: bool) {
     let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-    if active {
-        b.rrect(x, y, w, h, 5.0 * s, mix(t.card, t.card_hover, hover), 1.0);
+    if active || hover > 0.0 {
+        if b.alpha_mode {
+            let col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+            let base = if active { if t.dark { 0.08 } else { 0.06 } } else { 0.0 };
+            let add = if t.dark { 0.05 } else { 0.04 } * hover;
+            b.rrect(x, y, w, h, 5.0 * s, col, base + add);
+        } else if active {
+            b.rrect(x, y, w, h, 5.0 * s, mix(t.card, t.card_hover, hover), 1.0);
+        } else {
+            b.rrect(x, y, w, h, 5.0 * s, t.card, 0.65 * hover);
+        }
+    }
+    if active && draw_bar {
         let bar_h = 16.0 * s;
         b.rrect(x + 1.0 * s, y + (h - bar_h) / 2.0, 3.0 * s, bar_h, 1.5 * s, t.accent, 1.0);
-    } else if hover > 0.0 {
-        b.rrect(x, y, w, h, 5.0 * s, t.card, 0.65 * hover);
     }
     let ic = fonts.get((15.0 * s).round() as i32, 400, Face::Icons);
     let mut glyph_buf = [0u8; 4];
