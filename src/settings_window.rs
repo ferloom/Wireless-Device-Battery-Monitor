@@ -48,6 +48,8 @@ pub const COPY_CMD: usize = 102;
 pub const COPY_FOCUS: usize = 103;
 /// Deferred internal request to ask the resident taskbar for a fresh snapshot (avoids `COPY_FOCUS` re-entry deadlock).
 const WM_REQUEST_SNAPSHOT: u32 = WM_APP + 1;
+/// Startup handshake retry timer in case `--settings` starts before `BatteryHub.Taskbar.Main` finishes initializing.
+const TIMER_HELLO_RETRY: usize = 2;
 
 const SIDE_RIGHT: u32 = 0;
 const SIDE_LEFT: u32 = 1;
@@ -778,6 +780,8 @@ struct Win {
     toggles: HashMap<u32, (f32, f32)>,
     anim_running: bool,
     last_frame: Instant,
+    snap_received: bool,
+    hello_retries: u8,
     snap: Snapshot,
     cached_langs: CachedLangs,
     cached_device: Option<CachedDevice>,
@@ -1065,6 +1069,8 @@ impl Win {
             toggles: HashMap::new(),
             anim_running: false,
             last_frame: Instant::now(),
+            snap_received: false,
+            hello_retries: 0,
             snap,
             cached_langs,
             cached_device,
@@ -1312,6 +1318,12 @@ impl Win {
     }
 
     fn apply_snapshot(&mut self, snap: Snapshot) {
+        if !self.snap_received {
+            self.snap_received = true;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HELLO_RETRY);
+            }
+        }
         let lang_changed = self.snap.lang != snap.lang;
         self.snap = snap;
         if lang_changed {
@@ -2861,6 +2873,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_HELLO_RETRY => {
+                let should_try = with(|w| {
+                    if w.snap_received || w.hello_retries >= 15 {
+                        false
+                    } else {
+                        w.hello_retries += 1;
+                        true
+                    }
+                })
+                .unwrap_or(false);
+                if should_try {
+                    let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_HELLO_RETRY);
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 with(|w| w.stop_anim());
                 WIN.with(|w| *w.borrow_mut() = None);
@@ -2931,6 +2960,7 @@ pub fn run_standalone(args: &[String]) {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
+        let _ = SetTimer(Some(hwnd), TIMER_HELLO_RETRY, 350, None);
 
         let timer: Option<HANDLE> = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
             .or_else(|_| CreateWaitableTimerW(None, false, None))

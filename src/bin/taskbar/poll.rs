@@ -1026,6 +1026,8 @@ impl App {
             return;
         }
         let first = self.sensors.is_empty() && !fresh.is_empty();
+        let keys_changed = self.sensors.len() != fresh.len()
+            || self.sensors.iter().zip(&fresh).any(|(a, b)| a.status.key != b.status.key);
         self.sensor_log.retain(|key, _| fresh.iter().any(|s| s.status.key == *key));
         for s in fresh.iter_mut() {
             s.status.name = self.names.get(&s.status.key).cloned().unwrap_or_else(|| s.default_name());
@@ -1047,6 +1049,9 @@ impl App {
         self.paint_sensors();
         if first {
             self.sync_sensor_strips();
+        }
+        if keys_changed {
+            send_settings_snapshot_from(self);
         }
         self.refresh_open_card(true);
     }
