@@ -46,6 +46,8 @@ pub const COPY_SNAPSHOT: usize = 101;
 pub const COPY_CMD: usize = 102;
 /// Taskbar -> existing settings window: bring to front and switch to `<section>\t<device_key>`.
 pub const COPY_FOCUS: usize = 103;
+/// Deferred internal request to ask the resident taskbar for a fresh snapshot (avoids `COPY_FOCUS` re-entry deadlock).
+const WM_REQUEST_SNAPSHOT: u32 = WM_APP + 1;
 
 const SIDE_RIGHT: u32 = 0;
 const SIDE_LEFT: u32 = 1;
@@ -384,11 +386,15 @@ pub fn open(section: Section, device_key: Option<&str>) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(h, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(h);
             let payload = format!("{}\t{}", section.slug(), device_key.unwrap_or(""));
             let cds = COPYDATASTRUCT { dwData: COPY_FOCUS, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
             let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, None);
-            let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(h);
             return;
         }
     }
@@ -1338,9 +1344,15 @@ impl Win {
     fn paint(&mut self, hdc: HDC) {
         let mut rc = RECT::default();
         unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                return;
+            }
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
-        let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+        if rc.right <= 0 || rc.bottom <= 0 {
+            return;
+        }
+        let (w, h) = (rc.right, rc.bottom);
         if !self.dirty
             && let Some(b) = self.buf.as_ref()
             && b.size() == (w, h)
@@ -1425,9 +1437,10 @@ impl Win {
         b.text(&self.section.label(), tf, t.text, rect(content_x, self.px(18.0), content_w, self.px(34.0)), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         // Interactive Windows 11 overlay scrollbar
-        if max_sc > 0.5 {
-            let track_h = (view_bottom - view_top).max(1) as f32;
-            let thumb_h = (track_h * track_h / self.content_h.max(1) as f32).clamp(32.0 * self.s, track_h);
+        if max_sc > 0.5 && view_bottom > view_top {
+            let track_h = (view_bottom - view_top) as f32;
+            let min_thumb = (32.0 * self.s).min(track_h);
+            let thumb_h = (track_h * track_h / self.content_h.max(1) as f32).clamp(min_thumb, track_h);
             let frac = (self.scroll_pos / max_sc).clamp(0.0, 1.0);
             let ty = view_top as f32 + frac * (track_h - thumb_h);
             let tw = (4.0 + 4.0 * self.sb_expand) * self.s;
@@ -1929,7 +1942,8 @@ fn paint_dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, win_w: i
         let track_top = clip_list.top + px(2.0);
         let track_bottom = clip_list.bottom - px(2.0);
         let track_h = (track_bottom - track_top).max(1) as f32;
-        let thumb_h = (track_h * full_list_h as f32 / total_list_h.max(1) as f32).clamp(24.0 * s, track_h);
+        let min_thumb = (24.0 * s).min(track_h);
+        let thumb_h = (track_h * full_list_h as f32 / total_list_h.max(1) as f32).clamp(min_thumb, track_h);
         let frac = (d.scroll_pos / max_scroll).clamp(0.0, 1.0);
         let ty = track_top as f32 + frac * (track_h - thumb_h);
         let tw = (if d.sb_drag.is_some() { 6.0 } else { 4.0 }) * s;
@@ -2330,10 +2344,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SIZE => {
-                with(|w| {
-                    w.dropdown = None;
-                    w.mark_dirty();
-                });
+                if wp.0 == SIZE_MINIMIZED as usize {
+                    with(|w| {
+                        w.dropdown = None;
+                        w.stop_anim();
+                    });
+                } else {
+                    with(|w| {
+                        w.dropdown = None;
+                        w.mark_dirty();
+                    });
+                }
                 LRESULT(0)
             }
             WM_ACTIVATE => {
@@ -2342,7 +2363,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         w.close_dropdown();
                     });
                 }
-                LRESULT(0)
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
                 with(|w| w.refresh_display_hz());
@@ -2672,6 +2693,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 } else if cds.dwData == COPY_FOCUS && !cds.lpData.is_null() {
                     let raw = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
                     let (sec, dev) = raw.split_once('\t').unwrap_or((raw.as_str(), ""));
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
                     with(|w| {
                         w.switch_section(Section::from_slug(sec));
                         if !dev.is_empty() {
@@ -2680,9 +2705,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                         w.mark_dirty();
                     });
-                    let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
+                    // Ask for a fresh snapshot asynchronously so we never deadlock the taskbar's SendMessageTimeoutW(COPY_FOCUS).
+                    let _ = PostMessageW(Some(hwnd), WM_REQUEST_SNAPSHOT, WPARAM(0), LPARAM(0));
                 }
                 LRESULT(1)
+            }
+            WM_REQUEST_SNAPSHOT => {
+                let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
+                LRESULT(0)
             }
             WM_DESTROY => {
                 with(|w| w.stop_anim());
@@ -2700,6 +2730,12 @@ pub fn run_standalone(args: &[String]) {
     let section = args.first().map(|s| Section::from_slug(s)).unwrap_or(Section::Widget);
     let device_key = args.get(1).filter(|s| !s.is_empty()).cloned();
     unsafe {
+        if let Ok(existing) = FindWindowW(CLASS, None)
+            && !existing.0.is_null()
+        {
+            open(section, device_key.as_deref());
+            return;
+        }
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
