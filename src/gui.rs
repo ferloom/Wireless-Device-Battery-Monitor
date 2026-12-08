@@ -312,7 +312,7 @@ struct TextMask {
 #[derive(Default)]
 struct TextCache {
     scratch: Option<TextScratch>,
-    masks: HashMap<isize, HashMap<String, Rc<TextMask>>>,
+    masks: HashMap<(isize, bool), HashMap<String, Rc<TextMask>>>,
     total_masks: usize,
 }
 
@@ -328,8 +328,13 @@ fn clear_text_cache() {
     });
 }
 
-fn rasterize_text(font: HFONT, text: &str) -> Option<Rc<TextMask>> {
-    let fkey = font.0 as isize;
+fn is_dark_color(c: COLORREF) -> bool {
+    let (r, g, b) = split(c);
+    (u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29) < 128 * 256
+}
+
+fn rasterize_text(font: HFONT, text: &str, dark_ink: bool) -> Option<Rc<TextMask>> {
+    let fkey = (font.0 as isize, dark_ink);
     TEXT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if let Some(m) = cache.masks.get(&fkey).and_then(|by_text| by_text.get(text)) {
@@ -360,13 +365,16 @@ fn rasterize_text(font: HFONT, text: &str) -> Option<Rc<TextMask>> {
         let sc = cache.scratch.as_mut()?;
         let s_stride = sc.w as usize;
         let mut mask = vec![0u8; (rw * th) as usize];
+        let bg_fill = if dark_ink { 0x00FF_FFFF } else { 0 };
+        let fg_col = if dark_ink { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
         unsafe {
             for sy in 0..th as usize {
-                std::slice::from_raw_parts_mut(sc.bits.add(sy * s_stride), rw as usize).fill(0);
+                std::slice::from_raw_parts_mut(sc.bits.add(sy * s_stride), rw as usize).fill(bg_fill);
             }
             let mut wbuf = wide;
             let mut local = RECT { left: 0, top: 0, right: rw, bottom: th };
             let old = SelectObject(sc.dc, HGDIOBJ(font.0));
+            SetTextColor(sc.dc, fg_col);
             DrawTextW(sc.dc, &mut wbuf, &mut local, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(sc.dc, old);
             let _ = GdiFlush();
@@ -374,12 +382,13 @@ fn rasterize_text(font: HFONT, text: &str) -> Option<Rc<TextMask>> {
                 let s_row = std::slice::from_raw_parts(sc.bits.add(sy * s_stride), rw as usize);
                 let d_row = &mut mask[sy * rw as usize..(sy + 1) * rw as usize];
                 for sx in 0..rw as usize {
-                    let p = s_row[sx];
-                    if (p & 0x00FF_FFFF) != 0 {
+                    let p = s_row[sx] & 0x00FF_FFFF;
+                    if p != bg_fill {
                         let r = (p >> 16) & 0xFF;
                         let g = (p >> 8) & 0xFF;
                         let b = p & 0xFF;
-                        d_row[sx] = ((r * 77 + g * 150 + b * 29 + 128) >> 8).min(255) as u8;
+                        let avg = (r + g + b + 1) / 3;
+                        d_row[sx] = if dark_ink { 255 - avg } else { avg } as u8;
                     }
                 }
             }
@@ -1017,12 +1026,13 @@ impl Buffer {
             self.gdi_dirty = true;
             return;
         }
-        let mask = match rasterize_text(font, text) {
+        let dark_ink = is_dark_color(c);
+        let mask = match rasterize_text(font, text, dark_ink) {
             Some(m) => m,
             None => return,
         };
         let needs_ellipsis = (flags.0 & DT_END_ELLIPSIS.0) != 0 && mask.w > rw;
-        let ell_mask = if needs_ellipsis { rasterize_text(font, "\u{2026}") } else { None };
+        let ell_mask = if needs_ellipsis { rasterize_text(font, "\u{2026}", dark_ink) } else { None };
         let ell_w = ell_mask.as_ref().map_or(0, |e| e.w);
         let text_right = if needs_ellipsis && ell_w > 0 && ell_w < rw { rc.right - ell_w } else { rc.right };
         let ox = if needs_ellipsis {
@@ -1087,7 +1097,7 @@ impl Buffer {
 
     pub fn measure(&mut self, text: &str, font: HFONT) -> SIZE {
         if (self.alpha_mode || self.clip.is_some())
-            && let Some(m) = rasterize_text(font, text)
+            && let Some(m) = rasterize_text(font, text, false)
         {
             return SIZE { cx: (m.w - 2).max(0), cy: (m.h - 2).max(0) };
         }
@@ -1299,7 +1309,7 @@ pub fn pill(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label
     if active && enabled {
         let fill = if t.dark { mix(t.accent, rgb(255, 255, 255), 0.1 * hover) } else { mix(t.accent, rgb(0, 0, 0), 0.1 * hover) };
         b.rrect(x, y, w, h, 4.0 * s, fill, 1.0);
-        let f = fonts.get((13.0 * s).round() as i32, 600, Face::Text);
+        let f = fonts.get((13.0 * s).round() as i32, 400, Face::Text);
         b.text(label, f, t.on_accent, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else {
         let fill = if enabled { mix(t.button, t.button_hover, hover) } else { mix(t.button, t.bg, 0.5) };
