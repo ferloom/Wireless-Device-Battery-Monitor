@@ -877,10 +877,8 @@ pub(super) fn send_settings_snapshot_from(a: &App) {
 /// Pushes the latest snapshot to an open Settings window (no-op when closed).
 pub(super) fn send_settings_snapshot() {
     let open = unsafe { FindWindowW(batteryhub::settings_window::CLASS, None).is_ok_and(|h| !h.0.is_null()) };
-    if open {
-        if let Some(snap) = with_app(|a| build_settings_snapshot_from(a)) {
-            batteryhub::settings_window::send_snapshot(&snap);
-        }
+    if open && let Some(snap) = with_app(|a| build_settings_snapshot_from(a)) {
+        batteryhub::settings_window::send_snapshot(&snap);
     }
 }
 

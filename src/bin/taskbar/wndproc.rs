@@ -1,6 +1,11 @@
 //! Win32 window procedures for the hidden main window and taskbar strips.
 use super::*;
 
+thread_local! {
+    static SETTINGS_CMDS: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+    static RUNNING_SETTINGS_CMD: Cell<bool> = const { Cell::new(false) };
+}
+
 pub(super) extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -394,9 +399,26 @@ pub(super) extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     send_settings_snapshot();
                 } else if cds.dwData == batteryhub::settings_window::COPY_CMD && !cds.lpData.is_null() {
                     let cmd = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
-                    handle_settings_command(hwnd, &cmd);
+                    SETTINGS_CMDS.with(|q| q.borrow_mut().push_back(cmd));
+                    let _ = PostMessageW(Some(hwnd), WM_SETTINGS_CMD, WPARAM(0), LPARAM(0));
                 }
                 LRESULT(1)
+            }
+            WM_SETTINGS_CMD => {
+                if RUNNING_SETTINGS_CMD.with(|r| r.get()) {
+                    return LRESULT(0);
+                }
+                let cmd = SETTINGS_CMDS.with(|q| q.borrow_mut().pop_front());
+                if let Some(cmd) = cmd {
+                    RUNNING_SETTINGS_CMD.with(|r| r.set(true));
+                    handle_settings_command(hwnd, &cmd);
+                    RUNNING_SETTINGS_CMD.with(|r| r.set(false));
+                    let more = SETTINGS_CMDS.with(|q| !q.borrow().is_empty());
+                    if more {
+                        let _ = PostMessageW(Some(hwnd), WM_SETTINGS_CMD, WPARAM(0), LPARAM(0));
+                    }
+                }
+                LRESULT(0)
             }
             WM_HISTORY_SAVED => {
                 with_app(|a| a.finish_history_save());
@@ -440,6 +462,11 @@ pub(super) extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 LRESULT(0)
             }
             WM_DESTROY => {
+                if let Ok(h) = FindWindowW(batteryhub::settings_window::CLASS, None)
+                    && !h.0.is_null()
+                {
+                    let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 batteryhub::window_results::close(hwnd);
                 batteryhub::sysmon::set_enabled(Sources::default());
                 with_app(|a| {

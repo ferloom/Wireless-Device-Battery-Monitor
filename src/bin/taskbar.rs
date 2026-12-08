@@ -95,6 +95,8 @@ const WM_FOREGROUND: u32 = WM_APP + 20;
 const WM_HISTORY_SAVED: u32 = WM_APP + 9;
 /// A background DPI write (switch a stage, or change its value) finished.
 const WM_DPI_DONE: u32 = WM_APP + 33;
+/// Deferred command queued from `WM_COPYDATA` (`COPY_CMD`) so modal dialogs never block IPC.
+const WM_SETTINGS_CMD: u32 = WM_APP + 35;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;

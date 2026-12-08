@@ -452,6 +452,13 @@ fn send_to_taskbar(from: HWND, kind: usize, data: &[u8]) -> bool {
         if main.0.is_null() {
             return false;
         }
+        if kind == COPY_CMD {
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(main, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
         let cds = COPYDATASTRUCT { dwData: kind, cbData: data.len() as u32, lpData: data.as_ptr() as *mut c_void };
         let mut result = 0;
         SendMessageTimeoutW(main, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 4000, Some(&mut result)).0 != 0
@@ -950,30 +957,68 @@ impl LayoutCtx<'_> {
     }
 
     fn action_buttons_row(&mut self, label: &str, buttons: &[(u32, &str, bool, bool)]) {
-        let h = self.px(50.0);
+        let pad = self.px(16.0);
+        let gap = self.px(8.0);
+        let bh = self.px(32.0);
+        let inner_w = (self.w - pad * 2).max(self.px(80.0));
+        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
+        let widths: Vec<i32> = buttons.iter().map(|&(_, text, _, _)| (self.b.measure(text, f).cx + self.px(26.0)).clamp(self.px(72.0), inner_w)).collect();
+        let total_w: i32 = widths.iter().sum::<i32>() + gap * widths.len().saturating_sub(1) as i32;
+        let label_w = self.b.measure(label, f).cx;
+        let fits_single = widths.is_empty() || label_w.min(self.px(150.0)) + self.px(16.0) + total_w <= inner_w;
+        if fits_single {
+            let h = self.px(50.0);
+            let r = self.card_frame(h);
+            if !self.visible(r.top, h) {
+                return;
+            }
+            let mut right = r.right - pad;
+            for (&(id, text, primary, enabled), &bw) in buttons.iter().zip(&widths).rev() {
+                let brc = rect(right - bw, r.top + (h - bh) / 2, bw, bh);
+                let hv = if enabled { self.hover_f(id) } else { 0.0 };
+                gui::button(self.b, self.fonts, &self.theme, self.s, brc, text, primary, hv, enabled);
+                if enabled {
+                    self.hit(brc, id);
+                }
+                right = brc.left - gap;
+            }
+            self.b.text(label, f, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            return;
+        }
+        let rows = pack_wrapped_widths(&widths, gap, inner_w);
+        let vgap = self.px(8.0);
+        let top_h = self.px(38.0);
+        let h = top_h + rows.len() as i32 * bh + rows.len().saturating_sub(1) as i32 * vgap + self.px(12.0);
         let r = self.card_frame(h);
         if !self.visible(r.top, h) {
             return;
         }
-        let pad = self.px(16.0);
-        let gap = self.px(8.0);
-        let bh = self.px(32.0);
-        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
-        let mut right = r.right - pad;
-        for &(id, text, primary, enabled) in buttons.iter().rev() {
-            let bw = (self.b.measure(text, f).cx + self.px(26.0)).max(self.px(72.0));
-            let brc = rect(right - bw, r.top + (h - bh) / 2, bw, bh);
-            let hv = if enabled { self.hover_f(id) } else { 0.0 };
-            gui::button(self.b, self.fonts, &self.theme, self.s, brc, text, primary, hv, enabled);
-            if enabled {
-                self.hit(brc, id);
+        self.b.text(
+            label,
+            f,
+            self.theme.text,
+            RECT { left: r.left + pad, top: r.top + self.px(10.0), right: r.right - pad, bottom: r.top + self.px(32.0) },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        for (row_i, row) in rows.iter().enumerate() {
+            let mut x = r.left + pad;
+            let y = r.top + top_h + row_i as i32 * (bh + vgap);
+            for &(idx, bw) in row {
+                let (id, text, primary, enabled) = buttons[idx];
+                let brc = rect(x, y, bw, bh);
+                let hv = if enabled { self.hover_f(id) } else { 0.0 };
+                gui::button(self.b, self.fonts, &self.theme, self.s, brc, text, primary, hv, enabled);
+                if enabled {
+                    self.hit(brc, id);
+                }
+                x += bw + gap;
             }
-            right = brc.left - gap;
         }
-        self.b.text(label, f, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    fn stepper_dropdown_row(&mut self, label: &str, value_text: &str, id_dec: u32, can_dec: bool, id_drop: u32, id_inc: u32, can_inc: bool, enabled: bool) {
+    fn stepper_dropdown_row(&mut self, label: &str, value_text: &str, id_drop: u32, dec: (u32, bool), inc: (u32, bool), enabled: bool) {
+        let (id_dec, can_dec) = dec;
+        let (id_inc, can_inc) = inc;
         let h = self.px(50.0);
         let r = self.card_frame(h);
         if !self.visible(r.top, h) {
@@ -1006,28 +1051,64 @@ impl LayoutCtx<'_> {
     }
 
     fn pills_row(&mut self, label: &str, items: &[(u32, String, bool, bool)]) {
-        let h = self.px(50.0);
+        let pad = self.px(16.0);
+        let gap = self.px(6.0);
+        let ph = self.px(30.0);
+        let inner_w = (self.w - pad * 2).max(self.px(80.0));
+        let f = self.fonts.get(self.px(13.0), 400, Face::Text);
+        let lf = self.fonts.get(self.px(14.0), 400, Face::Text);
+        let widths: Vec<i32> = items.iter().map(|(_, text, _, _)| (self.b.measure(text, f).cx + self.px(20.0)).clamp(self.px(44.0), inner_w)).collect();
+        let total_w: i32 = widths.iter().sum::<i32>() + gap * widths.len().saturating_sub(1) as i32;
+        let label_w = self.b.measure(label, lf).cx;
+        let fits_single = widths.is_empty() || label_w.min(self.px(150.0)) + self.px(16.0) + total_w <= inner_w;
+        if fits_single {
+            let h = self.px(50.0);
+            let r = self.card_frame(h);
+            if !self.visible(r.top, h) {
+                return;
+            }
+            let mut right = r.right - pad;
+            for ((id, text, active, enabled), &pw) in items.iter().zip(&widths).rev() {
+                let prc = rect(right - pw, r.top + (h - ph) / 2, pw, ph);
+                let hv = if *enabled { self.hover_f(*id) } else { 0.0 };
+                gui::pill(self.b, self.fonts, &self.theme, self.s, prc, text, *active, hv, *enabled);
+                if *enabled {
+                    self.hit(prc, *id);
+                }
+                right = prc.left - gap;
+            }
+            self.b.text(label, lf, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            return;
+        }
+        let rows = pack_wrapped_widths(&widths, gap, inner_w);
+        let vgap = self.px(6.0);
+        let top_h = self.px(38.0);
+        let h = top_h + rows.len() as i32 * ph + rows.len().saturating_sub(1) as i32 * vgap + self.px(12.0);
         let r = self.card_frame(h);
         if !self.visible(r.top, h) {
             return;
         }
-        let pad = self.px(16.0);
-        let gap = self.px(6.0);
-        let ph = self.px(30.0);
-        let f = self.fonts.get(self.px(13.0), 400, Face::Text);
-        let mut right = r.right - pad;
-        for (id, text, active, enabled) in items.iter().rev() {
-            let pw = (self.b.measure(text, f).cx + self.px(20.0)).max(self.px(44.0));
-            let prc = rect(right - pw, r.top + (h - ph) / 2, pw, ph);
-            let hv = if *enabled { self.hover_f(*id) } else { 0.0 };
-            gui::pill(self.b, self.fonts, &self.theme, self.s, prc, text, *active, hv, *enabled);
-            if *enabled {
-                self.hit(prc, *id);
+        self.b.text(
+            label,
+            lf,
+            self.theme.text,
+            RECT { left: r.left + pad, top: r.top + self.px(10.0), right: r.right - pad, bottom: r.top + self.px(32.0) },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        for (row_i, row) in rows.iter().enumerate() {
+            let mut x = r.left + pad;
+            let y = r.top + top_h + row_i as i32 * (ph + vgap);
+            for &(idx, pw) in row {
+                let (id, text, active, enabled) = &items[idx];
+                let prc = rect(x, y, pw, ph);
+                let hv = if *enabled { self.hover_f(*id) } else { 0.0 };
+                gui::pill(self.b, self.fonts, &self.theme, self.s, prc, text, *active, hv, *enabled);
+                if *enabled {
+                    self.hit(prc, *id);
+                }
+                x += pw + gap;
             }
-            right = prc.left - gap;
         }
-        let lf = self.fonts.get(self.px(14.0), 400, Face::Text);
-        self.b.text(label, lf, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     fn info_row(&mut self, text: &str) {
@@ -1040,6 +1121,22 @@ impl LayoutCtx<'_> {
         let f = self.fonts.get(self.px(13.0), 400, Face::Text);
         self.b.text(text, f, self.theme.dim, RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
+}
+
+/// Packs item widths left-to-right into rows that each fit within `max_w`.
+fn pack_wrapped_widths(widths: &[i32], gap: i32, max_w: i32) -> Vec<Vec<(usize, i32)>> {
+    let mut rows: Vec<Vec<(usize, i32)>> = Vec::new();
+    let mut cur_w = 0;
+    for (idx, &w) in widths.iter().enumerate() {
+        if rows.is_empty() || (cur_w > 0 && cur_w + gap + w > max_w) {
+            rows.push(vec![(idx, w)]);
+            cur_w = w;
+        } else {
+            cur_w += gap + w;
+            rows.last_mut().unwrap().push((idx, w));
+        }
+    }
+    rows
 }
 
 impl Win {
@@ -2168,26 +2265,22 @@ fn paint_widget(c: &mut LayoutCtx<'_>, s: &Snapshot) {
         c.info_row(&tr("Where you moved it"));
     }
     let align_left = s.side != SIDE_RIGHT;
-    let offset_ok = !(align_left && !s.vertical);
+    let offset_ok = !align_left || s.vertical;
     c.stepper_dropdown_row(
         &tr("Position on the taskbar"),
         &offset_label(s.offset),
-        ID_OFFSET_DEC,
-        s.offset > 0,
         ID_OFFSET_DROP,
-        ID_OFFSET_INC,
-        s.offset < POSITION_MAX,
+        (ID_OFFSET_DEC, s.offset > 0),
+        (ID_OFFSET_INC, s.offset < POSITION_MAX),
         offset_ok,
     );
     c.button_row(ID_BEGIN_MOVE, &tr("Change position (move it, then click)"), &tr("Position on the taskbar"), false, !s.vertical);
     c.stepper_dropdown_row(
         &tr("Height on the taskbar"),
         &height_label(s.offset_y),
-        ID_HEIGHT_DEC,
-        s.offset_y > -HEIGHT_MAX,
         ID_HEIGHT_DROP,
-        ID_HEIGHT_INC,
-        s.offset_y < HEIGHT_MAX,
+        (ID_HEIGHT_DEC, s.offset_y > -HEIGHT_MAX),
+        (ID_HEIGHT_INC, s.offset_y < HEIGHT_MAX),
         true,
     );
 
