@@ -118,6 +118,7 @@ pub fn encode_status(s: &DeviceStatus, reported: &str) -> String {
         (s.is_charging_estimated() as u8).to_string(),
         (s.awaiting_report as u8).to_string(),
         s.measured_at.map(|at| at.to_string()).unwrap_or_default(),
+        s.temp.map(|t| t.to_string()).unwrap_or_default(),
     ]
     .join(&SEP.to_string())
 }
@@ -137,6 +138,10 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         6 => DeviceKind::Microphone,
         7 => DeviceKind::Earbuds,
         8 => DeviceKind::Speaker,
+        9 => DeviceKind::Cpu,
+        10 => DeviceKind::Gpu,
+        11 => DeviceKind::Memory,
+        12 => DeviceKind::Network,
         _ => DeviceKind::Other,
     };
     let hw = f[13].split_once(':').and_then(|(v, p)| Some((u16::from_str_radix(v, 16).ok()?, u16::from_str_radix(p, 16).ok()?)));
@@ -158,6 +163,7 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         charging_estimated: f.get(16) == Some(&"1"),
         awaiting_report: f.get(17) == Some(&"1"),
         measured_at: f.get(18).and_then(|at| at.parse().ok()),
+        temp: f.get(19).and_then(|t| t.parse().ok()),
         full: f[9] == "1",
         asleep: f[10] == "1",
         connected: f[11] == "1",

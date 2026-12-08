@@ -22,6 +22,7 @@ pub mod rename;
 pub mod report;
 pub mod report_window;
 pub mod settings;
+pub mod settings_window;
 pub mod stats;
 pub mod cpuhelper;
 pub mod cputemp;
