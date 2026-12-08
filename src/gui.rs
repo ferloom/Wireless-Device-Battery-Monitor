@@ -627,6 +627,91 @@ pub fn button(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, lab
     b.text(label, f, fg, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+/// Windows 11 pill toggle switch drawn centred inside `r`.
+#[allow(clippy::too_many_arguments)]
+pub fn toggle(b: &mut Buffer, t: &Theme, s: f32, r: RECT, on: bool, hover: f32, enabled: bool) {
+    let tw = 40.0 * s;
+    let th = 20.0 * s;
+    let x = r.left as f32 + ((r.right - r.left) as f32 - tw) / 2.0;
+    let y = r.top as f32 + ((r.bottom - r.top) as f32 - th) / 2.0;
+    let rad = th / 2.0;
+    if on {
+        let fill = if !enabled {
+            mix(t.track, t.bg, 0.3)
+        } else if t.dark {
+            mix(t.accent, rgb(255, 255, 255), 0.12 * hover)
+        } else {
+            mix(t.accent, rgb(0, 0, 0), 0.12 * hover)
+        };
+        b.rrect(x, y, tw, th, rad, fill, 1.0);
+        let kr = (6.0 + 0.6 * hover) * s;
+        let thumb = if enabled { t.on_accent } else { t.faint };
+        b.circle(x + tw - rad, y + rad, kr, thumb, 1.0);
+    } else {
+        let border = if !enabled { t.stroke } else { mix(t.dim, t.text, 0.35 * hover) };
+        let fill = if !enabled { t.bg } else { mix(t.card, t.card_hover, hover) };
+        b.rrect(x, y, tw, th, rad, border, 1.0);
+        b.rrect(x + 1.0, y + 1.0, tw - 2.0, th - 2.0, (rad - 1.0).max(0.0), fill, 1.0);
+        let kr = (5.5 + 0.6 * hover) * s;
+        let thumb = if enabled { border } else { t.faint };
+        b.circle(x + rad, y + rad, kr, thumb, 1.0);
+    }
+}
+
+/// Windows 11 dropdown button: rounded box, left-aligned current choice and right-aligned chevron.
+#[allow(clippy::too_many_arguments)]
+pub fn dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label: &str, hover: f32, enabled: bool) {
+    let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    let fill = if enabled { mix(t.button, t.button_hover, hover) } else { mix(t.button, t.bg, 0.5) };
+    let fg = if enabled { t.text } else { t.faint };
+    b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+    let pad = (10.0 * s).round() as i32;
+    let chev_w = (22.0 * s).round() as i32;
+    let f = fonts.get((13.0 * s).round() as i32, 400, Face::Text);
+    b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: (r.right - chev_w).max(r.left + pad), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let ic = fonts.get((10.0 * s).round() as i32, 400, Face::Icons);
+    let chev_fg = if enabled { t.dim } else { t.faint };
+    b.text("\u{E70D}", ic, chev_fg, RECT { left: r.right - chev_w, top: r.top, right: r.right - (4.0 * s).round() as i32, bottom: r.bottom }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+/// Selectable chip / segmented pill option.
+#[allow(clippy::too_many_arguments)]
+pub fn pill(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label: &str, active: bool, hover: f32, enabled: bool) {
+    let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if active && enabled {
+        let fill = if t.dark { mix(t.accent, rgb(255, 255, 255), 0.1 * hover) } else { mix(t.accent, rgb(0, 0, 0), 0.1 * hover) };
+        b.rrect(x, y, w, h, 4.0 * s, fill, 1.0);
+        let f = fonts.get((13.0 * s).round() as i32, 600, Face::Text);
+        b.text(label, f, t.on_accent, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        let fill = if enabled { mix(t.button, t.button_hover, hover) } else { mix(t.button, t.bg, 0.5) };
+        let fg = if enabled { t.text } else { t.faint };
+        b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+        let f = fonts.get((13.0 * s).round() as i32, 400, Face::Text);
+        b.text(label, f, fg, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+/// Windows 11 Settings sidebar navigation row with active accent bar, Fluent icon and label.
+#[allow(clippy::too_many_arguments)]
+pub fn nav_item(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, icon: char, label: &str, active: bool, hover: f32) {
+    let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if active {
+        b.rrect(x, y, w, h, 5.0 * s, mix(t.card, t.card_hover, hover), 1.0);
+        let bar_h = 16.0 * s;
+        b.rrect(x + 1.0 * s, y + (h - bar_h) / 2.0, 3.0 * s, bar_h, 1.5 * s, t.accent, 1.0);
+    } else if hover > 0.0 {
+        b.rrect(x, y, w, h, 5.0 * s, t.card, 0.65 * hover);
+    }
+    let ic = fonts.get((15.0 * s).round() as i32, 400, Face::Icons);
+    let mut glyph_buf = [0u8; 4];
+    let glyph_str = icon.encode_utf8(&mut glyph_buf);
+    let ic_w = (36.0 * s).round() as i32;
+    b.text(glyph_str, ic, if active { t.accent } else { t.dim }, RECT { left: r.left + (4.0 * s).round() as i32, top: r.top, right: r.left + ic_w, bottom: r.bottom }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    let f = fonts.get((14.0 * s).round() as i32, if active { 600 } else { 400 }, Face::Text);
+    b.text(label, f, if active { t.text } else { t.dim }, RECT { left: r.left + ic_w, top: r.top, right: r.right - (8.0 * s).round() as i32, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
 // ---- the earbuds icon ----------------------------------------------------------------------------
 
 /// Top and bottom of the earbuds' outline, as parts of the icon's size (for lining it up with glyphs).

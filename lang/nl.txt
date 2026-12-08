@@ -491,3 +491,5 @@ Keep last level for = Laatste niveau bewaren gedurende
 Driver default = Standaard van stuurprogramma
 6 hours = 6 uur
 48 hours = 48 uur
+Devices = Apparaten
+Settings... = Instellingen...

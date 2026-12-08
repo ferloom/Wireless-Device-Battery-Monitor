@@ -491,3 +491,5 @@ Keep last level for = Behåll senaste nivån i
 Driver default = Drivrutinens standard
 6 hours = 6 timmar
 48 hours = 48 timmar
+Devices = Enheter
+Settings... = Inställningar...

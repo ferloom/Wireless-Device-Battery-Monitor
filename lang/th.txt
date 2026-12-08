@@ -491,3 +491,5 @@ Keep last level for = เก็บระดับล่าสุดไว้เ�
 Driver default = ค่าเริ่มต้นของไดรเวอร์
 6 hours = 6 ชั่วโมง
 48 hours = 48 ชั่วโมง
+Devices = อุปกรณ์
+Settings... = การตั้งค่า...

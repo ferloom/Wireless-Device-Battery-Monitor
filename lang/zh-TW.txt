@@ -491,3 +491,5 @@ Keep last level for = 休眠/斷線電量保留時間
 Driver default = 驅動程式預設
 6 hours = 6 小時
 48 hours = 48 小時
+Devices = 裝置
+Settings... = 設定...

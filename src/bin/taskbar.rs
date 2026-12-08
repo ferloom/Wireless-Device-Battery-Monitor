@@ -45,7 +45,7 @@ use batteryhub::device::{AWAITING_REPORT_LABEL, DpiState, Missing, TemperatureUn
 use batteryhub::i18n::{n_, tr, trf};
 use batteryhub::settings;
 use batteryhub::stats::fmt_hours;
-use batteryhub::sysmon::{CPU_TEMPERATURE_LABEL, GPU_TEMPERATURE_LABEL, NetworkHistory, Sensor, Sources};
+use batteryhub::sysmon::{NetworkHistory, Sensor, Sources};
 use batteryhub::ui::{self, rgb, split};
 use batteryhub::{DeviceKind, DeviceStatus};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -352,6 +352,7 @@ const ID_CPU_TEMPERATURE: usize = 15;
 const ID_GPU_TEMPERATURE: usize = 16;
 const ID_TEMPERATURE_CELSIUS: usize = 17;
 const ID_TEMPERATURE_FAHRENHEIT: usize = 18;
+const ID_SETTINGS: usize = 19;
 const _: () = assert!(ID_INTERVAL_BASE > ID_ON_CHANGE && ID_INTERVAL_BASE + INTERVALS.len() <= ID_MONITOR_ALL, "menu ids overlap");
 /// "Show widget on": all monitors, main monitor only, or ID_MONITOR_FIRST + i for one other monitor.
 const ID_MONITOR_ALL: usize = 40;
@@ -360,7 +361,6 @@ const ID_MONITOR_FIRST: usize = 42;
 const ID_MONITOR_GONE: usize = 73;
 /// "Position on the taskbar": ID_POSITION_FIRST + i for POSITION_OFFSETS[i].
 const ID_POSITION_FIRST: usize = 80;
-const ID_POSITION_CUSTOM: usize = 95;
 /// 10 px further left / right (any value, not only the listed ones).
 const ID_POSITION_LEFT: usize = 96;
 const ID_POSITION_RIGHT: usize = 97;
@@ -1183,6 +1183,11 @@ fn main() {
         if let Some(i) = args.iter().position(|a| a == "--rename") {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             batteryhub::rename::run_standalone(&args[i + 1..]);
+            return;
+        }
+        if let Some(i) = args.iter().position(|a| a == "--settings") {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            batteryhub::settings_window::run_standalone(&args[i + 1..]);
             return;
         }
         if let Some(i) = args.iter().position(|a| a == "--listen") {

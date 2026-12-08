@@ -286,6 +286,7 @@ pub(super) extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     } else {
                         message(hwnd, &tr("Removing the CPU temperature driver did not finish. Try again."), MB_OK | MB_ICONWARNING);
                     }
+                    send_settings_snapshot();
                 }
                 LRESULT(0)
             }
@@ -301,6 +302,7 @@ pub(super) extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         message(hwnd, &tr("The processor temperature could not be set up. Check that winget works and try again."), MB_OK | MB_ICONWARNING);
                     }
                 }
+                send_settings_snapshot();
                 LRESULT(0)
             }
             WM_AUTO_CHECKED => {
@@ -315,6 +317,7 @@ pub(super) extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_UPDATE_CHECKED => {
                 if let Some(check) = batteryhub::window_results::take(hwnd, msg, wp) {
                     on_update_checked(hwnd, check);
+                    send_settings_snapshot();
                 }
                 LRESULT(0)
             }
@@ -387,6 +390,11 @@ pub(super) extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 } else if cds.dwData == batteryhub::dashboard::COPY_HELLO {
                     // A dashboard just opened: it gets every device right away (its device bar).
                     with_app(|a| a.send_to_dashboards());
+                } else if cds.dwData == batteryhub::settings_window::COPY_HELLO {
+                    send_settings_snapshot();
+                } else if cds.dwData == batteryhub::settings_window::COPY_CMD && !cds.lpData.is_null() {
+                    let cmd = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
+                    handle_settings_command(hwnd, &cmd);
                 }
                 LRESULT(1)
             }

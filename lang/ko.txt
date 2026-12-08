@@ -491,3 +491,5 @@ Keep last level for = 마지막 잔량 유지 시간
 Driver default = 드라이버 기본값
 6 hours = 6시간
 48 hours = 48시간
+Devices = 장치
+Settings... = 설정...

@@ -491,3 +491,5 @@ Keep last level for = Manter o último nível por
 Driver default = Padrão do driver
 6 hours = 6 horas
 48 hours = 48 horas
+Devices = Dispositivos
+Settings... = Configurações...

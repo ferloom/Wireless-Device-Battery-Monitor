@@ -491,3 +491,5 @@ Keep last level for = 最後の残量を保持する時間
 Driver default = ドライバーの既定値
 6 hours = 6 時間
 48 hours = 48 時間
+Devices = デバイス
+Settings... = 設定...

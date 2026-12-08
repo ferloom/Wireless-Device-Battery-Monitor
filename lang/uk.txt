@@ -491,3 +491,5 @@ Keep last level for = Зберігати останній заряд
 Driver default = Типово для драйвера
 6 hours = 6 годин
 48 hours = 48 годин
+Devices = Пристрої
+Settings... = Налаштування...

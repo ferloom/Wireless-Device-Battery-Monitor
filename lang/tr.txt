@@ -491,3 +491,5 @@ Keep last level for = Son düzeyi şu süre sakla
 Driver default = Sürücü varsayılanı
 6 hours = 6 saat
 48 hours = 48 saat
+Devices = Cihazlar
+Settings... = Ayarlar...

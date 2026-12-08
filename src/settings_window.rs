@@ -1,0 +1,1994 @@
+//! Dedicated Settings window: replaces the deeply nested right-click submenus (Widget, Temperature,
+//! per-device options, New-device defaults, Low-battery sound, Language, Updates) with a Windows 11
+//! sidebar settings window built on `crate::gui`.
+//!
+//! Runs as its own short-lived process (`batteryhub-taskbar.exe --settings [section] [device]`),
+//! identical in lifecycle to `--dashboard` and `--rename`: the resident taskbar process keeps its
+//! sub-1.5 MB footprint and has nothing to free once the Settings window closes. Every change is
+//! sent to `BatteryHub.Taskbar.Main` over `WM_COPYDATA` so the resident process applies it with its
+//! single source of truth (animations, per-monitor layouts, timers, UAC helpers) and pushes back a
+//! fresh state snapshot.
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::dashboard::{decode_status, encode_status};
+use crate::device::{DeviceKind, DeviceStatus, TemperatureUnit};
+use crate::gui::{self, Buffer, Face, Fonts, Hits, Theme, rect};
+use crate::i18n::{n_, tr, trf};
+use crate::settings::{self, BudsStyle, CardDismiss, CardOpen, DeviceProfile, IconColor};
+use crate::ui::{self, glyph};
+
+pub const CLASS: PCWSTR = w!("BatteryHub.Settings");
+const TASKBAR_CLASS: PCWSTR = w!("BatteryHub.Taskbar.Main");
+const SETTINGS_KEY: &str = crate::install::TASKBAR.settings_key;
+
+/// Settings window -> taskbar: opened (or refreshed), send back a fresh `COPY_SNAPSHOT`.
+pub const COPY_HELLO: usize = 100;
+/// Taskbar -> settings window: full serialized `Snapshot` of live settings, devices and monitors.
+pub const COPY_SNAPSHOT: usize = 101;
+/// Settings window -> taskbar: execute a settings command and reply with a fresh `COPY_SNAPSHOT`.
+pub const COPY_CMD: usize = 102;
+/// Taskbar -> existing settings window: bring to front and switch to `<section>\t<device_key>`.
+pub const COPY_FOCUS: usize = 103;
+
+const SIDE_RIGHT: u32 = 0;
+const SIDE_LEFT: u32 = 1;
+const SIDE_ICONS: u32 = 2;
+const SIDE_BEFORE: u32 = 3;
+const SIDE_FREE: u32 = 4;
+
+const POSITION_MAX: u32 = 1000;
+const HEIGHT_MAX: i32 = 40;
+const TEXT_SIZE_DEFAULT: u32 = 13;
+
+const INTERVALS: [(u32, &str); 5] = [
+    (1, n_("1 minute")),
+    (5, n_("5 minutes")),
+    (10, n_("10 minutes")),
+    (30, n_("30 minutes")),
+    (60, n_("1 hour")),
+];
+const KEEP_LEVEL_HOURS: [(u32, &str); 6] = [
+    (0, n_("Driver default")),
+    (1, n_("1 hour")),
+    (6, n_("6 hours")),
+    (24, n_("24 hours")),
+    (48, n_("48 hours")),
+    (168, n_("7 days")),
+];
+const TEXT_SIZES: [(u32, &str); 5] = [
+    (12, n_("Small (12 px)")),
+    (13, n_("Normal (13 px)")),
+    (14, n_("Medium (14 px)")),
+    (15, n_("Large (15 px)")),
+    (16, n_("Extra large (16 px)")),
+];
+const HOT_CHOICES: [i32; 8] = [-1, 60, 65, 70, 75, 80, 85, 90];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Widget = 0,
+    Sensors = 1,
+    Devices = 2,
+    Defaults = 3,
+    General = 4,
+    Help = 5,
+}
+
+impl Section {
+    const ALL: [Self; 6] = [Self::Widget, Self::Sensors, Self::Devices, Self::Defaults, Self::General, Self::Help];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Widget => "widget",
+            Self::Sensors => "sensors",
+            Self::Devices => "devices",
+            Self::Defaults => "defaults",
+            Self::General => "general",
+            Self::Help => "help",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Self {
+        match s {
+            "sensors" | "temperature" => Self::Sensors,
+            "devices" => Self::Devices,
+            "defaults" => Self::Defaults,
+            "general" | "settings" => Self::General,
+            "help" => Self::Help,
+            _ => Self::Widget,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Widget => tr("Widget"),
+            Self::Sensors => tr("Temperature"),
+            Self::Devices => tr("Devices"),
+            Self::Defaults => tr(settings::NEW_DEVICE_PROFILES),
+            Self::General => tr("Settings"),
+            Self::Help => tr("Help"),
+        }
+    }
+
+    fn icon(self) -> char {
+        match self {
+            Self::Widget => glyph::VIEW,
+            Self::Sensors => glyph::CHIP,
+            Self::Devices => DeviceKind::Mouse.glyph(),
+            Self::Defaults => glyph::COPY,
+            Self::General => glyph::SETTINGS,
+            Self::Help => glyph::INFO,
+        }
+    }
+}
+
+/// Complete live state pushed from `BatteryHub.Taskbar.Main` to the Settings window.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    // Widget & placement (for the taskbar strip where the menu was opened)
+    pub hide_empty: bool,
+    pub icons_mode: bool,
+    pub background: bool,
+    pub grey_card: bool,
+    pub compact: bool,
+    pub side: u32,
+    pub offset: u32,
+    pub offset_y: i32,
+    pub vertical: bool,
+    pub centred: bool,
+    pub choice: String,
+    pub primary_monitor_id: String,
+    pub mirroring: bool,
+    pub lock_order: bool,
+    pub ring: bool,
+    pub show_bar: bool,
+    pub show_percent: bool,
+    pub text_size: u32,
+    pub text_bold: bool,
+    pub charge_anim: bool,
+    pub level_colors: bool,
+    pub badges: bool,
+    pub captions: bool,
+    // Sensors & temperature
+    pub loads: bool,
+    pub net: bool,
+    pub cpu_temp: bool,
+    pub gpu_temp: bool,
+    pub temp_text: bool,
+    pub hot_from: i32,
+    pub temp_unit_f: bool,
+    pub cpu_ready: bool,
+    pub cpu_installed: bool,
+    // General & alerts
+    pub refresh_minutes: u32,
+    pub keep_hours: u32,
+    pub on_change: bool,
+    pub pause_in_games: bool,
+    pub mouse_dpi: bool,
+    pub ps_bt: bool,
+    pub voice_enabled: bool,
+    pub has_custom_sound: bool,
+    pub sound_name: String,
+    pub same_name_prompt: bool,
+    pub lang: String,
+    pub autostart: bool,
+    pub auto_update: bool,
+    pub silent_update: bool,
+    pub update_busy: bool,
+    // Lists
+    pub monitors: Vec<(String, String)>,
+    pub devices: Vec<(DeviceStatus, String)>,
+    pub off: Vec<DeviceStatus>,
+    pub hidden: HashSet<String>,
+    pub renamed: HashSet<String>,
+    pub releases: Vec<(String, String)>,
+}
+
+const FIELD_SEP: char = '\u{1E}';
+
+fn clean(s: &str) -> String {
+    s.replace(['\r', '\n', FIELD_SEP], " ")
+}
+
+impl Snapshot {
+    pub fn encode(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        let mut kv = |k: &str, v: &str| {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&clean(v));
+            out.push('\n');
+        };
+        let b = |v: bool| if v { "1" } else { "0" };
+        kv("hide_empty", b(self.hide_empty));
+        kv("icons_mode", b(self.icons_mode));
+        kv("background", b(self.background));
+        kv("grey_card", b(self.grey_card));
+        kv("compact", b(self.compact));
+        kv("side", &self.side.to_string());
+        kv("offset", &self.offset.to_string());
+        kv("offset_y", &self.offset_y.to_string());
+        kv("vertical", b(self.vertical));
+        kv("centred", b(self.centred));
+        kv("choice", &self.choice);
+        kv("primary_monitor_id", &self.primary_monitor_id);
+        kv("mirroring", b(self.mirroring));
+        kv("lock_order", b(self.lock_order));
+        kv("ring", b(self.ring));
+        kv("show_bar", b(self.show_bar));
+        kv("show_percent", b(self.show_percent));
+        kv("text_size", &self.text_size.to_string());
+        kv("text_bold", b(self.text_bold));
+        kv("charge_anim", b(self.charge_anim));
+        kv("level_colors", b(self.level_colors));
+        kv("badges", b(self.badges));
+        kv("captions", b(self.captions));
+        kv("loads", b(self.loads));
+        kv("net", b(self.net));
+        kv("cpu_temp", b(self.cpu_temp));
+        kv("gpu_temp", b(self.gpu_temp));
+        kv("temp_text", b(self.temp_text));
+        kv("hot_from", &self.hot_from.to_string());
+        kv("temp_unit_f", b(self.temp_unit_f));
+        kv("cpu_ready", b(self.cpu_ready));
+        kv("cpu_installed", b(self.cpu_installed));
+        kv("refresh_minutes", &self.refresh_minutes.to_string());
+        kv("keep_hours", &self.keep_hours.to_string());
+        kv("on_change", b(self.on_change));
+        kv("pause_in_games", b(self.pause_in_games));
+        kv("mouse_dpi", b(self.mouse_dpi));
+        kv("ps_bt", b(self.ps_bt));
+        kv("voice_enabled", b(self.voice_enabled));
+        kv("has_custom_sound", b(self.has_custom_sound));
+        kv("sound_name", &self.sound_name);
+        kv("same_name_prompt", b(self.same_name_prompt));
+        kv("lang", &self.lang);
+        kv("autostart", b(self.autostart));
+        kv("auto_update", b(self.auto_update));
+        kv("silent_update", b(self.silent_update));
+        kv("update_busy", b(self.update_busy));
+        for (id, label) in &self.monitors {
+            out.push_str(&format!("MON={}{FIELD_SEP}{}\n", clean(id), clean(label)));
+        }
+        for (dev, rep) in &self.devices {
+            out.push_str(&format!("DEV={}\n", encode_status(dev, rep)));
+        }
+        for dev in &self.off {
+            out.push_str(&format!("OFF={}\n", encode_status(dev, "")));
+        }
+        for k in &self.hidden {
+            out.push_str(&format!("HID={}\n", clean(k)));
+        }
+        for k in &self.renamed {
+            out.push_str(&format!("REN={}\n", clean(k)));
+        }
+        for (ver, url) in &self.releases {
+            out.push_str(&format!("REL={}{FIELD_SEP}{}\n", clean(ver), clean(url)));
+        }
+        out
+    }
+
+    pub fn decode(src: &str) -> Self {
+        let mut s = Self { text_size: TEXT_SIZE_DEFAULT, refresh_minutes: 1, captions: true, mirroring: true, temp_text: true, ..Default::default() };
+        for line in src.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let flag = || v == "1";
+            match k {
+                "hide_empty" => s.hide_empty = flag(),
+                "icons_mode" => s.icons_mode = flag(),
+                "background" => s.background = flag(),
+                "grey_card" => s.grey_card = flag(),
+                "compact" => s.compact = flag(),
+                "side" => s.side = v.parse().unwrap_or(0),
+                "offset" => s.offset = v.parse().unwrap_or(0),
+                "offset_y" => s.offset_y = v.parse().unwrap_or(0),
+                "vertical" => s.vertical = flag(),
+                "centred" => s.centred = flag(),
+                "choice" => s.choice = v.to_string(),
+                "primary_monitor_id" => s.primary_monitor_id = v.to_string(),
+                "mirroring" => s.mirroring = flag(),
+                "lock_order" => s.lock_order = flag(),
+                "ring" => s.ring = flag(),
+                "show_bar" => s.show_bar = flag(),
+                "show_percent" => s.show_percent = flag(),
+                "text_size" => s.text_size = v.parse().unwrap_or(TEXT_SIZE_DEFAULT),
+                "text_bold" => s.text_bold = flag(),
+                "charge_anim" => s.charge_anim = flag(),
+                "level_colors" => s.level_colors = flag(),
+                "badges" => s.badges = flag(),
+                "captions" => s.captions = flag(),
+                "loads" => s.loads = flag(),
+                "net" => s.net = flag(),
+                "cpu_temp" => s.cpu_temp = flag(),
+                "gpu_temp" => s.gpu_temp = flag(),
+                "temp_text" => s.temp_text = flag(),
+                "hot_from" => s.hot_from = v.parse().unwrap_or(0),
+                "temp_unit_f" => s.temp_unit_f = flag(),
+                "cpu_ready" => s.cpu_ready = flag(),
+                "cpu_installed" => s.cpu_installed = flag(),
+                "refresh_minutes" => s.refresh_minutes = v.parse().unwrap_or(1),
+                "keep_hours" => s.keep_hours = v.parse().unwrap_or(0),
+                "on_change" => s.on_change = flag(),
+                "pause_in_games" => s.pause_in_games = flag(),
+                "mouse_dpi" => s.mouse_dpi = flag(),
+                "ps_bt" => s.ps_bt = flag(),
+                "voice_enabled" => s.voice_enabled = flag(),
+                "has_custom_sound" => s.has_custom_sound = flag(),
+                "sound_name" => s.sound_name = v.to_string(),
+                "same_name_prompt" => s.same_name_prompt = flag(),
+                "lang" => s.lang = v.to_string(),
+                "autostart" => s.autostart = flag(),
+                "auto_update" => s.auto_update = flag(),
+                "silent_update" => s.silent_update = flag(),
+                "update_busy" => s.update_busy = flag(),
+                "MON" => {
+                    if let Some((id, label)) = v.split_once(FIELD_SEP) {
+                        s.monitors.push((id.to_string(), label.to_string()));
+                    }
+                }
+                "DEV" => {
+                    if let Some(d) = decode_status(v) {
+                        s.devices.push(d);
+                    }
+                }
+                "OFF" => {
+                    if let Some((d, _)) = decode_status(v) {
+                        s.off.push(d);
+                    }
+                }
+                "HID" => {
+                    s.hidden.insert(v.to_string());
+                }
+                "REN" => {
+                    s.renamed.insert(v.to_string());
+                }
+                "REL" => {
+                    if let Some((ver, url)) = v.split_once(FIELD_SEP) {
+                        s.releases.push((ver.to_string(), url.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn units(&self) -> TemperatureUnit {
+        if self.temp_unit_f { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius }
+    }
+}
+
+/// Opens the Settings window (bringing an existing one to the front and switching section/device).
+pub fn open(section: Section, device_key: Option<&str>) {
+    unsafe {
+        if let Ok(h) = FindWindowW(CLASS, None)
+            && !h.0.is_null()
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+            let payload = format!("{}\t{}", section.slug(), device_key.unwrap_or(""));
+            let cds = COPYDATASTRUCT { dwData: COPY_FOCUS, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut c_void };
+            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, None);
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+            return;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--settings").arg(section.slug());
+        if let Some(key) = device_key {
+            cmd.arg(key);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
+/// Pushes a fresh `Snapshot` to any currently open Settings window.
+pub fn send_snapshot(snap: &Snapshot) {
+    unsafe {
+        let Ok(h) = FindWindowW(CLASS, None) else { return };
+        if h.0.is_null() {
+            return;
+        }
+        let bytes = snap.encode();
+        let cds = COPYDATASTRUCT { dwData: COPY_SNAPSHOT, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut c_void };
+        let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, None);
+    }
+}
+
+fn send_to_taskbar(from: HWND, kind: usize, data: &[u8]) -> bool {
+    unsafe {
+        let Ok(main) = FindWindowW(TASKBAR_CLASS, None) else { return false };
+        if main.0.is_null() {
+            return false;
+        }
+        let cds = COPYDATASTRUCT { dwData: kind, cbData: data.len() as u32, lpData: data.as_ptr() as *mut c_void };
+        let mut result = 0;
+        SendMessageTimeoutW(main, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 4000, Some(&mut result)).0 != 0
+    }
+}
+
+// ---- Hit IDs -----------------------------------------------------------------------------------
+
+const ID_NAV_BASE: u32 = 10; // + Section index (0..6)
+
+// Widget section
+const ID_SHOW_EMPTY: u32 = 100;
+const ID_ICONS_MODE: u32 = 101;
+const ID_BACKGROUND: u32 = 102;
+const ID_GREY_CARD: u32 = 103;
+const ID_COMPACT: u32 = 104;
+const ID_SIDE_BASE: u32 = 110; // + 0..4
+const ID_OFFSET_DEC: u32 = 120;
+const ID_OFFSET_INC: u32 = 121;
+const ID_OFFSET_DROP: u32 = 122;
+const ID_BEGIN_MOVE: u32 = 123;
+const ID_HEIGHT_DEC: u32 = 124;
+const ID_HEIGHT_INC: u32 = 125;
+const ID_HEIGHT_DROP: u32 = 126;
+const ID_MONITOR_DROP: u32 = 127;
+const ID_MIRRORING: u32 = 128;
+const ID_LOCK_ORDER: u32 = 129;
+const ID_RING: u32 = 130;
+const ID_SHOW_BAR: u32 = 131;
+const ID_SHOW_PERCENT: u32 = 132;
+const ID_TEXT_SIZE_DROP: u32 = 133;
+const ID_TEXT_BOLD: u32 = 134;
+const ID_CHARGE_ANIM: u32 = 135;
+const ID_LEVEL_COLORS: u32 = 136;
+const ID_BADGES: u32 = 137;
+const ID_CAPTIONS: u32 = 138;
+
+// Sensors & Temperature section
+const ID_LOADS: u32 = 200;
+const ID_NET: u32 = 201;
+const ID_CPU_TEMP: u32 = 202;
+const ID_GPU_TEMP: u32 = 203;
+const ID_CPU_ADMIN: u32 = 204;
+const ID_CPU_REMOVE: u32 = 205;
+const ID_TEMP_TEXT: u32 = 206;
+const ID_HOT_DROP: u32 = 207;
+const ID_UNIT_C: u32 = 208;
+const ID_UNIT_F: u32 = 209;
+
+// Devices section
+const ID_DEV_PICK_BASE: u32 = 300; // + index (0..64)
+const ID_DEV_DASHBOARD: u32 = 370;
+const ID_DEV_SPEED_TEST: u32 = 371;
+const ID_DEV_RENAME: u32 = 372;
+const ID_DEV_RESET_NAME: u32 = 373;
+const ID_DEV_CUSTOM_ICON: u32 = 374;
+const ID_DEV_RESET_ICON: u32 = 375;
+const ID_DEV_BUDS_DROP: u32 = 376;
+const ID_DEV_SHOW: u32 = 377;
+const ID_DEV_KEEP: u32 = 378;
+const ID_DEV_BATTERY_ONLY: u32 = 379;
+const ID_DEV_RISE_CHARGING: u32 = 380;
+const ID_DEV_MOVE_BACK: u32 = 381;
+const ID_DEV_MOVE_ON: u32 = 382;
+const ID_DEV_CARD_OPEN_DROP: u32 = 383;
+const ID_DEV_CARD_DISMISS_DROP: u32 = 384;
+const ID_DEV_CARD_CHART: u32 = 385;
+const ID_DEV_CARD_TIME: u32 = 386;
+const ID_DEV_COLOR_DROP: u32 = 387;
+const ID_DEV_GLOW: u32 = 388;
+const ID_DEV_THRESHOLD_DROP: u32 = 389;
+const ID_DEV_RED_ICON: u32 = 390;
+const ID_DEV_ALERTS: u32 = 391;
+const ID_DEV_JOIN_DROP: u32 = 392;
+const ID_DEV_UNMERGE: u32 = 393;
+const ID_DEV_RESET_HISTORY: u32 = 394;
+const ID_DEV_SAVE_PROFILE_DROP: u32 = 395;
+
+// New-device defaults section
+const ID_PROF_TAB_BASE: u32 = 400; // + 0..4
+const ID_PROF_FOLLOW: u32 = 410;
+const ID_PROF_CARD_OPEN_DROP: u32 = 411;
+const ID_PROF_CARD_CHART: u32 = 412;
+const ID_PROF_CARD_TIME: u32 = 413;
+const ID_PROF_COLOR_DROP: u32 = 414;
+const ID_PROF_GLOW: u32 = 415;
+const ID_PROF_THRESHOLD_DROP: u32 = 416;
+const ID_PROF_RED_ICON: u32 = 417;
+const ID_PROF_ALERTS: u32 = 418;
+
+// General & Settings section
+const ID_INTERVAL_DROP: u32 = 500;
+const ID_KEEP_LEVEL_DROP: u32 = 501;
+const ID_ON_CHANGE: u32 = 502;
+const ID_PAUSE_IN_GAMES: u32 = 503;
+const ID_MOUSE_DPI: u32 = 504;
+const ID_PS_BT: u32 = 505;
+const ID_SAME_NAME_PROMPT: u32 = 506;
+const ID_SOUND_TOGGLE: u32 = 507;
+const ID_SOUND_IMPORT: u32 = 508;
+const ID_SOUND_TEST: u32 = 509;
+const ID_SOUND_RESET: u32 = 510;
+const ID_LANG_DROP: u32 = 511;
+const ID_LANG_NEW: u32 = 512;
+const ID_LANG_FOLDER: u32 = 513;
+const ID_AUTOSTART: u32 = 514;
+const ID_AUTO_UPDATE: u32 = 515;
+const ID_SILENT_UPDATE: u32 = 516;
+
+// Help section
+const ID_CHECK_UPDATES: u32 = 600;
+const ID_VERSIONS: u32 = 601;
+const ID_REQUEST: u32 = 602;
+const ID_HELP_GITHUB: u32 = 603;
+const ID_HELP_DISCORD: u32 = 604;
+const ID_HELP_FREE: u32 = 605;
+const ID_RELEASE_BASE: u32 = 610; // + index (0..5)
+
+struct Win {
+    hwnd: HWND,
+    theme: Theme,
+    s: f32,
+    fonts: Fonts,
+    buf: Option<Buffer>,
+    hits: Hits,
+    hover: Option<u32>,
+    tracking: bool,
+    section: Section,
+    selected_device: Option<String>,
+    selected_profile: usize,
+    scroll: i32,
+    content_h: i32,
+    snap: Snapshot,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
+    WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut w| w.as_mut().map(f)))
+}
+
+struct LayoutCtx<'a> {
+    b: &'a mut Buffer,
+    fonts: &'a mut Fonts,
+    hits: &'a mut Hits,
+    theme: Theme,
+    s: f32,
+    hover: Option<u32>,
+    x: i32,
+    w: i32,
+    y: i32,
+    view_top: i32,
+    view_bottom: i32,
+}
+
+impl LayoutCtx<'_> {
+    fn px(&self, v: f32) -> i32 {
+        (v * self.s).round() as i32
+    }
+
+    fn hit(&mut self, r: RECT, id: u32) {
+        let clipped = RECT {
+            left: r.left,
+            top: r.top.max(self.view_top),
+            right: r.right,
+            bottom: r.bottom.min(self.view_bottom),
+        };
+        if clipped.bottom > clipped.top && clipped.right > clipped.left {
+            self.hits.add(clipped, id);
+        }
+    }
+
+    fn hover_f(&self, id: u32) -> f32 {
+        if self.hover == Some(id) { 1.0 } else { 0.0 }
+    }
+
+    fn visible(&self, y: i32, h: i32) -> bool {
+        y + h > self.view_top && y < self.view_bottom
+    }
+
+    fn section_heading(&mut self, text: &str) {
+        let h = self.px(28.0);
+        if self.visible(self.y, h) {
+            let f = self.fonts.get(self.px(13.0), 600, Face::Text);
+            self.b.text(text, f, self.theme.dim, rect(self.x + self.px(2.0), self.y + self.px(6.0), self.w, h), DT_LEFT | DT_SINGLELINE);
+        }
+        self.y += h + self.px(4.0);
+    }
+
+    fn card_frame(&mut self, h: i32) -> RECT {
+        let r = rect(self.x, self.y, self.w, h);
+        if self.visible(self.y, h) {
+            self.b.card(r.left as f32, r.top as f32, self.w as f32, h as f32, 6.0 * self.s, self.theme.card, self.theme.stroke);
+        }
+        self.y += h + self.px(6.0);
+        r
+    }
+
+    fn toggle_row(&mut self, id: u32, label: &str, on: bool, enabled: bool) {
+        let h = self.px(48.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let tw = self.px(46.0);
+        let trc = rect(r.right - pad - tw, r.top + (h - self.px(28.0)) / 2, tw, self.px(28.0));
+        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
+        let fg = if enabled { self.theme.text } else { self.theme.faint };
+        self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: trc.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let hv = if enabled { self.hover_f(id) } else { 0.0 };
+        gui::toggle(self.b, &self.theme, self.s, trc, on, hv, enabled);
+        if enabled {
+            self.hit(r, id);
+        }
+    }
+
+    fn dropdown_row(&mut self, id: u32, label: &str, current: &str, enabled: bool) {
+        let h = self.px(50.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let dw = self.px(210.0).min(self.w / 2);
+        let dh = self.px(32.0);
+        let drc = rect(r.right - pad - dw, r.top + (h - dh) / 2, dw, dh);
+        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
+        let fg = if enabled { self.theme.text } else { self.theme.faint };
+        self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: drc.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let hv = if enabled { self.hover_f(id) } else { 0.0 };
+        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drc, current, hv, enabled);
+        if enabled {
+            self.hit(drc, id);
+        }
+    }
+
+    fn button_row(&mut self, id: u32, label: &str, btn_label: &str, primary: bool, enabled: bool) {
+        let h = self.px(50.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
+        let bw = (self.b.measure(btn_label, f).cx + self.px(28.0)).clamp(self.px(92.0), self.px(230.0));
+        let bh = self.px(32.0);
+        let brc = rect(r.right - pad - bw, r.top + (h - bh) / 2, bw, bh);
+        let fg = if enabled { self.theme.text } else { self.theme.faint };
+        self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: brc.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let hv = if enabled { self.hover_f(id) } else { 0.0 };
+        gui::button(self.b, self.fonts, &self.theme, self.s, brc, btn_label, primary, hv, enabled);
+        if enabled {
+            self.hit(brc, id);
+        }
+    }
+
+    fn action_buttons_row(&mut self, label: &str, buttons: &[(u32, &str, bool, bool)]) {
+        let h = self.px(50.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let gap = self.px(8.0);
+        let bh = self.px(30.0);
+        let f = self.fonts.get(self.px(13.0), 400, Face::Text);
+        let mut right = r.right - pad;
+        for &(id, text, primary, enabled) in buttons.iter().rev() {
+            let bw = (self.b.measure(text, f).cx + self.px(22.0)).max(self.px(64.0));
+            let brc = rect(right - bw, r.top + (h - bh) / 2, bw, bh);
+            let hv = if enabled { self.hover_f(id) } else { 0.0 };
+            gui::button(self.b, self.fonts, &self.theme, self.s, brc, text, primary, hv, enabled);
+            if enabled {
+                self.hit(brc, id);
+            }
+            right = brc.left - gap;
+        }
+        let lf = self.fonts.get(self.px(14.0), 400, Face::Text);
+        self.b.text(label, lf, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    fn stepper_dropdown_row(&mut self, label: &str, value_text: &str, id_dec: u32, can_dec: bool, id_drop: u32, id_inc: u32, can_inc: bool, enabled: bool) {
+        let h = self.px(50.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let gap = self.px(6.0);
+        let bh = self.px(32.0);
+        let sq = self.px(32.0);
+        let dw = self.px(160.0);
+        let cy = r.top + (h - bh) / 2;
+        let inc_r = rect(r.right - pad - sq, cy, sq, bh);
+        let drop_r = rect(inc_r.left - gap - dw, cy, dw, bh);
+        let dec_r = rect(drop_r.left - gap - sq, cy, sq, bh);
+        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
+        let fg = if enabled { self.theme.text } else { self.theme.faint };
+        self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: dec_r.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        gui::button(self.b, self.fonts, &self.theme, self.s, dec_r, "-", false, if enabled && can_dec { self.hover_f(id_dec) } else { 0.0 }, enabled && can_dec);
+        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drop_r, value_text, if enabled { self.hover_f(id_drop) } else { 0.0 }, enabled);
+        gui::button(self.b, self.fonts, &self.theme, self.s, inc_r, "+", false, if enabled && can_inc { self.hover_f(id_inc) } else { 0.0 }, enabled && can_inc);
+        if enabled {
+            if can_dec {
+                self.hit(dec_r, id_dec);
+            }
+            self.hit(drop_r, id_drop);
+            if can_inc {
+                self.hit(inc_r, id_inc);
+            }
+        }
+    }
+
+    fn pills_row(&mut self, label: &str, items: &[(u32, String, bool, bool)]) {
+        let h = self.px(50.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let gap = self.px(6.0);
+        let ph = self.px(30.0);
+        let f = self.fonts.get(self.px(13.0), 400, Face::Text);
+        let mut right = r.right - pad;
+        for (id, text, active, enabled) in items.iter().rev() {
+            let pw = (self.b.measure(text, f).cx + self.px(20.0)).max(self.px(44.0));
+            let prc = rect(right - pw, r.top + (h - ph) / 2, pw, ph);
+            let hv = if *enabled { self.hover_f(*id) } else { 0.0 };
+            gui::pill(self.b, self.fonts, &self.theme, self.s, prc, text, *active, hv, *enabled);
+            if *enabled {
+                self.hit(prc, *id);
+            }
+            right = prc.left - gap;
+        }
+        let lf = self.fonts.get(self.px(14.0), 400, Face::Text);
+        self.b.text(label, lf, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    fn info_row(&mut self, text: &str) {
+        let h = self.px(42.0);
+        let r = self.card_frame(h);
+        if !self.visible(r.top, h) {
+            return;
+        }
+        let pad = self.px(16.0);
+        let f = self.fonts.get(self.px(13.0), 400, Face::Text);
+        self.b.text(text, f, self.theme.dim, RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+impl Win {
+    fn new(hwnd: HWND, theme: Theme, s: f32, section: Section, device_key: Option<String>) -> Self {
+        Self {
+            hwnd,
+            theme,
+            s,
+            fonts: Fonts::default(),
+            buf: None,
+            hits: Hits::default(),
+            hover: None,
+            tracking: false,
+            section,
+            selected_device: device_key,
+            selected_profile: 0,
+            scroll: 0,
+            content_h: 0,
+            snap: Snapshot::default(),
+        }
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        (v * self.s).round() as i32
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn send_cmd(&self, cmd: &str) {
+        let _ = send_to_taskbar(self.hwnd, COPY_CMD, cmd.as_bytes());
+    }
+
+    fn apply_snapshot(&mut self, snap: Snapshot) {
+        let lang_changed = self.snap.lang != snap.lang;
+        self.snap = snap;
+        if lang_changed {
+            crate::i18n::set_language(&self.snap.lang);
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{} - BatteryHub", tr("Settings"))));
+            }
+        }
+        if let Some(sel) = &self.selected_device {
+            if !self.snap.devices.iter().any(|(d, _)| &d.key == sel) {
+                self.selected_device = self.snap.devices.first().map(|(d, _)| d.key.clone());
+            }
+        } else {
+            self.selected_device = self.snap.devices.first().map(|(d, _)| d.key.clone());
+        }
+        self.invalidate();
+    }
+
+    fn current_device(&self) -> Option<(usize, &DeviceStatus)> {
+        if let Some(key) = &self.selected_device
+            && let Some((i, (d, _))) = self.snap.devices.iter().enumerate().find(|(_, (d, _))| &d.key == key)
+        {
+            return Some((i, d));
+        }
+        self.snap.devices.first().map(|(d, _)| (0, d))
+    }
+
+    fn max_scroll(&self, client_h: i32) -> i32 {
+        let header_h = self.px(64.0);
+        let view_h = (client_h - header_h - self.px(12.0)).max(1);
+        (self.content_h - view_h).max(0)
+    }
+
+    fn paint(&mut self, hdc: HDC) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+        if self.buf.as_ref().is_none_or(|b| b.size() != (w, h)) {
+            self.buf = Buffer::new(w, h);
+        }
+        let Some(mut b) = self.buf.take() else { return };
+        let t = self.theme;
+        self.hits.clear();
+        b.clear(t.bg);
+
+        let nav_w = self.px(218.0);
+        let header_h = self.px(64.0);
+        let pad = self.px(24.0);
+        let content_x = nav_w + pad;
+        let content_w = (w - nav_w - 2 * pad - self.px(8.0)).max(self.px(260.0));
+        let view_top = header_h;
+        let view_bottom = h - self.px(10.0);
+
+        // Clamp scroll before drawing
+        let max_sc = self.max_scroll(h);
+        self.scroll = self.scroll.clamp(0, max_sc);
+
+        // Paint scrollable page content first (painter's algorithm: header covers top overhang cleanly).
+        let start_y = view_top - self.scroll;
+        let end_y = {
+            let mut ctx = LayoutCtx {
+                b: &mut b,
+                fonts: &mut self.fonts,
+                hits: &mut self.hits,
+                theme: t,
+                s: self.s,
+                hover: self.hover,
+                x: content_x,
+                w: content_w,
+                y: start_y,
+                view_top,
+                view_bottom,
+            };
+            match self.section {
+                Section::Widget => paint_widget(&mut ctx, &self.snap),
+                Section::Sensors => paint_sensors(&mut ctx, &self.snap),
+                Section::Devices => paint_devices(&mut ctx, &self.snap, self.selected_device.as_deref()),
+                Section::Defaults => paint_defaults(&mut ctx, self.selected_profile),
+                Section::General => paint_general(&mut ctx, &self.snap),
+                Section::Help => paint_help(&mut ctx, &self.snap),
+            }
+            ctx.y + self.px(16.0)
+        };
+        self.content_h = (end_y - start_y).max(0);
+        let max_sc = self.max_scroll(h);
+        if self.scroll > max_sc {
+            self.scroll = max_sc;
+        }
+
+        // Paint fixed header band & bottom edge band over any scrolled overflow
+        b.fill(nav_w, 0, w - nav_w, view_top, t.bg);
+        b.fill(nav_w, view_bottom, w - nav_w, h - view_bottom, t.bg);
+        let tf = self.fonts.get(self.px(22.0), 600, Face::Display);
+        b.text(&self.section.label(), tf, t.text, rect(content_x, self.px(18.0), content_w, self.px(34.0)), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // Scrollbar thumb when needed
+        if max_sc > 0 {
+            let track_h = (view_bottom - view_top).max(1) as f32;
+            let thumb_h = (track_h * track_h / self.content_h.max(1) as f32).clamp(28.0 * self.s, track_h);
+            let frac = self.scroll as f32 / max_sc as f32;
+            let ty = view_top as f32 + frac * (track_h - thumb_h);
+            let tw = 4.0 * self.s;
+            b.rrect(w as f32 - 8.0 * self.s - tw, ty, tw, thumb_h, tw / 2.0, t.faint, 0.55);
+        }
+
+        // Left sidebar
+        b.fill(0, 0, nav_w, h, t.bg);
+        b.fill(nav_w - 1, 0, 1, h, t.stroke);
+        let brand_f = self.fonts.get(self.px(16.0), 600, Face::Display);
+        b.text("BatteryHub", brand_f, t.text, rect(self.px(18.0), self.px(18.0), nav_w - self.px(36.0), self.px(24.0)), DT_LEFT | DT_SINGLELINE);
+        let ver_f = self.fonts.get(self.px(11.0), 400, Face::Text);
+        b.text(&format!("v{}", crate::install::VERSION), ver_f, t.faint, rect(self.px(18.0), self.px(42.0), nav_w - self.px(36.0), self.px(16.0)), DT_LEFT | DT_SINGLELINE);
+
+        let mut ny = self.px(70.0);
+        let nh = self.px(38.0);
+        for (i, sec) in Section::ALL.into_iter().enumerate() {
+            let id = ID_NAV_BASE + i as u32;
+            let nr = rect(self.px(10.0), ny, nav_w - self.px(20.0), nh);
+            let hv = if self.hover == Some(id) { 1.0 } else { 0.0 };
+            gui::nav_item(&mut b, &mut self.fonts, &t, self.s, nr, sec.icon(), &sec.label(), self.section == sec, hv);
+            self.hits.add(nr, id);
+            ny += nh + self.px(4.0);
+        }
+
+        b.blit(hdc);
+        self.buf = Some(b);
+    }
+
+    fn popup_choice(&self, anchor: RECT, items: &[(String, bool, bool)]) -> Option<usize> {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return None };
+            for (i, (label, checked, enabled)) in items.iter().enumerate() {
+                let mut flags = MF_STRING;
+                if *checked {
+                    flags |= MF_CHECKED;
+                }
+                if !*enabled {
+                    flags |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(label.as_str()));
+            }
+            let mut pt = POINT { x: anchor.left, y: anchor.bottom };
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            ui::set_menu_theme(self.hwnd, self.theme.dark);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, None, self.hwnd, None).0 as usize;
+            let _ = DestroyMenu(menu);
+            cmd.checked_sub(1)
+        }
+    }
+
+    fn on_click(&mut self, id: u32) {
+        let anchor = self.hits.rect_of(id).unwrap_or_default();
+        match id {
+            id if (ID_NAV_BASE..ID_NAV_BASE + Section::ALL.len() as u32).contains(&id) => {
+                let sec = Section::ALL[(id - ID_NAV_BASE) as usize];
+                if self.section != sec {
+                    self.section = sec;
+                    self.scroll = 0;
+                    self.hover = None;
+                    self.invalidate();
+                }
+            }
+            // Widget
+            ID_SHOW_EMPTY => self.send_cmd("toggle:show_empty"),
+            ID_ICONS_MODE => self.send_cmd("toggle:icons_mode"),
+            ID_BACKGROUND => self.send_cmd("toggle:background"),
+            ID_GREY_CARD => self.send_cmd("toggle:grey_card"),
+            ID_COMPACT => self.send_cmd("toggle:compact"),
+            id if (ID_SIDE_BASE..ID_SIDE_BASE + 4).contains(&id) => {
+                self.send_cmd(&format!("set:side:{}", id - ID_SIDE_BASE));
+            }
+            ID_OFFSET_DEC => self.send_cmd("action:offset_right"),
+            ID_OFFSET_INC => self.send_cmd("action:offset_left"),
+            ID_OFFSET_DROP => {
+                let presets: [u32; 11] = [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200];
+                let mut items: Vec<_> = presets
+                    .iter()
+                    .map(|&px| {
+                        let lbl = if px == 0 { tr("Next to the notification area") } else { trf("{px} px to the left", &[("px", &px.to_string())]) };
+                        (lbl, px == self.snap.offset, true)
+                    })
+                    .collect();
+                items.push((tr("Move 10 px left"), false, self.snap.offset < POSITION_MAX));
+                items.push((tr("Move 10 px right"), false, self.snap.offset > 0));
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    if i < presets.len() {
+                        self.send_cmd(&format!("set:offset:{}", presets[i]));
+                    } else if i == presets.len() {
+                        self.send_cmd("action:offset_left");
+                    } else {
+                        self.send_cmd("action:offset_right");
+                    }
+                }
+            }
+            ID_BEGIN_MOVE => self.send_cmd("action:begin_move"),
+            ID_HEIGHT_DEC => self.send_cmd("action:height_up"),
+            ID_HEIGHT_INC => self.send_cmd("action:height_down"),
+            ID_HEIGHT_DROP => {
+                let presets: [i32; 7] = [-15, -10, -5, 0, 5, 10, 15];
+                let mut items: Vec<_> = presets.iter().map(|&px| (height_label(px), px == self.snap.offset_y, true)).collect();
+                items.push((tr("Move 10 px up"), false, self.snap.offset_y > -HEIGHT_MAX));
+                items.push((tr("Move 10 px down"), false, self.snap.offset_y < HEIGHT_MAX));
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    if i < presets.len() {
+                        self.send_cmd(&format!("set:offset_y:{}", presets[i]));
+                    } else if i == presets.len() {
+                        self.send_cmd("action:height_up");
+                    } else {
+                        self.send_cmd("action:height_down");
+                    }
+                }
+            }
+            ID_MONITOR_DROP => {
+                let mut items = vec![
+                    (tr("All monitors"), self.snap.choice == "all", true),
+                    (tr("Main monitor only"), self.snap.choice == "main" || self.snap.choice == self.snap.primary_monitor_id, true),
+                ];
+                for (id, label) in &self.snap.monitors {
+                    items.push((trf("{monitor} only", &[("monitor", label)]), self.snap.choice == *id, true));
+                }
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    let val = match i {
+                        0 => "all",
+                        1 => "main",
+                        n => self.snap.monitors[n - 2].0.as_str(),
+                    };
+                    self.send_cmd(&format!("set:monitor:{val}"));
+                }
+            }
+            ID_MIRRORING => self.send_cmd("toggle:mirroring"),
+            ID_LOCK_ORDER => self.send_cmd("toggle:lock_order"),
+            ID_RING => self.send_cmd("toggle:ring"),
+            ID_SHOW_BAR => self.send_cmd("toggle:show_bar"),
+            ID_SHOW_PERCENT => self.send_cmd("toggle:show_percent"),
+            ID_TEXT_SIZE_DROP => {
+                let cur = if self.snap.text_size == 0 { TEXT_SIZE_DEFAULT } else { self.snap.text_size };
+                let items: Vec<_> = TEXT_SIZES.iter().map(|(sz, lbl)| (tr(lbl), *sz == cur, true)).collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    self.send_cmd(&format!("set:text_size:{}", TEXT_SIZES[i].0));
+                }
+            }
+            ID_TEXT_BOLD => self.send_cmd("toggle:text_bold"),
+            ID_CHARGE_ANIM => self.send_cmd("toggle:charge_anim"),
+            ID_LEVEL_COLORS => self.send_cmd("toggle:level_colors"),
+            ID_BADGES => self.send_cmd("toggle:badges"),
+            ID_CAPTIONS => self.send_cmd("toggle:captions"),
+            // Sensors & Temperature
+            ID_LOADS => self.send_cmd("toggle:loads"),
+            ID_NET => self.send_cmd("toggle:net"),
+            ID_CPU_TEMP => self.send_cmd("toggle:cpu_temp"),
+            ID_GPU_TEMP => self.send_cmd("toggle:gpu_temp"),
+            ID_CPU_ADMIN => self.send_cmd("action:cpu_admin"),
+            ID_CPU_REMOVE => self.send_cmd("action:cpu_remove"),
+            ID_TEMP_TEXT => self.send_cmd("toggle:temp_text"),
+            ID_HOT_DROP => {
+                let chosen = if self.snap.hot_from == 0 { crate::sysmon::HOT_C } else { self.snap.hot_from };
+                let units = self.snap.units();
+                let items: Vec<_> = HOT_CHOICES
+                    .iter()
+                    .map(|&t| (if t < 0 { tr("Never") } else { units.display(f64::from(t)) }, t == chosen, true))
+                    .collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    self.send_cmd(&format!("set:hot_from:{}", HOT_CHOICES[i]));
+                }
+            }
+            ID_UNIT_C => self.send_cmd("set:temp_unit:c"),
+            ID_UNIT_F => self.send_cmd("set:temp_unit:f"),
+            // Devices
+            id if (ID_DEV_PICK_BASE..ID_DEV_PICK_BASE + 64).contains(&id) => {
+                let idx = (id - ID_DEV_PICK_BASE) as usize;
+                if let Some((d, _)) = self.snap.devices.get(idx) {
+                    self.selected_device = Some(d.key.clone());
+                    self.invalidate();
+                }
+            }
+            ID_DEV_DASHBOARD | ID_DEV_SPEED_TEST | ID_DEV_RENAME | ID_DEV_RESET_NAME | ID_DEV_CUSTOM_ICON | ID_DEV_RESET_ICON | ID_DEV_BUDS_DROP | ID_DEV_SHOW | ID_DEV_KEEP
+            | ID_DEV_BATTERY_ONLY | ID_DEV_RISE_CHARGING | ID_DEV_MOVE_BACK | ID_DEV_MOVE_ON | ID_DEV_CARD_OPEN_DROP | ID_DEV_CARD_DISMISS_DROP | ID_DEV_CARD_CHART
+            | ID_DEV_CARD_TIME | ID_DEV_COLOR_DROP | ID_DEV_GLOW | ID_DEV_THRESHOLD_DROP | ID_DEV_RED_ICON | ID_DEV_ALERTS | ID_DEV_JOIN_DROP | ID_DEV_UNMERGE
+            | ID_DEV_RESET_HISTORY | ID_DEV_SAVE_PROFILE_DROP => {
+                let Some((idx, dev)) = self.current_device().map(|(i, d)| (i, d.clone())) else { return };
+                self.handle_device_click(id, idx, &dev, anchor);
+            }
+            // New-device defaults
+            id if (ID_PROF_TAB_BASE..ID_PROF_TAB_BASE + DeviceProfile::ALL.len() as u32).contains(&id) => {
+                self.selected_profile = (id - ID_PROF_TAB_BASE) as usize;
+                self.invalidate();
+            }
+            ID_PROF_FOLLOW | ID_PROF_CARD_OPEN_DROP | ID_PROF_CARD_CHART | ID_PROF_CARD_TIME | ID_PROF_COLOR_DROP | ID_PROF_GLOW | ID_PROF_THRESHOLD_DROP | ID_PROF_RED_ICON
+            | ID_PROF_ALERTS => {
+                self.handle_profile_click(id, anchor);
+            }
+            // General
+            ID_INTERVAL_DROP => {
+                let items: Vec<_> = INTERVALS.iter().map(|(m, lbl)| (tr(lbl), *m == self.snap.refresh_minutes, true)).collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    self.send_cmd(&format!("set:interval:{}", INTERVALS[i].0));
+                }
+            }
+            ID_KEEP_LEVEL_DROP => {
+                let items: Vec<_> = KEEP_LEVEL_HOURS.iter().map(|(h, lbl)| (tr(lbl), *h == self.snap.keep_hours, true)).collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    self.send_cmd(&format!("set:keep_hours:{}", KEEP_LEVEL_HOURS[i].0));
+                }
+            }
+            ID_ON_CHANGE => self.send_cmd("toggle:on_change"),
+            ID_PAUSE_IN_GAMES => self.send_cmd("toggle:pause_in_games"),
+            ID_MOUSE_DPI => self.send_cmd("toggle:mouse_dpi"),
+            ID_PS_BT => self.send_cmd("toggle:ps_bt"),
+            ID_SAME_NAME_PROMPT => self.send_cmd("toggle:same_name_prompt"),
+            ID_SOUND_TOGGLE => self.send_cmd("toggle:sound"),
+            ID_SOUND_IMPORT => self.send_cmd("action:sound_import"),
+            ID_SOUND_TEST => self.send_cmd("action:sound_test"),
+            ID_SOUND_RESET => self.send_cmd("action:sound_reset"),
+            ID_LANG_DROP => {
+                let langs = crate::i18n::available();
+                let codes: Vec<String> = langs.iter().map(|(c, _)| c.clone()).collect();
+                let auto = crate::i18n::pick(&crate::i18n::windows_language(), &codes);
+                let auto_name = langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto.as_str(), |(_, n)| n.as_str());
+                let mut items = vec![(format!("{} ({auto_name})", tr("Windows language")), self.snap.lang.is_empty(), true)];
+                for (code, name) in &langs {
+                    items.push((name.clone(), self.snap.lang.eq_ignore_ascii_case(code), true));
+                }
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    let code = if i == 0 { "" } else { langs[i - 1].0.as_str() };
+                    self.send_cmd(&format!("set:lang:{code}"));
+                }
+            }
+            ID_LANG_NEW => self.send_cmd("action:lang_new"),
+            ID_LANG_FOLDER => self.send_cmd("action:lang_folder"),
+            ID_AUTOSTART => self.send_cmd("toggle:autostart"),
+            ID_AUTO_UPDATE => self.send_cmd("toggle:auto_update"),
+            ID_SILENT_UPDATE => self.send_cmd("toggle:silent_update"),
+            // Help
+            ID_CHECK_UPDATES => self.send_cmd("action:check_updates"),
+            ID_VERSIONS => self.send_cmd("action:versions"),
+            ID_REQUEST => crate::report_window::show(),
+            ID_HELP_GITHUB => self.send_cmd("action:help_github"),
+            ID_HELP_DISCORD => self.send_cmd("action:help_discord"),
+            ID_HELP_FREE => self.send_cmd("action:help_free"),
+            id if (ID_RELEASE_BASE..ID_RELEASE_BASE + 5).contains(&id) => {
+                self.send_cmd(&format!("action:help_release:{}", id - ID_RELEASE_BASE));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_device_click(&self, id: u32, idx: usize, d: &DeviceStatus, anchor: RECT) {
+        let key = &d.key;
+        let send = |action: &str| self.send_cmd(&format!("dev:{idx}:{action}"));
+        match id {
+            ID_DEV_DASHBOARD => send("dashboard"),
+            ID_DEV_SPEED_TEST => send("speed_test"),
+            ID_DEV_RENAME => send("rename"),
+            ID_DEV_RESET_NAME => send("reset_name"),
+            ID_DEV_CUSTOM_ICON => send("custom_icon"),
+            ID_DEV_RESET_ICON => send("reset_icon"),
+            ID_DEV_SHOW => send("toggle_show"),
+            ID_DEV_KEEP => send("toggle_keep"),
+            ID_DEV_BATTERY_ONLY => send("toggle_battery_only"),
+            ID_DEV_RISE_CHARGING => send("toggle_rise_charging"),
+            ID_DEV_MOVE_BACK => send("move_back"),
+            ID_DEV_MOVE_ON => send("move_on"),
+            ID_DEV_CARD_CHART => send("toggle_card_chart"),
+            ID_DEV_CARD_TIME => send("toggle_card_time"),
+            ID_DEV_GLOW => send("toggle_glow"),
+            ID_DEV_RED_ICON => send("toggle_red_icon"),
+            ID_DEV_ALERTS => send("alerts"),
+            ID_DEV_UNMERGE => send("unmerge"),
+            ID_DEV_RESET_HISTORY => send("reset_history"),
+            ID_DEV_BUDS_DROP => {
+                let cur = settings::buds_style(SETTINGS_KEY, key);
+                let items: Vec<_> = BudsStyle::ALL.iter().map(|(st, lbl)| (tr(lbl), *st == cur, true)).collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("buds:{i}"));
+                }
+            }
+            ID_DEV_CARD_OPEN_DROP => {
+                let cur = settings::card_open(SETTINGS_KEY, key);
+                let modes = [CardOpen::HoverCard, CardOpen::HoverTip, CardOpen::Click, CardOpen::Nothing];
+                let items: Vec<_> = modes.iter().map(|m| (card_open_label(*m), *m == cur, true)).collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("card_open:{}", modes[i] as u32));
+                }
+            }
+            ID_DEV_CARD_DISMISS_DROP => {
+                let cur = settings::card_dismiss(SETTINGS_KEY, key);
+                let items = vec![
+                    (tr("When the mouse leaves the card"), cur == CardDismiss::Away, true),
+                    (tr("When I click elsewhere (like Control Center)"), cur == CardDismiss::OutsideClick, true),
+                ];
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(if i == 0 { "card_dismiss:away" } else { "card_dismiss:click" });
+                }
+            }
+            ID_DEV_COLOR_DROP => {
+                let cur = settings::icon_color(SETTINGS_KEY, key);
+                let brand_ok = settings::brand_rgb(d.vid).is_some();
+                let mut items = vec![
+                    (tr("Taskbar colour"), cur == IconColor::Taskbar, true),
+                    (tr("Brand colour"), cur == IconColor::Brand && brand_ok, brand_ok),
+                ];
+                let mut preset = false;
+                for (name, (r, g, b)) in settings::PRESETS {
+                    let on = cur == IconColor::Rgb(r, g, b);
+                    preset |= on;
+                    items.push((tr(name), on, true));
+                }
+                let own = matches!(cur, IconColor::Rgb(..)) && !preset;
+                items.push((tr("Custom colour..."), own, true));
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    match i {
+                        0 => send("color:taskbar"),
+                        1 => send("color:brand"),
+                        n if n >= 2 && n < 2 + settings::PRESETS.len() => send(&format!("color:preset:{}", n - 2)),
+                        _ => send("color:custom"),
+                    }
+                }
+            }
+            ID_DEV_THRESHOLD_DROP => {
+                let cur = settings::threshold(SETTINGS_KEY, key);
+                let items: Vec<_> = settings::THRESHOLDS
+                    .iter()
+                    .map(|t| {
+                        let def = if *t == settings::DEFAULT_THRESHOLD { format!("  ({})", tr("default")) } else { String::new() };
+                        (format!("{t}%{def}"), *t == cur, true)
+                    })
+                    .collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("threshold:{}", settings::THRESHOLDS[i]));
+                }
+            }
+            ID_DEV_JOIN_DROP => {
+                let merged = settings::merged_targets(SETTINGS_KEY);
+                let all: Vec<&DeviceStatus> = self.snap.devices.iter().map(|(x, _)| x).chain(self.snap.off.iter()).take(settings::MERGE_STRIDE).collect();
+                let targets: Vec<usize> = (0..all.len()).filter(|&j| j != idx && !all[j].is_system() && !settings::is_merged(&merged, &all[j].key)).collect();
+                let items: Vec<_> = targets
+                    .iter()
+                    .map(|&j| {
+                        let other = all[j];
+                        let gone = if j < self.snap.devices.len() { String::new() } else { format!(", {}", tr("Disconnected")) };
+                        (format!("{} ({}{gone})", other.name, other.via), false, true)
+                    })
+                    .collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("join:{}", targets[i]));
+                }
+            }
+            ID_DEV_SAVE_PROFILE_DROP => {
+                let defaults = settings::NewDeviceDefaults::from_device(SETTINGS_KEY, key);
+                let items: Vec<_> = DeviceProfile::ALL
+                    .iter()
+                    .map(|p| (p.label(), p.stored(SETTINGS_KEY) == Some(defaults), true))
+                    .collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("save_profile:{i}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_profile_click(&self, id: u32, anchor: RECT) {
+        let p_idx = self.selected_profile.min(DeviceProfile::ALL.len() - 1);
+        let profile = DeviceProfile::ALL[p_idx];
+        let values = profile.current(SETTINGS_KEY);
+        let send = |action: &str| self.send_cmd(&format!("profile:{p_idx}:{action}"));
+        match id {
+            ID_PROF_FOLLOW => send("follow"),
+            ID_PROF_CARD_CHART => send("toggle_chart"),
+            ID_PROF_CARD_TIME => send("toggle_time"),
+            ID_PROF_GLOW => send("toggle_glow"),
+            ID_PROF_RED_ICON => send("toggle_red"),
+            ID_PROF_ALERTS => send("alerts"),
+            ID_PROF_CARD_OPEN_DROP => {
+                let modes = [CardOpen::HoverCard, CardOpen::HoverTip, CardOpen::Click, CardOpen::Nothing];
+                let items: Vec<_> = modes.iter().map(|m| (card_open_label(*m), *m == values.open, true)).collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("card_open:{}", modes[i] as u32));
+                }
+            }
+            ID_PROF_COLOR_DROP => {
+                let cur = values.color;
+                let mut items = vec![(tr("Taskbar colour"), cur == IconColor::Taskbar, true), (tr("Brand colour"), cur == IconColor::Brand, true)];
+                let mut preset = false;
+                for (name, (r, g, b)) in settings::PRESETS {
+                    let on = cur == IconColor::Rgb(r, g, b);
+                    preset |= on;
+                    items.push((tr(name), on, true));
+                }
+                let own = matches!(cur, IconColor::Rgb(..)) && !preset;
+                items.push((tr("Custom colour..."), own, true));
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    match i {
+                        0 => send("color:taskbar"),
+                        1 => send("color:brand"),
+                        n if n >= 2 && n < 2 + settings::PRESETS.len() => send(&format!("color:preset:{}", n - 2)),
+                        _ => send("color:custom"),
+                    }
+                }
+            }
+            ID_PROF_THRESHOLD_DROP => {
+                let items: Vec<_> = settings::THRESHOLDS
+                    .iter()
+                    .map(|t| {
+                        let def = if *t == settings::DEFAULT_THRESHOLD { format!("  ({})", tr("default")) } else { String::new() };
+                        (format!("{t}%{def}"), *t == values.threshold, true)
+                    })
+                    .collect();
+                if let Some(i) = self.popup_choice(anchor, &items) {
+                    send(&format!("threshold:{}", settings::THRESHOLDS[i]));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn card_open_label(mode: CardOpen) -> String {
+    match mode {
+        CardOpen::HoverCard | CardOpen::HoverTip => format!("{} · {}", tr("On hover"), tr(mode.label())),
+        _ => tr(mode.label()),
+    }
+}
+
+fn offset_label(px: u32) -> String {
+    if px == 0 {
+        tr("Next to the notification area")
+    } else if [20, 40, 60, 80, 100, 120, 140, 160, 180, 200].contains(&px) {
+        trf("{px} px to the left", &[("px", &px.to_string())])
+    } else {
+        trf("Custom: {px} px to the left", &[("px", &px.to_string())])
+    }
+}
+
+fn height_label(px: i32) -> String {
+    match px {
+        0 => tr("Centred"),
+        p if [-15, -10, -5].contains(&p) => trf("{px} px up", &[("px", &(-p).to_string())]),
+        p if [5, 10, 15].contains(&p) => trf("{px} px down", &[("px", &p.to_string())]),
+        p if p < 0 => trf("Custom: {px} px up", &[("px", &(-p).to_string())]),
+        p => trf("Custom: {px} px down", &[("px", &p.to_string())]),
+    }
+}
+
+fn paint_widget(c: &mut LayoutCtx<'_>, s: &Snapshot) {
+    // Style & appearance
+    c.toggle_row(ID_RING, &tr("Ring style (icon inside a ring filled to the level)"), s.ring, true);
+    c.toggle_row(ID_SHOW_BAR, &tr("Show battery bar"), s.show_bar, true);
+    c.toggle_row(ID_SHOW_PERCENT, &tr("Show battery percentage"), s.show_percent, true);
+    let compact_usable = !s.ring && !s.show_bar && s.show_percent && !s.vertical;
+    c.toggle_row(ID_COMPACT, &tr("Icons above percentages (narrower)"), s.compact, compact_usable);
+    let cur_sz = if s.text_size == 0 { TEXT_SIZE_DEFAULT } else { s.text_size };
+    let sz_label = TEXT_SIZES.iter().find(|(sz, _)| *sz == cur_sz).map_or_else(|| format!("{cur_sz} px"), |(_, l)| tr(l));
+    c.dropdown_row(ID_TEXT_SIZE_DROP, &tr("Percentage text size"), &sz_label, true);
+    c.toggle_row(ID_TEXT_BOLD, &tr("Bold percentage text"), s.text_bold, true);
+    c.toggle_row(ID_CHARGE_ANIM, &tr("Charging animation"), s.charge_anim, true);
+    c.toggle_row(ID_LEVEL_COLORS, &tr("Colour by level (green, yellow, red)"), s.level_colors, true);
+    c.toggle_row(ID_BADGES, &tr("Show connection icons"), s.badges, true);
+    c.toggle_row(ID_CAPTIONS, &tr("Captions for devices of the same kind"), s.captions, true);
+    c.toggle_row(ID_BACKGROUND, &tr("Background behind taskbar text (for translucent taskbars)"), s.background, true);
+    c.toggle_row(ID_GREY_CARD, &tr("Grey hover card (instead of the taskbar's colour)"), s.grey_card, true);
+
+    c.section_heading(&tr("Widget position"));
+    let left_ok = !s.vertical;
+    let before_ok = !s.vertical && s.centred;
+    let side = if s.vertical { SIDE_RIGHT } else { s.side };
+    c.pills_row(
+        &tr("Widget position"),
+        &[
+            (ID_SIDE_BASE + SIDE_RIGHT, tr("Right"), side == SIDE_RIGHT, true),
+            (ID_SIDE_BASE + SIDE_ICONS, tr("Next to the icons"), side == SIDE_ICONS, left_ok),
+            (ID_SIDE_BASE + SIDE_LEFT, tr("Left"), side == SIDE_LEFT, left_ok),
+            (ID_SIDE_BASE + SIDE_BEFORE, tr("Before the icons"), side == SIDE_BEFORE, before_ok),
+        ],
+    );
+    if side == SIDE_FREE {
+        c.info_row(&tr("Where you moved it"));
+    }
+    let align_left = s.side != SIDE_RIGHT;
+    let offset_ok = !(align_left && !s.vertical);
+    c.stepper_dropdown_row(
+        &tr("Position on the taskbar"),
+        &offset_label(s.offset),
+        ID_OFFSET_DEC,
+        s.offset > 0,
+        ID_OFFSET_DROP,
+        ID_OFFSET_INC,
+        s.offset < POSITION_MAX,
+        offset_ok,
+    );
+    c.button_row(ID_BEGIN_MOVE, &tr("Change position (move it, then click)"), &tr("Position on the taskbar"), false, !s.vertical);
+    c.stepper_dropdown_row(
+        &tr("Height on the taskbar"),
+        &height_label(s.offset_y),
+        ID_HEIGHT_DEC,
+        s.offset_y > -HEIGHT_MAX,
+        ID_HEIGHT_DROP,
+        ID_HEIGHT_INC,
+        s.offset_y < HEIGHT_MAX,
+        true,
+    );
+
+    if !s.monitors.is_empty() {
+        let mon_label = match s.choice.as_str() {
+            "all" => tr("All monitors"),
+            "main" => tr("Main monitor only"),
+            id if id == s.primary_monitor_id => tr("Main monitor only"),
+            id => s
+                .monitors
+                .iter()
+                .find(|(mid, _)| mid == id)
+                .map_or_else(|| tr("Chosen monitor (not connected, shown on main)"), |(_, l)| trf("{monitor} only", &[("monitor", l)])),
+        };
+        c.dropdown_row(ID_MONITOR_DROP, &tr("Show widget on"), &mon_label, true);
+        c.toggle_row(ID_MIRRORING, &tr("Mirror other widgets"), s.mirroring, true);
+    }
+
+    c.toggle_row(ID_SHOW_EMPTY, &tr("Show the icon when no device is connected"), !s.hide_empty, true);
+    c.toggle_row(ID_ICONS_MODE, &tr("Show as notification-area icons (Windows arranges them)"), s.icons_mode, true);
+    c.toggle_row(ID_LOCK_ORDER, &tr("Lock device positions"), s.lock_order, true);
+}
+
+fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot) {
+    c.toggle_row(ID_LOADS, &tr("Show CPU, GPU and RAM"), s.loads, true);
+    c.toggle_row(ID_NET, &tr("Show network speed"), s.net, true);
+    c.section_heading(&tr("Temperature"));
+    c.toggle_row(ID_CPU_TEMP, &tr(crate::sysmon::CPU_TEMPERATURE_LABEL), s.cpu_temp, true);
+    c.toggle_row(ID_GPU_TEMP, &tr(crate::sysmon::GPU_TEMPERATURE_LABEL), s.gpu_temp, true);
+    if !s.cpu_ready {
+        c.button_row(ID_CPU_ADMIN, &tr("CPU temperature: allow with administrator rights..."), &tr("Temperature"), false, true);
+    }
+        if s.cpu_installed {
+            c.button_row(ID_CPU_REMOVE, &tr("Remove the CPU temperature driver..."), &tr("Remove the CPU temperature driver..."), false, true);
+        }
+    c.toggle_row(ID_TEMP_TEXT, &tr("Show the temperature beside the ring"), s.temp_text, s.ring);
+    let chosen = if s.hot_from == 0 { crate::sysmon::HOT_C } else { s.hot_from };
+    let units = s.units();
+    let hot_label = if chosen < 0 { tr("Never") } else { units.display(f64::from(chosen)) };
+    c.dropdown_row(ID_HOT_DROP, &tr("Turn red from"), &hot_label, true);
+    c.pills_row(
+        &tr("Temperature"),
+        &[
+            (ID_UNIT_C, TemperatureUnit::Celsius.symbol().to_string(), !s.temp_unit_f, true),
+            (ID_UNIT_F, TemperatureUnit::Fahrenheit.symbol().to_string(), s.temp_unit_f, true),
+        ],
+    );
+}
+
+fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>) {
+    if s.devices.is_empty() {
+        c.info_row(&tr("BatteryHub: no devices found"));
+        return;
+    }
+    // Device selector chip bar
+    let mut cx = c.x;
+    let cy = c.y;
+    let ch = c.px(32.0);
+    let gap = c.px(6.0);
+    let f = c.fonts.get(c.px(13.0), 400, Face::Text);
+    let sel_idx = selected_key.and_then(|k| s.devices.iter().position(|(d, _)| d.key == k)).unwrap_or(0);
+    let mut row_y = cy;
+    for (i, (d, _)) in s.devices.iter().enumerate().take(64) {
+        let lbl = format!("{}  ({})", d.name, if d.is_system() { d.level_in(s.units()) } else { d.charge_text() });
+        let pw = (c.b.measure(&lbl, f).cx + c.px(20.0)).min(c.w);
+        if cx > c.x && cx + pw > c.x + c.w {
+            cx = c.x;
+            row_y += ch + gap;
+        }
+        let id = ID_DEV_PICK_BASE + i as u32;
+        let prc = rect(cx, row_y, pw, ch);
+        if c.visible(prc.top, ch) {
+            gui::pill(c.b, c.fonts, &c.theme, c.s, prc, &lbl, i == sel_idx, c.hover_f(id), true);
+            c.hit(prc, id);
+        }
+        cx += pw + gap;
+    }
+    c.y = row_y + ch + c.px(12.0);
+
+    let (d, _) = &s.devices[sel_idx];
+    let sys = d.is_system();
+    let network = d.kind == DeviceKind::Network;
+    let only = settings::battery_only(SETTINGS_KEY, &d.key);
+
+    // Quick actions row
+    let mut quick: Vec<(u32, String, bool, bool)> = Vec::new();
+    if !sys {
+        quick.push((ID_DEV_DASHBOARD, tr("Dashboard..."), true, true));
+    }
+    if network {
+        quick.push((ID_DEV_SPEED_TEST, tr("Internet speed test (browser)..."), false, true));
+    }
+    quick.push((ID_DEV_RENAME, tr("Rename device..."), false, true));
+    if s.renamed.contains(&d.key) {
+        quick.push((ID_DEV_RESET_NAME, tr("Use the device's own name"), false, true));
+    }
+    let refs: Vec<(u32, &str, bool, bool)> = quick.iter().map(|(id, l, p, e)| (*id, l.as_str(), *p, *e)).collect();
+    c.action_buttons_row(&d.name, &refs);
+
+    let shown = !s.hidden.contains(&d.key);
+    c.toggle_row(ID_DEV_SHOW, &tr("Show on the taskbar"), shown, true);
+    if !sys {
+        let is_kept = settings::kept(SETTINGS_KEY).contains(&d.key);
+        c.toggle_row(ID_DEV_KEEP, &tr("Keep on the taskbar when disconnected"), is_kept, true);
+    }
+
+    // Order
+    let free = !s.lock_order;
+    let same = |j: usize| s.devices.get(j).is_some_and(|(o, _)| o.is_system() == sys);
+    let (back_lbl, on_lbl) = if s.vertical { (tr("Move up"), tr("Move down")) } else { (tr("Move left"), tr("Move right")) };
+    c.action_buttons_row(
+        &tr("Position on the taskbar"),
+        &[
+            (ID_DEV_MOVE_BACK, &back_lbl, false, free && sel_idx > 0 && same(sel_idx - 1)),
+            (ID_DEV_MOVE_ON, &on_lbl, false, free && same(sel_idx + 1)),
+        ],
+    );
+
+    // Custom icon & earbuds layout
+    let has_custom = settings::icon_file(SETTINGS_KEY, &d.key).is_some();
+    let custom_lbl = tr("Custom icon...");
+    let reset_lbl = tr("Use the built-in icon");
+    c.action_buttons_row(
+        &tr("Custom icon..."),
+        &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, !network), (ID_DEV_RESET_ICON, &reset_lbl, false, has_custom)],
+    );
+    if d.kind == DeviceKind::Earbuds && d.buds.is_some() {
+        let cur = settings::buds_style(SETTINGS_KEY, &d.key);
+        let cur_lbl = BudsStyle::ALL.iter().find(|(st, _)| *st == cur).map_or_else(String::new, |(_, l)| tr(l));
+        c.dropdown_row(ID_DEV_BUDS_DROP, &tr("Earbuds battery layout"), &cur_lbl, true);
+    }
+
+    // Inheritable appearance & card options
+    c.section_heading(&tr(settings::INFORMATION_DISPLAY));
+    let mode = settings::card_open(SETTINGS_KEY, &d.key);
+    c.dropdown_row(ID_DEV_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(mode), true);
+    if mode == CardOpen::Click {
+        let dismiss = settings::card_dismiss(SETTINGS_KEY, &d.key);
+        let dismiss_lbl = if dismiss == CardDismiss::Away {
+            tr("When the mouse leaves the card")
+        } else {
+            tr("When I click elsewhere (like Control Center)")
+        };
+        c.dropdown_row(ID_DEV_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, true);
+    }
+    if mode.details() && !sys && !only {
+        c.toggle_row(ID_DEV_CARD_CHART, &tr("Battery chart on the card"), settings::card_chart(SETTINGS_KEY, &d.key), true);
+        c.toggle_row(ID_DEV_CARD_TIME, &tr("Time left on the card"), settings::card_time(SETTINGS_KEY, &d.key), true);
+    }
+    let col = settings::icon_color(SETTINGS_KEY, &d.key);
+    c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(col), true);
+    c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), settings::glow(SETTINGS_KEY, &d.key), !network);
+
+    if !sys {
+        let th = settings::threshold(SETTINGS_KEY, &d.key);
+        c.dropdown_row(ID_DEV_THRESHOLD_DROP, &trf("Red warning at or below {level}%", &[("level", &th.to_string())]), &format!("{th}%"), true);
+        c.toggle_row(ID_DEV_RED_ICON, &tr("Red icon at the warning level"), settings::red_icon(SETTINGS_KEY, &d.key), true);
+        let alerts = settings::battery_alerts(SETTINGS_KEY, &d.key);
+        let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), alerts.notify_threshold);
+        c.button_row(ID_DEV_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
+        c.toggle_row(ID_DEV_BATTERY_ONLY, &tr("Battery only (no history, statistics or forecast)"), only, true);
+        if d.kind == DeviceKind::Phone {
+            c.toggle_row(ID_DEV_RISE_CHARGING, &tr("Rising level means charging (experimental)"), settings::rise_charging(SETTINGS_KEY, &d.key), true);
+        }
+
+        // Connection merging
+        let merged = settings::merged_targets(SETTINGS_KEY);
+        if settings::is_merged(&merged, &d.key) && !settings::was_separated(SETTINGS_KEY, &d.key) {
+            c.button_row(ID_DEV_UNMERGE, &tr("Separate the connections again"), &tr("Separate the connections again"), false, true);
+        } else if !settings::is_merged(&merged, &d.key) {
+            let has_targets = s
+                .devices
+                .iter()
+                .map(|(x, _)| x)
+                .chain(s.off.iter())
+                .enumerate()
+                .any(|(j, o)| j != sel_idx && !o.is_system() && !settings::is_merged(&merged, &o.key));
+            if has_targets {
+                c.dropdown_row(ID_DEV_JOIN_DROP, &tr("Join with another connection"), &tr("Join with another connection"), true);
+            }
+        }
+
+        c.dropdown_row(ID_DEV_SAVE_PROFILE_DROP, &tr("Set as defaults for new devices"), &tr(settings::NEW_DEVICE_PROFILES), true);
+        c.button_row(ID_DEV_RESET_HISTORY, &tr("Reset measurements..."), &tr("Reset measurements..."), false, true);
+    }
+}
+
+fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize) {
+    let p_idx = selected_profile.min(DeviceProfile::ALL.len() - 1);
+    let profile = DeviceProfile::ALL[p_idx];
+    let items: Vec<(u32, String, bool, bool)> = DeviceProfile::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (ID_PROF_TAB_BASE + i as u32, p.label(), i == p_idx, true))
+        .collect();
+    // Draw profile tabs wrapping nicely
+    let mut cx = c.x;
+    let ch = c.px(32.0);
+    let gap = c.px(6.0);
+    let f = c.fonts.get(c.px(13.0), 400, Face::Text);
+    let mut row_y = c.y;
+    for (id, lbl, active, _) in &items {
+        let pw = (c.b.measure(lbl, f).cx + c.px(20.0)).min(c.w);
+        if cx > c.x && cx + pw > c.x + c.w {
+            cx = c.x;
+            row_y += ch + gap;
+        }
+        let prc = rect(cx, row_y, pw, ch);
+        if c.visible(prc.top, ch) {
+            gui::pill(c.b, c.fonts, &c.theme, c.s, prc, lbl, *active, c.hover_f(*id), true);
+            c.hit(prc, *id);
+        }
+        cx += pw + gap;
+    }
+    c.y = row_y + ch + c.px(12.0);
+
+    let values = profile.current(SETTINGS_KEY);
+    if profile != DeviceProfile::Default {
+        c.toggle_row(ID_PROF_FOLLOW, &tr("Follow the defaults for all new devices"), profile.stored(SETTINGS_KEY).is_none(), true);
+    }
+    c.dropdown_row(ID_PROF_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(values.open), true);
+    if values.open.details() {
+        c.toggle_row(ID_PROF_CARD_CHART, &tr("Battery chart on the card"), values.chart, true);
+        c.toggle_row(ID_PROF_CARD_TIME, &tr("Time left on the card"), values.time, true);
+    }
+    c.dropdown_row(ID_PROF_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(values.color), true);
+    c.toggle_row(ID_PROF_GLOW, &tr("Glowing icon"), values.glow, true);
+    c.dropdown_row(
+        ID_PROF_THRESHOLD_DROP,
+        &trf("Red warning at or below {level}%", &[("level", &values.threshold.to_string())]),
+        &format!("{}%", values.threshold),
+        true,
+    );
+    c.toggle_row(ID_PROF_RED_ICON, &tr("Red icon at the warning level"), values.red, true);
+    let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), values.notify_threshold);
+    c.button_row(ID_PROF_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
+}
+
+fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot) {
+    let iv_lbl = INTERVALS.iter().find(|(m, _)| *m == s.refresh_minutes).map_or_else(|| format!("{} min", s.refresh_minutes), |(_, l)| tr(l));
+    c.dropdown_row(ID_INTERVAL_DROP, &tr("Refresh battery every"), &iv_lbl, true);
+    let keep_lbl = KEEP_LEVEL_HOURS.iter().find(|(h, _)| *h == s.keep_hours).map_or_else(|| format!("{} h", s.keep_hours), |(_, l)| tr(l));
+    c.dropdown_row(ID_KEEP_LEVEL_DROP, &tr("Keep last level for"), &keep_lbl, true);
+    c.toggle_row(ID_ON_CHANGE, &tr("Refresh when a device connects or disconnects"), s.on_change, true);
+    c.toggle_row(ID_PAUSE_IN_GAMES, &tr("Pause battery reads while a game is full screen"), s.pause_in_games, true);
+    c.toggle_row(ID_MOUSE_DPI, &tr("Mouse DPI on the hover card (Razer, Logitech)"), s.mouse_dpi, true);
+    c.toggle_row(ID_PS_BT, &tr("PlayStation battery over Bluetooth (some games then ignore the controller)"), s.ps_bt, true);
+    c.toggle_row(ID_SAME_NAME_PROMPT, &tr("Ask to join devices with the same name"), s.same_name_prompt, true);
+
+    c.section_heading(&tr("Low-battery sound"));
+    c.toggle_row(ID_SOUND_TOGGLE, &tr("Enable (20% / 10%)"), s.voice_enabled, true);
+    let sound_lbl = if s.has_custom_sound {
+        let name = if s.sound_name.is_empty() { "low-battery.wav" } else { s.sound_name.as_str() };
+        trf("Current: {name}", &[("name", name)])
+    } else {
+        tr("Current: Windows default sound")
+    };
+    let imp = tr("Import sound file (.wav)...");
+    let tst = tr("Test sound");
+    let rst = tr("Reset to Windows default");
+    c.action_buttons_row(&sound_lbl, &[(ID_SOUND_IMPORT, &imp, false, true), (ID_SOUND_TEST, &tst, false, true), (ID_SOUND_RESET, &rst, false, s.has_custom_sound)]);
+
+    c.section_heading(&tr("Language"));
+    let langs = crate::i18n::available();
+    let cur_lang = if s.lang.is_empty() {
+        let codes: Vec<String> = langs.iter().map(|(c, _)| c.clone()).collect();
+        let auto = crate::i18n::pick(&crate::i18n::windows_language(), &codes);
+        let auto_name = langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto.as_str(), |(_, n)| n.as_str());
+        format!("{} ({auto_name})", tr("Windows language"))
+    } else {
+        langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&s.lang)).map_or_else(|| s.lang.clone(), |(_, n)| n.clone())
+    };
+    c.dropdown_row(ID_LANG_DROP, &tr("Language"), &cur_lang, true);
+    let new_l = tr("Create your own language...");
+    let dir_l = tr("Open the languages folder");
+    c.action_buttons_row(&tr("Language"), &[(ID_LANG_NEW, &new_l, false, true), (ID_LANG_FOLDER, &dir_l, false, true)]);
+
+    c.section_heading(&tr("Settings"));
+    c.toggle_row(ID_AUTOSTART, &tr("Automatically start with Windows"), s.autostart, true);
+    c.toggle_row(ID_AUTO_UPDATE, &tr("Automatically check for updates"), s.auto_update, true);
+    c.toggle_row(ID_SILENT_UPDATE, &tr("Install updates silently"), s.silent_update, s.auto_update);
+}
+
+fn paint_help(c: &mut LayoutCtx<'_>, s: &Snapshot) {
+    let upd_lbl = if s.update_busy { tr("Checking for updates...") } else { tr("Check for updates...") };
+    c.button_row(ID_CHECK_UPDATES, &upd_lbl, &upd_lbl, true, !s.update_busy);
+    c.button_row(ID_VERSIONS, &tr("Install another version..."), &tr("Install another version..."), false, true);
+    c.button_row(ID_REQUEST, &tr("Request support for a device..."), &tr("Request support for a device..."), false, true);
+
+    c.section_heading(&tr("Help"));
+    c.button_row(ID_HELP_GITHUB, &tr("Go to the GitHub page"), "GitHub", false, true);
+    c.button_row(ID_HELP_DISCORD, &tr("Join the Discord server"), "Discord", false, true);
+    c.button_row(ID_HELP_FREE, &format!("{}  ♥", tr("BatteryHub is free and will stay free")), "♥", false, true);
+
+    c.section_heading(&tr("Recent updates"));
+    if s.releases.is_empty() {
+        c.info_row(&tr("Loading..."));
+    } else {
+        for (i, (ver, _)) in s.releases.iter().enumerate().take(5) {
+            let lbl = if *ver == crate::install::VERSION { format!("v{ver}  ✓") } else { format!("v{ver}") };
+            c.button_row(ID_RELEASE_BASE + i as u32, &lbl, "GitHub", false, true);
+        }
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                with(|w| w.paint(hdc));
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+                let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                mmi.ptMinTrackSize = POINT { x: (700.0 * s) as i32, y: (460.0 * s) as i32 };
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                with(|w| w.invalidate());
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wp.0 & 0xFFFF) as u32;
+                let rc = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                with(|w| {
+                    w.s = dpi.max(96) as f32 / 96.0;
+                    w.fonts.clear();
+                    w.invalidate();
+                });
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                with(|w| {
+                    let t = Theme::current();
+                    if t.dark != w.theme.dark {
+                        w.theme = t;
+                        gui::style_frame(hwnd, &w.theme);
+                        w.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                with(|w| {
+                    if !w.tracking {
+                        let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        let _ = TrackMouseEvent(&mut tme);
+                        w.tracking = true;
+                    }
+                    let next = w.hits.at(x, y);
+                    if next != w.hover {
+                        w.hover = next;
+                        w.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            0x02A3 /* WM_MOUSELEAVE */ => {
+                with(|w| {
+                    w.tracking = false;
+                    if w.hover.take().is_some() {
+                        w.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) as i16) as i32;
+                with(|w| {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let step = w.px(48.0);
+                    let max_sc = w.max_scroll(rc.bottom);
+                    let next = (w.scroll - delta * step / 120).clamp(0, max_sc);
+                    if next != w.scroll {
+                        w.scroll = next;
+                        w.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let hit = with(|w| w.hits.at(x, y)).flatten();
+                if let Some(id) = hit {
+                    with(|w| w.on_click(id));
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                let cds = &*(lp.0 as *const COPYDATASTRUCT);
+                if cds.dwData == COPY_SNAPSHOT && !cds.lpData.is_null() {
+                    let raw = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
+                    let snap = Snapshot::decode(&raw);
+                    with(|w| w.apply_snapshot(snap));
+                } else if cds.dwData == COPY_FOCUS && !cds.lpData.is_null() {
+                    let raw = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
+                    let (sec, dev) = raw.split_once('\t').unwrap_or((raw.as_str(), ""));
+                    with(|w| {
+                        w.section = Section::from_slug(sec);
+                        w.scroll = 0;
+                        if !dev.is_empty() {
+                            w.selected_device = Some(dev.to_string());
+                        }
+                        w.invalidate();
+                    });
+                    let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
+                }
+                LRESULT(1)
+            }
+            WM_DESTROY => {
+                WIN.with(|w| *w.borrow_mut() = None);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Entry point of `batteryhub-taskbar.exe --settings [section] [device_key]`.
+pub fn run_standalone(args: &[String]) {
+    let section = args.first().map(|s| Section::from_slug(s)).unwrap_or(Section::Widget);
+    let device_key = args.get(1).filter(|s| !s.is_empty()).cloned();
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(mon, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let s = dpi_x.max(96) as f32 / 96.0;
+        let work = mi.rcWork;
+        let (w, h) = (((860.0 * s) as i32).min(work.right - work.left), ((620.0 * s) as i32).min(work.bottom - work.top));
+        let (x, y) = (work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            CLASS,
+            &HSTRING::from(format!("{} - BatteryHub", tr("Settings"))),
+            WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
+            return;
+        };
+        let theme = Theme::current();
+        gui::style_frame(hwnd, &theme);
+        let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        WIN.with(|cell| *cell.borrow_mut() = Some(Win::new(hwnd, theme, s, section, device_key)));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = send_to_taskbar(hwnd, COPY_HELLO, &[]);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_round_trips_all_fields() {
+        let dev = DeviceStatus { key: "hid:mouse".into(), name: "PRO 2".into(), via: "Logitech receiver".into(), kind: DeviceKind::Mouse, percent: 84, connected: true, ..Default::default() };
+        let off = DeviceStatus { key: "bt:mouse".into(), name: "PRO 2".into(), via: "Bluetooth".into(), kind: DeviceKind::Mouse, percent: 80, connected: false, ..Default::default() };
+        let mut hidden = HashSet::new();
+        hidden.insert("hid:mouse".into());
+        let mut renamed = HashSet::new();
+        renamed.insert("hid:mouse".into());
+        let snap = Snapshot {
+            hide_empty: true,
+            icons_mode: false,
+            background: true,
+            grey_card: true,
+            compact: false,
+            side: SIDE_ICONS,
+            offset: 40,
+            offset_y: -5,
+            vertical: false,
+            centred: true,
+            choice: "all".into(),
+            primary_monitor_id: "mon-1".into(),
+            mirroring: false,
+            lock_order: true,
+            ring: true,
+            show_bar: true,
+            show_percent: true,
+            text_size: 14,
+            text_bold: true,
+            charge_anim: true,
+            level_colors: true,
+            badges: true,
+            captions: false,
+            loads: true,
+            net: true,
+            cpu_temp: true,
+            gpu_temp: true,
+            temp_text: false,
+            hot_from: 75,
+            temp_unit_f: true,
+            cpu_ready: true,
+            cpu_installed: true,
+            refresh_minutes: 5,
+            keep_hours: 24,
+            on_change: true,
+            pause_in_games: true,
+            mouse_dpi: true,
+            ps_bt: false,
+            voice_enabled: true,
+            has_custom_sound: true,
+            sound_name: "alert.wav".into(),
+            same_name_prompt: true,
+            lang: "zh-CN".into(),
+            autostart: true,
+            auto_update: true,
+            silent_update: true,
+            update_busy: false,
+            monitors: vec![("mon-2".into(), "Display 2".into())],
+            devices: vec![(dev, "PRO 2".into())],
+            off: vec![off],
+            hidden,
+            renamed,
+            releases: vec![("2.8".into(), "https://example.com/2.8".into())],
+        };
+        let encoded = snap.encode();
+        let decoded = Snapshot::decode(&encoded);
+        assert_eq!(decoded.side, snap.side);
+        assert_eq!(decoded.offset, snap.offset);
+        assert_eq!(decoded.offset_y, snap.offset_y);
+        assert_eq!(decoded.text_size, snap.text_size);
+        assert_eq!(decoded.hot_from, snap.hot_from);
+        assert_eq!(decoded.keep_hours, snap.keep_hours);
+        assert_eq!(decoded.lang, snap.lang);
+        assert_eq!(decoded.monitors, snap.monitors);
+        assert_eq!(decoded.hidden, snap.hidden);
+        assert_eq!(decoded.renamed, snap.renamed);
+        assert_eq!(decoded.releases, snap.releases);
+        assert_eq!(decoded.devices.len(), 1);
+        assert_eq!(decoded.devices[0].0.key, "hid:mouse");
+        assert_eq!(decoded.off.len(), 1);
+        assert_eq!(decoded.off[0].key, "bt:mouse");
+    }
+
+    #[test]
+    fn section_slugs_round_trip() {
+        for s in Section::ALL {
+            assert_eq!(Section::from_slug(s.slug()), s);
+        }
+    }
+}

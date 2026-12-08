@@ -673,6 +673,7 @@ impl App {
         if batteryhub::dashboard::any_open() {
             batteryhub::dashboard::send_statuses(self.main, self.dashboard_devices());
         }
+        send_settings_snapshot_from(self);
     }
 
     /// The devices the dashboard lists: the ones read now (in the strip's order), then every other

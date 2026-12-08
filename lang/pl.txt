@@ -491,3 +491,5 @@ Keep last level for = Pamiętaj ostatni poziom przez
 Driver default = Domyślnie wg sterownika
 6 hours = 6 godzin
 48 hours = 48 godzin
+Devices = Urządzenia
+Settings... = Ustawienia...

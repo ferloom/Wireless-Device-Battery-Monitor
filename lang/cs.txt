@@ -491,3 +491,5 @@ Keep last level for = Pamatovat poslední stav
 Driver default = Výchozí podle ovladače
 6 hours = 6 hodin
 48 hours = 48 hodin
+Devices = Zařízení
+Settings... = Nastavení...

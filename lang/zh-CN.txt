@@ -491,3 +491,5 @@ Keep last level for = 休眠/断联电量保留时长
 Driver default = 驱动默认
 6 hours = 6 小时
 48 hours = 48 小时
+Devices = 设备
+Settings... = 设置...

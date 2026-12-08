@@ -197,20 +197,10 @@ pub(super) unsafe fn show_menu_once(
     unsafe {
         use std::rc::Rc;
 
-        let (main, taskbar, devices) = with_app(|a| {
+        let (main, devices) = with_app(|a| {
             a.hide_tip();
             a.menu_on = from.filter(|h| a.view(*h).is_some()).unwrap_or(a.strip);
-            // The devices, then the sensors when the widget the menu is on shows them.
-            let bar = a.bar_of(a.menu_on);
-            let look = a.look_for_bar(bar);
-            let mut devices = a.connected();
-            if look.sources.any() {
-                let order = a.sensor_layout(bar).order;
-                let mut sensors: Vec<DeviceStatus> = a.sensors.iter().map(|s| &s.status).filter(|s| look.sensor_enabled(s)).cloned().collect();
-                sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
-                devices.extend(sensors);
-            }
-            (a.main, a.taskbar, devices)
+            (a.main, active_menu_devices(a))
         })
         .unwrap_or_default();
         // Known connections that are off now: they can be joined too (#818).
@@ -221,23 +211,24 @@ pub(super) unsafe fn show_menu_once(
         let devices = Rc::new(devices);
         let off = Rc::new(off);
         let menu_devices = Rc::clone(&devices);
-        let menu_off = Rc::clone(&off);
         let populate = Rc::new(move |menu: HMENU, icons: &mut ui::MenuIcons| {
             let devices = menu_devices.as_slice();
-            let off = menu_off.as_slice();
-            let (renamed, hidden, vertical, units) = with_app(|a| {
-                let renamed = a.names.keys().cloned().collect();
-                let hidden = a.look_for_bar(a.bar_of(a.menu_on)).hidden;
-                (renamed, hidden, a.vertical, a.temperature_unit)
-            }).unwrap_or_default();
+            let (hidden, vertical, units) = with_app(|a| {
+                let target = active_target(a);
+                let hidden = a.look_for_bar(a.bar_of(target)).hidden;
+                (hidden, a.vertical, a.temperature_unit)
+            })
+            .unwrap_or_default();
             ui::MenuIcons::check_or_icon(menu);
-            // The dashboard at once (it opens on the first device; the others are a click away).
+            // Quick top-level entries: Dashboard and the dedicated Settings window.
             let has_any = devices.iter().any(|d| !d.is_system()) || with_app(|a| !a.dashboard_devices().is_empty()).unwrap_or(false);
             let _ = AppendMenuW(menu, MF_STRING | if has_any { MF_ENABLED } else { MF_GRAYED }, ID_DASHBOARD, &windows::core::HSTRING::from(tr("Dashboard...")));
             icons.set(menu, ID_DASHBOARD as u32, false, ui::glyph::DASHBOARD);
+            let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &windows::core::HSTRING::from(tr("Settings...")));
+            icons.set(menu, ID_SETTINGS as u32, false, ui::glyph::SETTINGS);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            // One submenu per device: dashboard, history, statistics, rename and its warnings.
-            let default_previews = settings::append_device_menus(menu, devices, off, SETTINGS_KEY, &renamed, &hidden, vertical, units, icons);
+            // One compact 1-level submenu per device (full options live in the Settings window).
+            settings::append_device_menus_compact(menu, devices, &hidden, vertical, units, icons);
             if !devices.is_empty() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
@@ -246,381 +237,6 @@ pub(super) unsafe fn show_menu_once(
             let _ = AppendMenuW(menu, MF_STRING, ID_REFRESH_LEVELS, &windows::core::HSTRING::from(tr("Refresh battery levels")));
             icons.set(menu, ID_REFRESH_LEVELS as u32, false, ui::glyph::REFRESH);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-            // Look of the widget: plate behind it, position, and which monitors show it.
-            let (choice, icons_mode, hide_empty, vertical_bar, look, voice_enabled, text_size, text_bold) =
-                with_app(|a| (a.choice.clone(), a.icons_mode, a.hide_empty, a.vertical, a.look_for_bar(a.bar_of(a.menu_on)), a.voice_enabled, a.text_size, a.text_bold)).unwrap_or_default();
-            let (background, compact) = (look.background, look.compact);
-            // The settings of the widget the menu was opened on (its own with "Mirror other widgets" off).
-            let (target, lay, mirroring, lock_order) =
-                with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
-            let (offset, offset_y, align_left) = (lay.offset, lay.offset_y, lay.side != SIDE_RIGHT);
-            let others: Vec<(String, String)> =
-                secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect();
-            let languages = batteryhub::i18n::available();
-            // Widget: how and where the strip looks (#520).
-            if let Ok(widget) = CreatePopupMenu() {
-                ui::MenuIcons::check_or_icon(widget);
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(!hide_empty),
-                    ID_SHOW_EMPTY,
-                    &windows::core::HSTRING::from(tr("Show the icon when no device is connected")),
-                );
-                icons.set(widget, ID_SHOW_EMPTY as u32, false, ui::glyph::NO_BATTERY);
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(icons_mode),
-                    ID_ICONS_MODE,
-                    &windows::core::HSTRING::from(tr("Show as notification-area icons (Windows arranges them)")),
-                );
-                icons.set(widget, ID_ICONS_MODE as u32, false, ui::glyph::TRAY);
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(background),
-                    ID_BACKGROUND,
-                    &windows::core::HSTRING::from(tr("Background behind taskbar text (for translucent taskbars)")),
-                );
-                icons.set(widget, ID_BACKGROUND as u32, false, ui::glyph::PICTURE);
-                let grey_card = batteryhub::util::reg_get_dword(SETTINGS_KEY, "GreyCard").unwrap_or(0) != 0;
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(grey_card),
-                    ID_GREY_CARD,
-                    &windows::core::HSTRING::from(tr("Grey hover card (instead of the taskbar's colour)")),
-                );
-                icons.set(widget, ID_GREY_CARD as u32, false, ui::glyph::PICTURE);
-                // Widget position: next to the clock or next to the taskbar icons (horizontal taskbars).
-                if let Ok(sub) = CreatePopupMenu() {
-                    let _ = AppendMenuW(sub, MF_STRING, ID_SIDE_RIGHT, &windows::core::HSTRING::from(tr("Right")));
-                    let left_ok = if vertical_bar { MF_GRAYED } else { MF_ENABLED };
-                    let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_ICONS, &windows::core::HSTRING::from(tr("Next to the icons")));
-                    let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_LEFT, &windows::core::HSTRING::from(tr("Left")));
-                    // Right before the taskbar icons: only when they are centred.
-                    let before_ok = if vertical_bar || !taskbar_centred() { MF_GRAYED } else { MF_ENABLED };
-                    let _ = AppendMenuW(sub, MF_STRING | before_ok, ID_SIDE_BEFORE, &windows::core::HSTRING::from(tr("Before the icons")));
-                    let on = match lay.side {
-                        _ if vertical_bar => Some(ID_SIDE_RIGHT),
-                        SIDE_LEFT => Some(ID_SIDE_LEFT),
-                        SIDE_ICONS => Some(ID_SIDE_ICONS),
-                        SIDE_BEFORE => Some(ID_SIDE_BEFORE),
-                        SIDE_FREE => None,
-                        _ => Some(ID_SIDE_RIGHT),
-                    };
-                    match on {
-                        Some(on) => {
-                            let _ = CheckMenuRadioItem(sub, ID_SIDE_RIGHT as u32, ID_SIDE_BEFORE as u32, on as u32, MF_BYCOMMAND.0);
-                        }
-                        None => {
-                            // Put somewhere with the mouse ("Position on the taskbar > Change position").
-                            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED | MF_CHECKED, 0, &windows::core::HSTRING::from(tr("Where you moved it")));
-                        }
-                    }
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Widget position")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                let compact_usable = !look.ring && !look.show_bar && !look.percent_off && !vertical_bar;
-                let _ = AppendMenuW(
-                    widget,
-                    MF_STRING | check(compact) | if compact_usable { MF_ENABLED } else { MF_GRAYED },
-                    ID_COMPACT,
-                    &windows::core::HSTRING::from(tr("Icons above percentages (narrower)")),
-                );
-                icons.set(widget, ID_COMPACT as u32, false, ui::glyph::SHRINK);
-                let _ = AppendMenuW(widget, MF_STRING | check(look.sources.loads), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
-                icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
-                let _ = AppendMenuW(widget, MF_STRING | check(look.sources.net), ID_NETWORK_SPEED, &windows::core::HSTRING::from(tr("Show network speed")));
-                icons.set(widget, ID_NETWORK_SPEED as u32, false, ui::glyph::WIFI);
-                if let Ok(sub) = CreatePopupMenu() {
-                    ui::MenuIcons::check_or_icon(sub);
-                    for (id, label, on) in [
-                        (ID_CPU_TEMPERATURE, CPU_TEMPERATURE_LABEL, look.sources.cpu_temp),
-                        (ID_GPU_TEMPERATURE, GPU_TEMPERATURE_LABEL, look.sources.gpu_temp),
-                    ] {
-                        let _ = AppendMenuW(sub, MF_STRING | check(on), id, &windows::core::HSTRING::from(tr(label)));
-                        icons.set(sub, id as u32, false, ui::glyph::CHIP);
-                    }
-                    if !batteryhub::cpuhelper::ready() && batteryhub::cputemp::read().is_none() {
-                        let _ = AppendMenuW(sub, MF_STRING, ID_CPU_ADMIN, &windows::core::HSTRING::from(tr("CPU temperature: allow with administrator rights...")));
-                    }
-                    if batteryhub::cpuhelper::installed() {
-                        let _ = AppendMenuW(sub, MF_STRING, ID_CPU_REMOVE, &windows::core::HSTRING::from(tr("Remove the CPU temperature driver...")));
-                    }
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let (text_off, hot_from, units) = with_app(|a| (a.temp_text_off, a.hot_from, a.temperature_unit)).unwrap_or_default();
-                    let usable = if look.ring { MF_ENABLED } else { MF_GRAYED };
-                    let _ = AppendMenuW(sub, MF_STRING | check(!text_off) | usable, ID_TEMPERATURE_TEXT, &windows::core::HSTRING::from(tr("Show the temperature beside the ring")));
-                    if let Ok(levels) = CreatePopupMenu() {
-                        let chosen = if hot_from == 0 { batteryhub::sysmon::HOT_C } else { hot_from };
-                        for (n, t) in HOT_CHOICES.into_iter().enumerate() {
-                            let label = if t < 0 { tr("Never") } else { units.display(f64::from(t)) };
-                            let _ = AppendMenuW(levels, MF_STRING | check(t == chosen), ID_HOT_FIRST + n, &windows::core::HSTRING::from(label));
-                        }
-                        let _ = AppendMenuW(sub, MF_STRING | MF_POPUP, levels.0 as usize, &windows::core::HSTRING::from(tr("Turn red from")));
-                    }
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    for (id, unit) in [(ID_TEMPERATURE_CELSIUS, TemperatureUnit::Celsius), (ID_TEMPERATURE_FAHRENHEIT, TemperatureUnit::Fahrenheit)] {
-                        let _ = AppendMenuW(sub, MF_STRING, id, &windows::core::HSTRING::from(unit.symbol()));
-                    }
-                    let selected = if units == TemperatureUnit::Fahrenheit { ID_TEMPERATURE_FAHRENHEIT } else { ID_TEMPERATURE_CELSIUS };
-                    let _ = CheckMenuRadioItem(sub, ID_TEMPERATURE_CELSIUS as u32, ID_TEMPERATURE_FAHRENHEIT as u32, selected as u32, MF_BYCOMMAND.0);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Temperature")));
-                    icons.set(widget, n as u32, true, ui::glyph::CHIP);
-                }
-                if let Ok(sub) = CreatePopupMenu() {
-                    let mut checked = ID_POSITION_CUSTOM;
-                    for (i, px) in POSITION_OFFSETS.iter().enumerate() {
-                        let label = if *px == 0 { tr("Next to the notification area") } else { trf("{px} px to the left", &[("px", &px.to_string())]) };
-                        let grey = if align_left && !vertical_bar { MF_GRAYED } else { MF_ENABLED };
-                        let _ = AppendMenuW(sub, MF_STRING | grey, ID_POSITION_FIRST + i, &windows::core::HSTRING::from(label));
-                        if *px == offset {
-                            checked = ID_POSITION_FIRST + i;
-                        }
-                    }
-                    if checked == ID_POSITION_CUSTOM {
-                        // Set with the 10 px steps (or by hand in the registry, TaskbarOffset).
-                        let label = trf("Custom: {px} px to the left", &[("px", &offset.to_string())]);
-                        let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, ID_POSITION_CUSTOM, &windows::core::HSTRING::from(label));
-                    }
-                    let _ = CheckMenuRadioItem(sub, ID_POSITION_FIRST as u32, ID_POSITION_CUSTOM as u32, checked as u32, MF_BYCOMMAND.0);
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let step = |on: bool| if on && !(align_left && !vertical_bar) { MF_STRING } else { MF_STRING | MF_GRAYED };
-                    let _ = AppendMenuW(sub, step(offset < POSITION_MAX), ID_POSITION_LEFT, &windows::core::HSTRING::from(tr("Move 10 px left")));
-                    icons.set(sub, ID_POSITION_LEFT as u32, false, ui::glyph::LEFT);
-                    let _ = AppendMenuW(sub, step(offset > 0), ID_POSITION_RIGHT, &windows::core::HSTRING::from(tr("Move 10 px right")));
-                    icons.set(sub, ID_POSITION_RIGHT as u32, false, ui::glyph::RIGHT);
-                    // Anywhere along the taskbar: the widget follows the mouse, a click puts it down.
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let _ = AppendMenuW(
-                        sub,
-                        MF_STRING | if vertical_bar { MF_GRAYED } else { MF_ENABLED },
-                        ID_POSITION_MOVE,
-                        &windows::core::HSTRING::from(tr("Change position (move it, then click)")),
-                    );
-                    icons.set(sub, ID_POSITION_MOVE as u32, false, ui::glyph::SETTINGS);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Position on the taskbar")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                if let Ok(sub) = CreatePopupMenu() {
-                    let mut checked = ID_HEIGHT_CUSTOM;
-                    for (i, px) in HEIGHT_OFFSETS.iter().enumerate() {
-                        let label = match *px {
-                            0 => tr("Centred"),
-                            p if p < 0 => trf("{px} px up", &[("px", &(-p).to_string())]),
-                            p => trf("{px} px down", &[("px", &p.to_string())]),
-                        };
-                        let _ = AppendMenuW(sub, MF_STRING, ID_HEIGHT_FIRST + i, &windows::core::HSTRING::from(label));
-                        if *px == offset_y {
-                            checked = ID_HEIGHT_FIRST + i;
-                        }
-                    }
-                    if checked == ID_HEIGHT_CUSTOM {
-                        let label = if offset_y < 0 {
-                            trf("Custom: {px} px up", &[("px", &(-offset_y).to_string())])
-                        } else {
-                            trf("Custom: {px} px down", &[("px", &offset_y.to_string())])
-                        };
-                        let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, ID_HEIGHT_CUSTOM, &windows::core::HSTRING::from(label));
-                    }
-                    let _ = CheckMenuRadioItem(sub, ID_HEIGHT_FIRST as u32, ID_HEIGHT_CUSTOM as u32, checked as u32, MF_BYCOMMAND.0);
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let step = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
-                    let _ = AppendMenuW(sub, step(offset_y > -HEIGHT_MAX), ID_HEIGHT_UP, &windows::core::HSTRING::from(tr("Move 10 px up")));
-                    icons.set(sub, ID_HEIGHT_UP as u32, false, ui::glyph::UP);
-                    let _ = AppendMenuW(sub, step(offset_y < HEIGHT_MAX), ID_HEIGHT_DOWN, &windows::core::HSTRING::from(tr("Move 10 px down")));
-                    icons.set(sub, ID_HEIGHT_DOWN as u32, false, ui::glyph::DOWN);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Height on the taskbar")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                // With more than one monitor: all of them, the main one only, or one other monitor only.
-                if !others.is_empty()
-                    && let Ok(sub) = CreatePopupMenu()
-                {
-                    let _ = AppendMenuW(sub, MF_STRING, ID_MONITOR_ALL, &windows::core::HSTRING::from(tr("All monitors")));
-                    let _ = AppendMenuW(sub, MF_STRING, ID_MONITOR_MAIN, &windows::core::HSTRING::from(tr("Main monitor only")));
-                    let ids: Vec<String> = others.iter().map(|o| o.0.clone()).collect();
-                    let checked = match choice.as_str() {
-                        "all" => ID_MONITOR_ALL,
-                        "main" => ID_MONITOR_MAIN,
-                        id => match find_monitor(&monitor_id(taskbar), &ids, id) {
-                            Some(SelectedMonitor::Main) => ID_MONITOR_MAIN,
-                            Some(SelectedMonitor::Other(i)) => ID_MONITOR_FIRST + i,
-                            None => ID_MONITOR_GONE,
-                        },
-                    };
-                    for (i, (_, label)) in others.iter().enumerate() {
-                        let _ = AppendMenuW(sub, MF_STRING, ID_MONITOR_FIRST + i, &windows::core::HSTRING::from(trf("{monitor} only", &[("monitor", label)])));
-                    }
-                    if checked == ID_MONITOR_GONE {
-                        let _ = AppendMenuW(
-                            sub,
-                            MF_STRING | MF_GRAYED,
-                            ID_MONITOR_GONE,
-                            &windows::core::HSTRING::from(tr("Chosen monitor (not connected, shown on main)")),
-                        );
-                    }
-                    let _ = CheckMenuRadioItem(sub, ID_MONITOR_ALL as u32, ID_MONITOR_GONE as u32, checked as u32, MF_BYCOMMAND.0);
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Show widget on")));
-                    icons.set(widget, n as u32, true, ui::glyph::MONITOR);
-                    let _ = AppendMenuW(widget, MF_STRING | check(mirroring), ID_MIRRORING, &windows::core::HSTRING::from(tr("Mirror other widgets")));
-                    icons.set(widget, ID_MIRRORING as u32, false, ui::glyph::COPY);
-                }
-                let _ = AppendMenuW(widget, MF_STRING | check(lock_order), ID_LOCK_ORDER, &windows::core::HSTRING::from(tr("Lock device positions")));
-                icons.set(widget, ID_LOCK_ORDER as u32, false, ui::glyph::LOCK);
-                let (charge_anim, ring, connection_icons, show_bar, show_percent) = (look.charge_anim, look.ring, look.badges, look.show_bar, look.percent());
-                let _ = AppendMenuW(widget, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(widget, MF_STRING | check(ring), ID_RING, &windows::core::HSTRING::from(tr("Ring style (icon inside a ring filled to the level)")));
-                icons.set(widget, ID_RING as u32, false, ui::glyph::RING);
-                let _ = AppendMenuW(widget, MF_STRING | check(show_bar), ID_SHOW_BAR, &windows::core::HSTRING::from(tr("Show battery bar")));
-                icons.set(widget, ID_SHOW_BAR as u32, false, ui::glyph::STATISTICS);
-                let _ = AppendMenuW(widget, MF_STRING | check(show_percent), ID_SHOW_PERCENT, &windows::core::HSTRING::from(tr("Show battery percentage")));
-                icons.set(widget, ID_SHOW_PERCENT as u32, false, ui::glyph::VIEW);
-                if let Ok(sub) = CreatePopupMenu() {
-                    ui::MenuIcons::check_or_icon(sub);
-                    let mut checked = None;
-                    for (idx, (sz, label)) in TEXT_SIZES.iter().enumerate() {
-                        let id = ID_TEXT_SIZE_FIRST + idx;
-                        let _ = AppendMenuW(sub, MF_STRING, id, &windows::core::HSTRING::from(tr(label)));
-                        if *sz == if text_size == 0 { TEXT_SIZE_DEFAULT } else { text_size } {
-                            checked = Some(id as u32);
-                        }
-                    }
-                    if let Some(id) = checked {
-                        let _ = CheckMenuRadioItem(sub, ID_TEXT_SIZE_FIRST as u32, (ID_TEXT_SIZE_FIRST + TEXT_SIZES.len() - 1) as u32, id, MF_BYCOMMAND.0);
-                    }
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let _ = AppendMenuW(sub, MF_STRING | check(text_bold), ID_TEXT_BOLD, &windows::core::HSTRING::from(tr("Bold percentage text")));
-                    let n = GetMenuItemCount(Some(widget));
-                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Percentage text size")));
-                    icons.set(widget, n as u32, true, ui::glyph::SETTINGS);
-                }
-                let _ = AppendMenuW(widget, MF_STRING | check(charge_anim), ID_CHARGE_ANIM, &windows::core::HSTRING::from(tr("Charging animation")));
-                icons.set(widget, ID_CHARGE_ANIM as u32, false, ui::glyph::BOLT);
-                let _ = AppendMenuW(widget, MF_STRING | check(look.level_colors), ID_LEVEL_COLORS, &windows::core::HSTRING::from(tr("Colour by level (green, yellow, red)")));
-                icons.set(widget, ID_LEVEL_COLORS as u32, false, ui::glyph::COLOR);
-                let _ = AppendMenuW(widget, MF_STRING | check(connection_icons), ID_CONNECTION_ICONS, &windows::core::HSTRING::from(tr("Show connection icons")));
-                icons.set(widget, ID_CONNECTION_ICONS as u32, false, ui::glyph::WIFI);
-                let captions = with_app(|a| !a.captions_off).unwrap_or(true);
-                let _ = AppendMenuW(widget, MF_STRING | check(captions), ID_CAPTIONS, &windows::core::HSTRING::from(tr("Captions for devices of the same kind")));
-                let n = GetMenuItemCount(Some(menu));
-                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, widget.0 as usize, &windows::core::HSTRING::from(tr("Widget")));
-                icons.set(menu, n as u32, true, ui::glyph::VIEW);
-            }
-            // Settings: reading, language, autostart and updates.
-            if let Ok(settings_menu) = CreatePopupMenu() {
-                ui::MenuIcons::check_or_icon(settings_menu);
-                // How often the battery levels are read, and whether a device change triggers a read.
-                if let Ok(sub) = CreatePopupMenu() {
-                    let current = refresh_minutes();
-                    for (j, (m, label)) in INTERVALS.iter().enumerate() {
-                        let check = if *m == current { MF_CHECKED } else { MF_UNCHECKED };
-                        let _ = AppendMenuW(sub, MF_STRING | check, ID_INTERVAL_BASE + j, &windows::core::HSTRING::from(tr(label)));
-                    }
-                    let n = GetMenuItemCount(Some(settings_menu));
-                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Refresh battery every")));
-                    icons.set(settings_menu, n as u32, true, ui::glyph::HISTORY);
-                }
-                if let Ok(sub) = CreatePopupMenu() {
-                    let current = keep_level_hours();
-                    for (j, (hours, label)) in KEEP_LEVEL_HOURS.iter().enumerate() {
-                        let check = if *hours == current { MF_CHECKED } else { MF_UNCHECKED };
-                        let _ = AppendMenuW(sub, MF_STRING | check, ID_KEEP_LEVEL_BASE + j, &windows::core::HSTRING::from(tr(label)));
-                    }
-                    let n = GetMenuItemCount(Some(settings_menu));
-                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Keep last level for")));
-                    icons.set(settings_menu, n as u32, true, ui::glyph::HISTORY);
-                }
-                let on_change = if refresh_on_change() { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(settings_menu, MF_STRING | on_change, ID_ON_CHANGE, &windows::core::HSTRING::from(tr("Refresh when a device connects or disconnects")));
-                icons.set(settings_menu, ID_ON_CHANGE as u32, false, ui::glyph::USB);
-                let _ = AppendMenuW(settings_menu, MF_STRING | check(pause_in_games()), ID_PAUSE_IN_GAMES, &windows::core::HSTRING::from(tr("Pause battery reads while a game is full screen")));
-                icons.set(settings_menu, ID_PAUSE_IN_GAMES as u32, false, ui::glyph::SILENT);
-                let _ = AppendMenuW(settings_menu, MF_STRING | check(batteryhub::drivers::razer::dpi_shown()), ID_MOUSE_DPI, &windows::core::HSTRING::from(tr("Mouse DPI on the hover card (Razer, Logitech)")));
-                icons.set(settings_menu, ID_MOUSE_DPI as u32, false, ui::glyph::TOUCH);
-                let _ = AppendMenuW(
-                    settings_menu,
-                    MF_STRING | check(ps_bluetooth()),
-                    ID_PS_BLUETOOTH,
-                    &windows::core::HSTRING::from(tr("PlayStation battery over Bluetooth (some games then ignore the controller)")),
-                );
-                icons.set(settings_menu, ID_PS_BLUETOOTH as u32, false, ui::glyph::WIFI);
-                if let Ok(sub) = CreatePopupMenu() {
-                    ui::MenuIcons::check_or_icon(sub);
-                    let _ = AppendMenuW(sub, MF_STRING | check(voice_enabled), ID_SOUND_TOGGLE, &windows::core::HSTRING::from(tr("Enable (20% / 10%)")));
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let data_dir = voice_data_dir();
-                    let has_custom = alerts::custom_sound_path(&data_dir).is_file();
-                    let current_label = if has_custom {
-                        let name = batteryhub::util::reg_get_string(SETTINGS_KEY, "LowBatterySoundName")
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "low-battery.wav".into());
-                        trf("Current: {name}", &[("name", &name)])
-                    } else {
-                        tr("Current: Windows default sound")
-                    };
-                    let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &windows::core::HSTRING::from(current_label));
-                    let _ = AppendMenuW(sub, MF_STRING, ID_SOUND_IMPORT, &windows::core::HSTRING::from(tr("Import sound file (.wav)...")));
-                    let _ = AppendMenuW(sub, MF_STRING, ID_SOUND_TEST, &windows::core::HSTRING::from(tr("Test sound")));
-                    let _ = AppendMenuW(sub, MF_STRING | if has_custom { MF_ENABLED } else { MF_GRAYED }, ID_SOUND_RESET, &windows::core::HSTRING::from(tr("Reset to Windows default")));
-                    let n = GetMenuItemCount(Some(settings_menu));
-                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Low-battery sound")));
-                    icons.set(settings_menu, n as u32, true, ui::glyph::BELL);
-                }
-                let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                settings::append_device_profiles(settings_menu, SETTINGS_KEY, icons);
-                let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                // Language: Windows' language, every built-in and user language, and a new one.
-                if let Ok(sub) = CreatePopupMenu() {
-                    ui::MenuIcons::check_or_icon(sub);
-                    let chosen = language_choice();
-                    // Names the language it resolves to: Windows' display language, not its region format.
-                    let codes: Vec<String> = languages.iter().map(|(c, _)| c.clone()).collect();
-                    let auto = batteryhub::i18n::pick(&batteryhub::i18n::windows_language(), &codes);
-                    let auto_name = languages.iter().find(|(c, _)| c.eq_ignore_ascii_case(&auto)).map_or(auto.as_str(), |(_, n)| n.as_str());
-                    let auto_label = format!("{} ({auto_name})", tr("Windows language"));
-                    let _ = AppendMenuW(sub, MF_STRING | check(chosen.is_empty()), ID_LANG_AUTO, &windows::core::HSTRING::from(auto_label));
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    for (i, (code, name)) in languages.iter().enumerate().take(ID_LANG_LAST - ID_LANG_FIRST + 1) {
-                        let on = chosen.eq_ignore_ascii_case(code);
-                        let _ = AppendMenuW(sub, MF_STRING | check(on), ID_LANG_FIRST + i, &windows::core::HSTRING::from(name.as_str()));
-                    }
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                    let _ = AppendMenuW(sub, MF_STRING, ID_LANG_NEW, &windows::core::HSTRING::from(tr("Create your own language...")));
-                    icons.set(sub, ID_LANG_NEW as u32, false, ui::glyph::ADD);
-                    let _ = AppendMenuW(sub, MF_STRING, ID_LANG_FOLDER, &windows::core::HSTRING::from(tr("Open the languages folder")));
-                    icons.set(sub, ID_LANG_FOLDER as u32, false, ui::glyph::FOLDER);
-                    let n = GetMenuItemCount(Some(settings_menu));
-                    let _ = AppendMenuW(settings_menu, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Language")));
-                    icons.set(settings_menu, n as u32, true, ui::glyph::LANGUAGE);
-                }
-                let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(
-                    settings_menu,
-                    MF_STRING | check(ui::autostart_enabled(autostart_name())),
-                    ID_AUTOSTART,
-                    &windows::core::HSTRING::from(tr("Automatically start with Windows")),
-                );
-                icons.set(settings_menu, ID_AUTOSTART as u32, false, ui::glyph::POWER);
-                let _ = AppendMenuW(settings_menu, MF_STRING | check(auto_update()), ID_AUTO_UPDATE, &windows::core::HSTRING::from(tr("Automatically check for updates")));
-                icons.set(settings_menu, ID_AUTO_UPDATE as u32, false, ui::glyph::SYNC);
-                let _ = AppendMenuW(
-                    settings_menu,
-                    MF_STRING
-                        | check(silent_install())
-                        | if auto_update() { MF_ENABLED } else { MF_GRAYED },
-                    ID_SILENT_UPDATE,
-                    &windows::core::HSTRING::from(tr("Install updates silently")),
-                );
-                icons.set(settings_menu, ID_SILENT_UPDATE as u32, false, ui::glyph::SILENT);
-                let n = GetMenuItemCount(Some(menu));
-                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, settings_menu.0 as usize, &windows::core::HSTRING::from(tr("Settings")));
-                icons.set(menu, n as u32, true, ui::glyph::SETTINGS);
-            }
             // Help: updates, other versions, device requests, the project's pages and the latest
             // releases (their pages; loaded in the background).
             if let Ok(sub) = CreatePopupMenu() {
@@ -657,30 +273,135 @@ pub(super) unsafe fn show_menu_once(
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &windows::core::HSTRING::from(tr("Exit")));
             icons.set(menu, ID_EXIT as u32, false, ui::glyph::EXIT);
-            MenuEntries { target, look, mirroring, offset, offset_y, others, languages, default_previews }
+            build_menu_entries(devices)
         });
         let command_devices = Rc::clone(&devices);
         let command_off = Rc::clone(&off);
         let run_command = Rc::new(move |cmd, entries: &MenuEntries| {
-            let devices = command_devices.as_slice();
-            let off = command_off.as_slice();
-            let MenuEntries { target, look, mirroring, offset, offset_y, others, languages, default_previews } = entries;
-            let (target, mirroring, offset, offset_y) = (*target, *mirroring, *offset, *offset_y);
-            match cmd {
-                ID_EXIT => {
-                    let _ = DestroyWindow(main);
-                }
-                ID_REFRESH_DEVICES => {
-                    with_app(|a| a.manual_refresh(true));
-                }
-                ID_DASHBOARD => {
-                    if let Some((first, _)) = with_app(|a| a.dashboard_devices().into_iter().next()).flatten() {
-                        device_action(&first, settings::DeviceAction::Dashboard(0), devices, None);
+            execute_menu_command(main, cmd, command_devices.as_slice(), command_off.as_slice(), entries);
+        });
+            let dark = !ui::taskbar_is_light();
+        let mut icons = ui::MenuIcons::new(main, dark);
+        if let Ok(menu) = CreatePopupMenu() {
+            let entries = Rc::new(RefCell::new(populate(menu, &mut icons)));
+            // With an auto-hiding taskbar the menu belongs to the strip under the cursor (a child of
+            // the taskbar): the taskbar then stays the active window and stays shown while the menu
+            // is open. Owned by our own window instead, the taskbar hid as soon as the mouse left it
+            // for the menu, and took the menu with it.
+            let mut owner = menu_owner(main, from);
+            // The window to activate: the taskbar itself for the strip inside it (a child window can't
+            // be the foreground window). With nothing active, StartAllBack's auto-hide hid the
+            // taskbar as soon as the mouse left it for the menu and activated its own edge window,
+            // which closed the menu.
+            let root = GetAncestor(owner, GA_ROOT);
+            let active = if root.0.is_null() { owner } else { root };
+            let _ = SetForegroundWindow(active);
+            if active != main && GetForegroundWindow() != active {
+                // Not allowed to activate the taskbar: our own window then, so the menu stays open
+                // even if the taskbar hides.
+                owner = main;
+                let _ = SetForegroundWindow(main);
+            }
+            dbg_log(&format!("menu: active {active:?} foreground {:?} owner {owner:?}", GetForegroundWindow()));
+            // Menu colours follow the taskbar: dark on a dark taskbar, light on a light one.
+            ui::set_menu_theme(owner, dark);
+            // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
+            let modern = Rc::new(ui::ModernMenu::apply(menu, &icons, owner, dark));
+            let update = Rc::new({
+                let (devices, populate, run_command, entries, modern) =
+                    (Rc::clone(&devices), Rc::clone(&populate), Rc::clone(&run_command), Rc::clone(&entries), Rc::clone(&modern));
+                move |command: Option<usize>, ancestors: &[HMENU]| {
+                    if command.is_some_and(|id| menu_continuation(id, &devices) != MenuContinuation::Update) {
+                        return None;
                     }
+                    let fresh = CreatePopupMenu().ok()?;
+                    if let Some(id) = command {
+                        run_command(id, &entries.borrow());
+                    }
+                    let mut glyphs = ui::MenuIcons::owner_drawn();
+                    entries.replace(populate(fresh, &mut glyphs));
+                    let refreshed = modern.refresh(menu, fresh, &glyphs, ancestors);
+                    let _ = DestroyMenu(fresh);
+                    Some(refreshed)
                 }
-                ID_REFRESH_LEVELS => {
-                    with_app(|a| a.manual_refresh(false));
+            });
+            let (cmd, reopen) = menu_session::track(menu, owner, origin, bookmark, update);
+            let bookmark = reopen.or_else(|| {
+                (!matches!(cmd, ID_AUTO_UPDATE | ID_SILENT_UPDATE) && menu_continuation(cmd, &devices) != MenuContinuation::Close)
+                    .then(|| menu_session::Bookmark::for_submenu(menu, cmd)).flatten()
+            });
+            drop(modern);
+            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            if bookmark.is_none() {
+                drop(guard.take());
+                with_app(|a| {
+                    a.hide_tip();
+                    a.after_menu();
+                });
+            }
+            run_command(cmd, &entries.borrow());
+            return bookmark;
+        }
+        None
+    }
+}
+
+fn active_target(a: &App) -> HWND {
+    if a.view(a.menu_on).is_some() { a.menu_on } else { a.strip }
+}
+
+fn active_menu_devices(a: &App) -> Vec<DeviceStatus> {
+    let target = active_target(a);
+    let bar = a.bar_of(target);
+    let look = a.look_for_bar(bar);
+    let mut devices = a.connected();
+    if look.sources.any() {
+        let order = a.sensor_layout(bar).order;
+        let mut sensors: Vec<DeviceStatus> = a.sensors.iter().map(|s| &s.status).filter(|s| look.sensor_enabled(s)).cloned().collect();
+        sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
+        devices.extend(sensors);
+    }
+    devices
+}
+
+fn build_menu_entries(devices: &[DeviceStatus]) -> MenuEntries {
+    let (target, look, lay, mirroring) = with_app(|a| {
+        let target = active_target(a);
+        (target, a.look_for_bar(a.bar_of(target)), a.layout_of(target), a.mirroring)
+    })
+    .unwrap_or_default();
+    let others = secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect();
+    let languages = batteryhub::i18n::available();
+    let default_previews = devices
+        .iter()
+        .map(|d| (!d.is_system()).then(|| settings::NewDeviceDefaults::from_device(SETTINGS_KEY, &d.key)))
+        .collect();
+    MenuEntries { target, look, mirroring, offset: lay.offset, offset_y: lay.offset_y, others, languages, default_previews }
+}
+
+pub(super) unsafe fn execute_menu_command(main: HWND, cmd: usize, devices: &[DeviceStatus], off: &[DeviceStatus], entries: &MenuEntries) {
+    unsafe {
+        let MenuEntries { target, look, mirroring, offset, offset_y, others, languages, default_previews } = entries;
+        let (target, mirroring, offset, offset_y) = (*target, *mirroring, *offset, *offset_y);
+        match cmd {
+            ID_EXIT => {
+                let _ = DestroyWindow(main);
+            }
+            ID_SETTINGS => {
+                batteryhub::settings_window::open(batteryhub::settings_window::Section::Widget, None);
+            }
+            ID_REFRESH_DEVICES => {
+                with_app(|a| a.manual_refresh(true));
+            }
+            ID_DASHBOARD => {
+                if let Some((first, _)) = with_app(|a| a.dashboard_devices().into_iter().next()).flatten() {
+                    device_action(&first, settings::DeviceAction::Dashboard(0), devices, None);
                 }
+            }
+            ID_REFRESH_LEVELS => {
+                with_app(|a| a.manual_refresh(false));
+            }
                 ID_CHECK_UPDATES => check_for_updates(main, false),
                 ID_VERSIONS => open_version_list(main),
                 ID_ICONS_MODE => {
@@ -1061,72 +782,369 @@ pub(super) unsafe fn show_menu_once(
                     }
                 }
             }
-        });
-        let dark = !ui::taskbar_is_light();
-        let mut icons = ui::MenuIcons::new(main, dark);
-        if let Ok(menu) = CreatePopupMenu() {
-            let entries = Rc::new(RefCell::new(populate(menu, &mut icons)));
-            // With an auto-hiding taskbar the menu belongs to the strip under the cursor (a child of
-            // the taskbar): the taskbar then stays the active window and stays shown while the menu
-            // is open. Owned by our own window instead, the taskbar hid as soon as the mouse left it
-            // for the menu, and took the menu with it.
-            let mut owner = menu_owner(main, from);
-            // The window to activate: the taskbar itself for the strip inside it (a child window can't
-            // be the foreground window). With nothing active, StartAllBack's auto-hide hid the
-            // taskbar as soon as the mouse left it for the menu and activated its own edge window,
-            // which closed the menu.
-            let root = GetAncestor(owner, GA_ROOT);
-            let active = if root.0.is_null() { owner } else { root };
-            let _ = SetForegroundWindow(active);
-            if active != main && GetForegroundWindow() != active {
-                // Not allowed to activate the taskbar: our own window then, so the menu stays open
-                // even if the taskbar hides.
-                owner = main;
-                let _ = SetForegroundWindow(main);
-            }
-            dbg_log(&format!("menu: active {active:?} foreground {:?} owner {owner:?}", GetForegroundWindow()));
-            // Menu colours follow the taskbar: dark on a dark taskbar, light on a light one.
-            ui::set_menu_theme(owner, dark);
-            // Drawn like Windows 11's own context menus (rows, icons, highlight, chevrons).
-            let modern = Rc::new(ui::ModernMenu::apply(menu, &icons, owner, dark));
-            let update = Rc::new({
-                let (devices, populate, run_command, entries, modern) =
-                    (Rc::clone(&devices), Rc::clone(&populate), Rc::clone(&run_command), Rc::clone(&entries), Rc::clone(&modern));
-                move |command: Option<usize>, ancestors: &[HMENU]| {
-                    if command.is_some_and(|id| menu_continuation(id, &devices) != MenuContinuation::Update) {
-                        return None;
+    }
+}
+
+/// Builds a live `settings_window::Snapshot` from the resident `App` and registry.
+pub(super) fn build_settings_snapshot_from(a: &App) -> batteryhub::settings_window::Snapshot {
+    use batteryhub::settings_window::Snapshot;
+    let mut s = Snapshot::default();
+    let target = active_target(a);
+    let bar = a.bar_of(target);
+    let look = a.look_for_bar(bar);
+    let lay = a.layout_of(target);
+    s.hide_empty = a.hide_empty;
+    s.icons_mode = a.icons_mode;
+    s.background = look.background;
+    s.grey_card = batteryhub::util::reg_get_dword(SETTINGS_KEY, "GreyCard").unwrap_or(0) != 0;
+    s.compact = look.compact;
+    s.side = lay.side;
+    s.offset = lay.offset;
+    s.offset_y = lay.offset_y;
+    s.vertical = a.vertical;
+    s.centred = taskbar_centred();
+    s.choice = a.choice.clone();
+    s.primary_monitor_id = monitor_id(a.taskbar);
+    s.mirroring = a.mirroring;
+    s.lock_order = a.lock_order;
+    s.ring = look.ring;
+    s.show_bar = look.show_bar;
+    s.show_percent = look.percent();
+    s.text_size = a.text_size;
+    s.text_bold = a.text_bold;
+    s.charge_anim = look.charge_anim;
+    s.level_colors = look.level_colors;
+    s.badges = look.badges;
+    s.captions = !a.captions_off;
+    s.loads = look.sources.loads;
+    s.net = look.sources.net;
+    s.cpu_temp = look.sources.cpu_temp;
+    s.gpu_temp = look.sources.gpu_temp;
+    s.temp_text = !a.temp_text_off;
+    s.hot_from = a.hot_from;
+    s.temp_unit_f = a.temperature_unit == TemperatureUnit::Fahrenheit;
+    s.voice_enabled = a.voice_enabled;
+    s.hidden = look.hidden;
+    s.renamed = a.names.keys().cloned().collect();
+    let active = active_menu_devices(a);
+    s.devices = active
+        .into_iter()
+        .map(|d| {
+            let rep = a.devices.get(&d.key).map(|t| t.reported.clone()).unwrap_or_else(|| d.name.clone());
+            (d, rep)
+        })
+        .collect();
+    s.off = a
+        .dashboard_devices()
+        .into_iter()
+        .map(|d| d.0)
+        .filter(|d| !d.connected && !a.devices.contains_key(&d.key))
+        .collect();
+    s.cpu_ready = batteryhub::cpuhelper::ready() || batteryhub::cputemp::read().is_some();
+    s.cpu_installed = batteryhub::cpuhelper::installed();
+    s.refresh_minutes = refresh_minutes();
+    s.keep_hours = keep_level_hours();
+    s.on_change = refresh_on_change();
+    s.pause_in_games = pause_in_games();
+    s.mouse_dpi = batteryhub::drivers::razer::dpi_shown();
+    s.ps_bt = ps_bluetooth();
+    let data_dir = voice_data_dir();
+    s.has_custom_sound = alerts::custom_sound_path(&data_dir).is_file();
+    s.sound_name = batteryhub::util::reg_get_string(SETTINGS_KEY, "LowBatterySoundName").unwrap_or_default();
+    s.same_name_prompt = settings::same_name_prompt(SETTINGS_KEY);
+    s.lang = language_choice();
+    s.autostart = ui::autostart_enabled(autostart_name());
+    s.auto_update = auto_update();
+    s.silent_update = silent_install();
+    s.update_busy = UPDATE_BUSY.load(std::sync::atomic::Ordering::Relaxed);
+    s.monitors = secondary_taskbars()
+        .into_iter()
+        .take(ID_MONITOR_GONE - ID_MONITOR_FIRST)
+        .map(|b| (monitor_id(b), monitor_label(b)))
+        .collect();
+    s.releases = recent_releases();
+    s
+}
+
+/// Pushes the latest snapshot to an open Settings window (no-op when closed).
+pub(super) fn send_settings_snapshot_from(a: &App) {
+    let open = unsafe { FindWindowW(batteryhub::settings_window::CLASS, None).is_ok_and(|h| !h.0.is_null()) };
+    if open {
+        batteryhub::settings_window::send_snapshot(&build_settings_snapshot_from(a));
+    }
+}
+
+/// Pushes the latest snapshot to an open Settings window (no-op when closed).
+pub(super) fn send_settings_snapshot() {
+    let open = unsafe { FindWindowW(batteryhub::settings_window::CLASS, None).is_ok_and(|h| !h.0.is_null()) };
+    if open {
+        if let Some(snap) = with_app(|a| build_settings_snapshot_from(a)) {
+            batteryhub::settings_window::send_snapshot(&snap);
+        }
+    }
+}
+
+/// Executes a command sent over `WM_COPYDATA` (`COPY_CMD`) from `--settings` and pushes back an
+/// updated snapshot so the Settings window stays synchronized with the resident `App`.
+pub(super) unsafe fn handle_settings_command(main: HWND, cmd: &str) {
+    let (devices, off) = with_app(|a| {
+        let devices = active_menu_devices(a);
+        let off = a
+            .dashboard_devices()
+            .into_iter()
+            .map(|d| d.0)
+            .filter(|d| !d.connected && !a.devices.contains_key(&d.key))
+            .collect::<Vec<_>>();
+        (devices, off)
+    })
+    .unwrap_or_default();
+    let entries = build_menu_entries(&devices);
+    let run_id = |id: usize| unsafe { execute_menu_command(main, id, &devices, &off, &entries) };
+
+    if let Some(rest) = cmd.strip_prefix("dev:") {
+        let mut parts = rest.splitn(2, ':');
+        if let (Some(idx_s), Some(act)) = (parts.next(), parts.next())
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(d) = devices.get(idx)
+        {
+            use settings::{BudsStyle, CardDismiss, CardOpen, DeviceAction, DeviceProfile, IconColor};
+            let defaults = entries.default_previews.get(idx).copied().flatten();
+            let exec = |a: DeviceAction| device_action(d, a, &devices, defaults);
+            match act {
+                "dashboard" => exec(DeviceAction::Dashboard(0)),
+                "speed_test" => exec(DeviceAction::SpeedTest),
+                "rename" => exec(DeviceAction::Rename),
+                "reset_name" => exec(DeviceAction::ResetName),
+                "custom_icon" => exec(DeviceAction::CustomIcon),
+                "reset_icon" => exec(DeviceAction::ResetIcon),
+                "toggle_show" => exec(DeviceAction::ToggleShown),
+                "toggle_keep" => exec(DeviceAction::ToggleKeep),
+                "toggle_battery_only" => exec(DeviceAction::ToggleBatteryOnly),
+                "toggle_rise_charging" => exec(DeviceAction::ToggleRiseCharging),
+                "move_back" => exec(DeviceAction::Move(false)),
+                "move_on" => exec(DeviceAction::Move(true)),
+                "toggle_card_chart" => exec(DeviceAction::ToggleCardChart),
+                "toggle_card_time" => exec(DeviceAction::ToggleCardTime),
+                "toggle_glow" => exec(DeviceAction::ToggleGlow),
+                "toggle_red_icon" => exec(DeviceAction::ToggleRedIcon),
+                "alerts" => exec(DeviceAction::BatteryAlerts),
+                "unmerge" => exec(DeviceAction::Unmerge),
+                "reset_history" => exec(DeviceAction::ResetHistory),
+                "card_dismiss:away" => exec(DeviceAction::CardDismiss(CardDismiss::Away)),
+                "card_dismiss:click" => exec(DeviceAction::CardDismiss(CardDismiss::OutsideClick)),
+                "color:taskbar" => exec(DeviceAction::IconColor(IconColor::Taskbar)),
+                "color:brand" => exec(DeviceAction::IconColor(IconColor::Brand)),
+                "color:custom" => exec(DeviceAction::CustomColor),
+                s if s.starts_with("color:preset:") => {
+                    if let Some(i) = s.strip_prefix("color:preset:").and_then(|v| v.parse::<usize>().ok())
+                        && let Some((_, (r, g, b))) = settings::PRESETS.get(i)
+                    {
+                        exec(DeviceAction::IconColor(IconColor::Rgb(*r, *g, *b)));
                     }
-                    let fresh = CreatePopupMenu().ok()?;
-                    if let Some(id) = command {
-                        run_command(id, &entries.borrow());
-                    }
-                    let mut glyphs = ui::MenuIcons::owner_drawn();
-                    entries.replace(populate(fresh, &mut glyphs));
-                    let refreshed = modern.refresh(menu, fresh, &glyphs, ancestors);
-                    let _ = DestroyMenu(fresh);
-                    Some(refreshed)
                 }
+                s if s.starts_with("buds:") => {
+                    if let Some(i) = s.strip_prefix("buds:").and_then(|v| v.parse::<usize>().ok())
+                        && let Some((st, _)) = BudsStyle::ALL.get(i)
+                    {
+                        exec(DeviceAction::Buds(*st));
+                    }
+                }
+                s if s.starts_with("card_open:") => {
+                    if let Some(mode) = s.strip_prefix("card_open:").and_then(|v| v.parse::<u32>().ok()).and_then(CardOpen::from_value) {
+                        exec(DeviceAction::CardOpen(mode));
+                    }
+                }
+                s if s.starts_with("threshold:") => {
+                    if let Some(level) = s.strip_prefix("threshold:").and_then(|v| v.parse::<i32>().ok()) {
+                        exec(DeviceAction::Threshold(level));
+                    }
+                }
+                s if s.starts_with("join:") => {
+                    if let Some(t_idx) = s.strip_prefix("join:").and_then(|v| v.parse::<usize>().ok())
+                        && let Some(b) = devices.iter().chain(off.iter()).nth(t_idx)
+                    {
+                        let merged = settings::merged_targets(SETTINGS_KEY);
+                        if !settings::is_merged(&merged, &d.key) && !settings::is_merged(&merged, &b.key) {
+                            join_devices(d, b);
+                        }
+                    }
+                }
+                s if s.starts_with("save_profile:") => {
+                    if let Some(i) = s.strip_prefix("save_profile:").and_then(|v| v.parse::<usize>().ok())
+                        && let Some(&p) = DeviceProfile::ALL.get(i)
+                    {
+                        exec(DeviceAction::SaveProfile(p));
+                    }
+                }
+                _ => {}
+            }
+        }
+        send_settings_snapshot();
+        return;
+    }
+
+    if let Some(rest) = cmd.strip_prefix("profile:") {
+        let mut parts = rest.splitn(2, ':');
+        if let (Some(idx_s), Some(act)) = (parts.next(), parts.next())
+            && let Ok(idx) = idx_s.parse::<usize>()
+            && let Some(&profile) = settings::DeviceProfile::ALL.get(idx)
+        {
+            use settings::{CardOpen, IconColor, ProfileAction};
+            let exec = |a: ProfileAction| edit_device_profile(main, profile, a);
+            match act {
+                "follow" => exec(ProfileAction::FollowDefault),
+                "toggle_chart" => exec(ProfileAction::ToggleChart),
+                "toggle_time" => exec(ProfileAction::ToggleTime),
+                "toggle_glow" => exec(ProfileAction::ToggleGlow),
+                "toggle_red" => exec(ProfileAction::ToggleRedIcon),
+                "alerts" => exec(ProfileAction::BatteryAlerts),
+                "color:taskbar" => exec(ProfileAction::SetColor(IconColor::Taskbar)),
+                "color:brand" => exec(ProfileAction::SetColor(IconColor::Brand)),
+                "color:custom" => exec(ProfileAction::ChooseColor),
+                s if s.starts_with("color:preset:") => {
+                    if let Some(i) = s.strip_prefix("color:preset:").and_then(|v| v.parse::<usize>().ok())
+                        && let Some((_, (r, g, b))) = settings::PRESETS.get(i)
+                    {
+                        exec(ProfileAction::SetColor(IconColor::Rgb(*r, *g, *b)));
+                    }
+                }
+                s if s.starts_with("card_open:") => {
+                    if let Some(mode) = s.strip_prefix("card_open:").and_then(|v| v.parse::<u32>().ok()).and_then(CardOpen::from_value) {
+                        exec(ProfileAction::Display(mode));
+                    }
+                }
+                s if s.starts_with("threshold:") => {
+                    if let Some(level) = s.strip_prefix("threshold:").and_then(|v| v.parse::<i32>().ok()) {
+                        exec(ProfileAction::WarningThreshold(level));
+                    }
+                }
+                _ => {}
+            }
+        }
+        send_settings_snapshot();
+        return;
+    }
+
+    match cmd {
+        "toggle:show_empty" => run_id(ID_SHOW_EMPTY),
+        "toggle:icons_mode" => run_id(ID_ICONS_MODE),
+        "toggle:background" => run_id(ID_BACKGROUND),
+        "toggle:grey_card" => run_id(ID_GREY_CARD),
+        "toggle:compact" => run_id(ID_COMPACT),
+        "toggle:mirroring" => run_id(ID_MIRRORING),
+        "toggle:lock_order" => run_id(ID_LOCK_ORDER),
+        "toggle:ring" => run_id(ID_RING),
+        "toggle:show_bar" => run_id(ID_SHOW_BAR),
+        "toggle:show_percent" => run_id(ID_SHOW_PERCENT),
+        "toggle:text_bold" => run_id(ID_TEXT_BOLD),
+        "toggle:charge_anim" => run_id(ID_CHARGE_ANIM),
+        "toggle:level_colors" => run_id(ID_LEVEL_COLORS),
+        "toggle:badges" => run_id(ID_CONNECTION_ICONS),
+        "toggle:captions" => run_id(ID_CAPTIONS),
+        "toggle:loads" => run_id(ID_SYSTEM_STATS),
+        "toggle:net" => run_id(ID_NETWORK_SPEED),
+        "toggle:cpu_temp" => run_id(ID_CPU_TEMPERATURE),
+        "toggle:gpu_temp" => run_id(ID_GPU_TEMPERATURE),
+        "toggle:temp_text" => run_id(ID_TEMPERATURE_TEXT),
+        "toggle:on_change" => run_id(ID_ON_CHANGE),
+        "toggle:pause_in_games" => run_id(ID_PAUSE_IN_GAMES),
+        "toggle:mouse_dpi" => run_id(ID_MOUSE_DPI),
+        "toggle:ps_bt" => run_id(ID_PS_BLUETOOTH),
+        "toggle:same_name_prompt" => {
+            settings::set_same_name_prompt(SETTINGS_KEY, !settings::same_name_prompt(SETTINGS_KEY));
+        }
+        "toggle:sound" => run_id(ID_SOUND_TOGGLE),
+        "toggle:autostart" => run_id(ID_AUTOSTART),
+        "toggle:auto_update" => run_id(ID_AUTO_UPDATE),
+        "toggle:silent_update" => run_id(ID_SILENT_UPDATE),
+        "action:offset_left" => run_id(ID_POSITION_LEFT),
+        "action:offset_right" => run_id(ID_POSITION_RIGHT),
+        "action:begin_move" => run_id(ID_POSITION_MOVE),
+        "action:height_up" => run_id(ID_HEIGHT_UP),
+        "action:height_down" => run_id(ID_HEIGHT_DOWN),
+        "action:cpu_admin" => run_id(ID_CPU_ADMIN),
+        "action:cpu_remove" => run_id(ID_CPU_REMOVE),
+        "action:sound_import" => run_id(ID_SOUND_IMPORT),
+        "action:sound_test" => run_id(ID_SOUND_TEST),
+        "action:sound_reset" => run_id(ID_SOUND_RESET),
+        "action:lang_new" => run_id(ID_LANG_NEW),
+        "action:lang_folder" => run_id(ID_LANG_FOLDER),
+        "action:check_updates" => run_id(ID_CHECK_UPDATES),
+        "action:versions" => run_id(ID_VERSIONS),
+        "action:help_github" => run_id(ID_HELP_GITHUB),
+        "action:help_discord" => run_id(ID_HELP_DISCORD),
+        "action:help_free" => run_id(ID_HELP_FREE),
+        "set:temp_unit:c" => run_id(ID_TEMPERATURE_CELSIUS),
+        "set:temp_unit:f" => run_id(ID_TEMPERATURE_FAHRENHEIT),
+        s if s.starts_with("set:side:") => {
+            if let Some(v) = s.strip_prefix("set:side:").and_then(|v| v.parse::<u32>().ok()) {
+                let id = match v {
+                    SIDE_LEFT => ID_SIDE_LEFT,
+                    SIDE_ICONS => ID_SIDE_ICONS,
+                    SIDE_BEFORE => ID_SIDE_BEFORE,
+                    _ => ID_SIDE_RIGHT,
+                };
+                run_id(id);
+            }
+        }
+        s if s.starts_with("set:offset:") => {
+            if let Some(px) = s.strip_prefix("set:offset:").and_then(|v| v.parse::<u32>().ok()) {
+                with_app(|a| a.change_layout(entries.target, true, |l| l.offset = px.min(POSITION_MAX)));
+            }
+        }
+        s if s.starts_with("set:offset_y:") => {
+            if let Some(px) = s.strip_prefix("set:offset_y:").and_then(|v| v.parse::<i32>().ok()) {
+                with_app(|a| a.change_layout(entries.target, true, |l| l.offset_y = px.clamp(-HEIGHT_MAX, HEIGHT_MAX)));
+            }
+        }
+        s if s.starts_with("set:monitor:") => {
+            let v = s.strip_prefix("set:monitor:").unwrap_or("all").to_string();
+            batteryhub::util::reg_set_string(SETTINGS_KEY, "WidgetMonitor", &v);
+            with_app(|a| {
+                a.choice = v;
+                a.sync_mirrors();
             });
-            let (cmd, reopen) = menu_session::track(menu, owner, origin, bookmark, update);
-            let bookmark = reopen.or_else(|| {
-                (!matches!(cmd, ID_AUTO_UPDATE | ID_SILENT_UPDATE) && menu_continuation(cmd, &devices) != MenuContinuation::Close)
-                    .then(|| menu_session::Bookmark::for_submenu(menu, cmd)).flatten()
-            });
-            drop(modern);
-            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            if bookmark.is_none() {
-                drop(guard.take());
+        }
+        s if s.starts_with("set:text_size:") => {
+            if let Some(sz) = s.strip_prefix("set:text_size:").and_then(|v| v.parse::<u32>().ok()) {
+                with_app(|a| a.set_text_style(sz, a.text_bold));
+            }
+        }
+        s if s.starts_with("set:hot_from:") => {
+            if let Some(t) = s.strip_prefix("set:hot_from:").and_then(|v| v.parse::<i32>().ok()) {
                 with_app(|a| {
-                    a.hide_tip();
-                    a.after_menu();
+                    a.hot_from = t;
+                    save_dword("HotTemperature", a.hot_from as u32);
+                    a.repaint_temperatures();
                 });
             }
-            run_command(cmd, &entries.borrow());
-            return bookmark;
         }
-        None
+        s if s.starts_with("set:interval:") => {
+            if let Some(m) = s.strip_prefix("set:interval:").and_then(|v| v.parse::<u32>().ok()) {
+                save_dword("RefreshMinutes", m);
+                unsafe {
+                    SetTimer(Some(main), TIMER_POLL, m * 60_000, None);
+                }
+            }
+        }
+        s if s.starts_with("set:keep_hours:") => {
+            if let Some(h) = s.strip_prefix("set:keep_hours:").and_then(|v| v.parse::<u32>().ok()) {
+                save_dword("KeepLastLevelHours", h);
+                with_app(|a| a.keep_hours = h);
+            }
+        }
+        s if s.starts_with("set:lang:") => {
+            let code = s.strip_prefix("set:lang:").unwrap_or("");
+            set_language(code);
+        }
+        s if s.starts_with("action:help_release:") => {
+            if let Some(i) = s.strip_prefix("action:help_release:").and_then(|v| v.parse::<usize>().ok()) {
+                run_id(ID_HELP_RELEASE_FIRST + i);
+            }
+        }
+        _ => {}
     }
+    send_settings_snapshot();
 }
 
 /// "Reset measurements": asks first, then deletes the device's history.
@@ -1418,6 +1436,9 @@ pub(super) fn device_action(
             if let Some(main) = with_app(|a| a.main) {
                 confirm_reset(main, d);
             }
+        }
+        DeviceAction::OpenSettings => {
+            batteryhub::settings_window::open(batteryhub::settings_window::Section::Devices, Some(&d.key));
         }
     }
 }

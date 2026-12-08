@@ -491,3 +491,5 @@ Keep last level for = Simpan level terakhir selama
 Driver default = Bawaan driver
 6 hours = 6 jam
 48 hours = 48 jam
+Devices = Perangkat
+Settings... = Pengaturan...

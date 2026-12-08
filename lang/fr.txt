@@ -491,3 +491,5 @@ Keep last level for = Conserver le dernier niveau pendant
 Driver default = Par défaut du pilote
 6 hours = 6 heures
 48 hours = 48 heures
+Devices = Appareils
+Settings... = Paramètres...
