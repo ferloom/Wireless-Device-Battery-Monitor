@@ -930,13 +930,17 @@ pub(super) unsafe fn handle_settings_command(main: HWND, cmd: &str) {
                 "alerts" => exec(DeviceAction::BatteryAlerts),
                 "unmerge" => exec(DeviceAction::Unmerge),
                 "reset_history" => exec(DeviceAction::ResetHistory),
-                "reset_sensor_defaults" => {
-                    if settings::reset_sensor_to_defaults(SETTINGS_KEY, &d.key) {
-                        with_app(|a| {
-                            a.hide_tip();
-                            a.card_cache.clear();
-                            a.paint();
-                        });
+                "toggle_sensor_follow" => {
+                    if settings::sensor_has_overrides(SETTINGS_KEY, &d.key) {
+                        if settings::reset_sensor_to_defaults(SETTINGS_KEY, &d.key) {
+                            with_app(|a| {
+                                a.hide_tip();
+                                a.card_cache.clear();
+                                a.paint();
+                            });
+                        }
+                    } else {
+                        settings::customize_sensor_from_defaults(SETTINGS_KEY, &d.key);
                     }
                 }
                 "card_dismiss:away" => exec(DeviceAction::CardDismiss(CardDismiss::Away)),
@@ -1063,7 +1067,15 @@ pub(super) unsafe fn handle_settings_command(main: HWND, cmd: &str) {
             use settings::{CardOpen, IconColor, ProfileAction};
             let exec = |a: ProfileAction| edit_device_profile(main, profile, a);
             match act {
-                "follow" => exec(ProfileAction::FollowDefault),
+                "follow" => {
+                    if profile != settings::DeviceProfile::Default && profile.stored(SETTINGS_KEY).is_none() {
+                        if !profile.current(SETTINGS_KEY).save(SETTINGS_KEY, profile) {
+                            show_profile_write_error(main);
+                        }
+                    } else {
+                        exec(ProfileAction::FollowDefault);
+                    }
+                }
                 "toggle_chart" => exec(ProfileAction::ToggleChart),
                 "toggle_time" => exec(ProfileAction::ToggleTime),
                 "toggle_glow" => exec(ProfileAction::ToggleGlow),

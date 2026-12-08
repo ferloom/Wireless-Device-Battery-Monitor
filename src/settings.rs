@@ -564,6 +564,19 @@ pub fn reset_sensor_to_defaults(settings_key: &str, device_key: &str) -> bool {
     true
 }
 
+/// Copies the current shared sensor defaults into `device_key`'s own settings so turning off
+/// "Follow defaults" unlocks per-item editing without changing its current appearance.
+pub fn customize_sensor_from_defaults(settings_key: &str, device_key: &str) -> bool {
+    if !is_sensor_key(device_key) {
+        return false;
+    }
+    let def = sensor_defaults(settings_key);
+    set_card_open(settings_key, device_key, def.open)
+        && set_card_dismiss(settings_key, device_key, def.dismiss)
+        && set_icon_color(settings_key, device_key, def.color)
+        && set_glow(settings_key, device_key, def.glow)
+}
+
 // ---- defaults for newly recognized devices ----------------------------------------------------
 
 const NEW_DEVICE_DEFAULTS: &str = "NewDeviceDefaults";
@@ -2491,6 +2504,13 @@ mod tests {
         assert!(reset_sensor_to_defaults(&sk, "sys:cpu"));
         assert!(!sensor_has_overrides(&sk, "sys:cpu"));
         assert_eq!(icon_color(&sk, "sys:cpu"), IconColor::Rgb(0, 183, 195));
+        // Unlocking from defaults snapshots current defaults without altering values.
+        assert!(customize_sensor_from_defaults(&sk, "sys:cpu"));
+        assert!(sensor_has_overrides(&sk, "sys:cpu"));
+        assert_eq!(card_open(&sk, "sys:cpu"), CardOpen::Click);
+        assert_eq!(card_dismiss(&sk, "sys:cpu"), CardDismiss::Away);
+        assert_eq!(icon_color(&sk, "sys:cpu"), IconColor::Rgb(0, 183, 195));
+        assert!(glow(&sk, "sys:cpu"));
         assert!(inst::delete_tree(HKCU, &sk));
     }
 }

@@ -1761,7 +1761,7 @@ impl Win {
         let key = &d.key;
         let cmd = |action: &str| ClickAction::SendCmd(format!("dev:{idx}:{action}"));
         match id {
-            ID_SENS_FOLLOW => cmd("reset_sensor_defaults"),
+            ID_SENS_FOLLOW => cmd("toggle_sensor_follow"),
             ID_DEV_DASHBOARD => cmd("dashboard"),
             ID_DEV_SPEED_TEST => cmd("speed_test"),
             ID_DEV_RENAME => cmd("rename"),
@@ -2369,20 +2369,22 @@ fn paint_sensors(
     }
 
     c.section_heading(&tr(settings::INFORMATION_DISPLAY));
-    c.toggle_row(ID_SENS_FOLLOW, &tr("Follow defaults"), !cd.sensor_overridden, true);
+    let following = !cd.sensor_overridden;
+    c.toggle_row(ID_SENS_FOLLOW, &tr("Follow defaults"), following, true);
+    let editable = !following;
     let mode = cd.card_open;
-    c.dropdown_row(ID_DEV_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(mode), true);
+    c.dropdown_row(ID_DEV_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(mode), editable);
     if mode == CardOpen::Click {
         let dismiss_lbl = if cd.card_dismiss == CardDismiss::Away {
             tr("When the mouse leaves the card")
         } else {
             tr("When I click elsewhere (like Control Center)")
         };
-        c.dropdown_row(ID_DEV_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, true);
+        c.dropdown_row(ID_DEV_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, editable);
     }
-    c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(cd.icon_color), true);
+    c.dropdown_row(ID_DEV_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(cd.icon_color), editable);
     if !network {
-        c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), cd.glow, true);
+        c.toggle_row(ID_DEV_GLOW, &tr("Glowing icon"), cd.glow, editable);
     }
 }
 
@@ -2537,27 +2539,28 @@ fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize, cached: &Cache
     c.y = row_y + ch + c.px(12.0);
 
     let values = cached.values;
+    let editable = profile == DeviceProfile::Default || !cached.following;
     if profile != DeviceProfile::Default {
         c.toggle_row(ID_PROF_FOLLOW, &tr("Follow the defaults for all new devices"), cached.following, true);
     }
-    c.dropdown_row(ID_PROF_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(values.open), true);
+    c.dropdown_row(ID_PROF_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(values.open), editable);
     if values.open.details() {
-        c.toggle_row(ID_PROF_CARD_CHART, &tr("Battery chart on the card"), values.chart, true);
-        c.toggle_row(ID_PROF_CARD_TIME, &tr("Time left on the card"), values.time, true);
+        c.toggle_row(ID_PROF_CARD_CHART, &tr("Battery chart on the card"), values.chart, editable);
+        c.toggle_row(ID_PROF_CARD_TIME, &tr("Time left on the card"), values.time, editable);
     }
-    c.dropdown_row(ID_PROF_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(values.color), true);
-    c.toggle_row(ID_PROF_GLOW, &tr("Glowing icon"), values.glow, true);
+    c.dropdown_row(ID_PROF_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(values.color), editable);
+    c.toggle_row(ID_PROF_GLOW, &tr("Glowing icon"), values.glow, editable);
     c.dropdown_row(
         ID_PROF_THRESHOLD_DROP,
         &trf("Red warning at or below {level}%", &[("level", &values.threshold.to_string())]),
         &format!("{}%", values.threshold),
-        true,
+        editable,
     );
-    c.toggle_row(ID_PROF_RED_ICON, &tr("Red icon at the warning level"), values.red, true);
+    c.toggle_row(ID_PROF_RED_ICON, &tr("Red icon at the warning level"), values.red, editable);
     let alerts_raw = tr("Battery alerts...");
     let alerts_clean = clean_ellipsis(&alerts_raw);
     let alert_btn = format!("{alerts_clean}  ·  {}%", values.notify_threshold);
-    c.button_row(ID_PROF_ALERTS, alerts_clean, &alert_btn, false, true);
+    c.button_row(ID_PROF_ALERTS, alerts_clean, &alert_btn, false, editable);
 }
 
 fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot, cached_langs: &CachedLangs) {
