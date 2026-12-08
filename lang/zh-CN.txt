@@ -495,3 +495,6 @@ Devices = 设备
 Settings... = 设置...
 System monitor = 系统状态
 Customize = 单项自定义
+Default = 默认
+Follow defaults = 跟随默认设置
+Applies to items without custom settings = 应用于未单独更改的监控项

@@ -1032,20 +1032,64 @@ impl Buffer {
             None => return,
         };
         let needs_ellipsis = (flags.0 & DT_END_ELLIPSIS.0) != 0 && mask.w > rw;
-        let ell_mask = if needs_ellipsis { rasterize_text(font, "\u{2026}", dark_ink) } else { None };
-        let ell_w = ell_mask.as_ref().map_or(0, |e| e.w);
-        let text_right = if needs_ellipsis && ell_w > 0 && ell_w < rw { rc.right - ell_w } else { rc.right };
+        let draw_mask = if needs_ellipsis {
+            let ell_w = rasterize_text(font, "\u{2026}", dark_ink).map_or(0, |e| e.w);
+            if ell_w > 0 && ell_w < rw {
+                let budget = rw - ell_w;
+                let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                let mut lo = 0usize;
+                let mut hi = boundaries.len();
+                unsafe {
+                    let old = SelectObject(self.dc, HGDIOBJ(font.0));
+                    while lo < hi {
+                        let mid = (lo + hi).div_ceil(2);
+                        let end = if mid == boundaries.len() { text.len() } else { boundaries[mid] };
+                        let w: Vec<u16> = text[..end].encode_utf16().collect();
+                        let mut sz = SIZE::default();
+                        let _ = GetTextExtentPoint32W(self.dc, &w, &mut sz);
+                        if sz.cx + 2 <= budget {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    SelectObject(self.dc, old);
+                }
+                let mut chosen = None;
+                let mut k = lo;
+                loop {
+                    let end = if k == boundaries.len() { text.len() } else { boundaries[k] };
+                    let prefix = text[..end].trim_end();
+                    let candidate = format!("{prefix}\u{2026}");
+                    if let Some(m) = rasterize_text(font, &candidate, dark_ink)
+                        && (m.w <= rw || k == 0)
+                    {
+                        chosen = Some(m);
+                        break;
+                    }
+                    if k == 0 {
+                        break;
+                    }
+                    k -= 1;
+                }
+                chosen.unwrap_or(mask)
+            } else {
+                mask
+            }
+        } else {
+            mask
+        };
         let ox = if needs_ellipsis {
             rc.left
         } else if (flags.0 & DT_CENTER.0) != 0 {
-            rc.left + (rw - mask.w) / 2
+            rc.left + (rw - draw_mask.w) / 2
         } else if (flags.0 & DT_RIGHT.0) != 0 {
-            rc.right - mask.w
+            rc.right - draw_mask.w
         } else {
             rc.left
         };
         let oy = if (flags.0 & DT_VCENTER.0) != 0 {
-            rc.top + (rh - mask.h) / 2
+            rc.top + (rh - draw_mask.h) / 2
         } else {
             rc.top
         };
@@ -1053,38 +1097,25 @@ impl Buffer {
         let v = pixel(c);
         let d_stride = self.cap_w as usize;
         let alpha_mode = self.alpha_mode;
-        let blit_mask = |bits: *mut u32, m: &TextMask, mx: i32, my: i32, min_x: i32, max_x: i32| {
-            let x0 = cx0.max(min_x).max(mx);
-            let x1 = cx1.min(max_x).min(mx + m.w);
-            let y0 = cy0.max(rc.top).max(my);
-            let y1 = cy1.min(rc.bottom).min(my + m.h);
-            if x0 >= x1 || y0 >= y1 {
-                return;
-            }
-            let m_stride = m.w as usize;
-            for yy in y0..y1 {
-                let sy = (yy - my) as usize;
-                let m_row = &m.a[sy * m_stride..];
-                let dy = yy as usize * d_stride;
-                for xx in x0..x1 {
-                    let cov = m_row[(xx - mx) as usize] as u32;
-                    if cov > 0 {
-                        let d = unsafe { &mut *bits.add(dy + xx as usize) };
-                        Self::blend_pixel(d, v, cov, alpha_mode);
-                    }
+        let x0 = cx0.max(rc.left).max(ox);
+        let x1 = cx1.min(rc.right).min(ox + draw_mask.w);
+        let y0 = cy0.max(rc.top).max(oy);
+        let y1 = cy1.min(rc.bottom).min(oy + draw_mask.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let m_stride = draw_mask.w as usize;
+        for yy in y0..y1 {
+            let sy = (yy - oy) as usize;
+            let m_row = &draw_mask.a[sy * m_stride..];
+            let dy = yy as usize * d_stride;
+            for xx in x0..x1 {
+                let cov = m_row[(xx - ox) as usize] as u32;
+                if cov > 0 {
+                    let d = unsafe { &mut *self.bits.add(dy + xx as usize) };
+                    Self::blend_pixel(d, v, cov, alpha_mode);
                 }
             }
-        };
-        blit_mask(self.bits, &mask, ox, oy, rc.left, text_right);
-        if let Some(em) = ell_mask
-            && text_right < rc.right
-        {
-            let eoy = if (flags.0 & DT_VCENTER.0) != 0 {
-                rc.top + (rh - em.h) / 2
-            } else {
-                rc.top
-            };
-            blit_mask(self.bits, &em, text_right, eoy, text_right, rc.right);
         }
     }
 
@@ -1230,7 +1261,9 @@ pub fn button(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, lab
         b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
     }
     let f = fonts.get((14.0 * s).round() as i32, 400, Face::Text);
-    b.text(label, f, fg, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    let pad = ((r.right - r.left) / 8).min((8.0 * s).round() as i32);
+    let trc = RECT { left: r.left + pad, top: r.top, right: (r.right - pad).max(r.left + pad), bottom: r.bottom };
+    b.text(label, f, fg, trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 /// Windows 11 pill toggle switch drawn centred inside `r`.

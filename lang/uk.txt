@@ -495,3 +495,6 @@ Devices = Пристрої
 Settings... = Налаштування...
 System monitor = Монітор системи
 Customize = Налаштувати
+Default = За замовчуванням
+Follow defaults = Використовувати стандартні
+Applies to items without custom settings = Застосовується до елементів без окремих налаштувань

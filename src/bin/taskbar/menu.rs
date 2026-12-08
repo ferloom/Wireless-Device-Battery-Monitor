@@ -930,6 +930,15 @@ pub(super) unsafe fn handle_settings_command(main: HWND, cmd: &str) {
                 "alerts" => exec(DeviceAction::BatteryAlerts),
                 "unmerge" => exec(DeviceAction::Unmerge),
                 "reset_history" => exec(DeviceAction::ResetHistory),
+                "reset_sensor_defaults" => {
+                    if settings::reset_sensor_to_defaults(SETTINGS_KEY, &d.key) {
+                        with_app(|a| {
+                            a.hide_tip();
+                            a.card_cache.clear();
+                            a.paint();
+                        });
+                    }
+                }
                 "card_dismiss:away" => exec(DeviceAction::CardDismiss(CardDismiss::Away)),
                 "card_dismiss:click" => exec(DeviceAction::CardDismiss(CardDismiss::OutsideClick)),
                 "color:taskbar" => exec(DeviceAction::IconColor(IconColor::Taskbar)),
@@ -978,6 +987,68 @@ pub(super) unsafe fn handle_settings_command(main: HWND, cmd: &str) {
                 }
                 _ => {}
             }
+        }
+        send_settings_snapshot();
+        return;
+    }
+
+    if let Some(act) = cmd.strip_prefix("sens_def:") {
+        use settings::{CardDismiss, CardOpen, IconColor};
+        let mut def = settings::sensor_defaults(SETTINGS_KEY);
+        let mut changed = false;
+        let mut repaint = false;
+        match act {
+            "toggle_glow" => {
+                def.glow = !def.glow;
+                changed = true;
+                repaint = true;
+            }
+            "card_dismiss:away" => {
+                def.dismiss = CardDismiss::Away;
+                changed = true;
+            }
+            "card_dismiss:click" => {
+                def.dismiss = CardDismiss::OutsideClick;
+                changed = true;
+            }
+            "color:taskbar" => {
+                def.color = IconColor::Taskbar;
+                changed = true;
+                repaint = true;
+            }
+            "color:custom" => {
+                if let Some((r, g, b)) = unsafe { choose_color(main, def.custom_rgb()) } {
+                    def.color = IconColor::Rgb(r, g, b);
+                    changed = true;
+                    repaint = true;
+                }
+            }
+            s if s.starts_with("color:preset:") => {
+                if let Some(i) = s.strip_prefix("color:preset:").and_then(|v| v.parse::<usize>().ok())
+                    && let Some((_, (r, g, b))) = settings::PRESETS.get(i)
+                {
+                    def.color = IconColor::Rgb(*r, *g, *b);
+                    changed = true;
+                    repaint = true;
+                }
+            }
+            s if s.starts_with("card_open:") => {
+                if let Some(mode) = s.strip_prefix("card_open:").and_then(|v| v.parse::<u32>().ok()).and_then(CardOpen::from_value) {
+                    def.open = mode;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            settings::set_sensor_defaults(SETTINGS_KEY, def);
+            with_app(|a| {
+                a.hide_tip();
+                if repaint {
+                    a.card_cache.clear();
+                    a.paint();
+                }
+            });
         }
         send_settings_snapshot();
         return;

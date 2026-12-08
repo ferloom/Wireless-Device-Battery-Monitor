@@ -289,9 +289,19 @@ fn set_dword(settings_key: &str, name: &str, device_key: &str, v: u32) -> bool {
 }
 
 pub fn card_open(settings_key: &str, device_key: &str) -> CardOpen {
-    dword(settings_key, "CardOpen", device_key)
-        .and_then(CardOpen::from_value)
-        .unwrap_or_else(|| CardOpen::from_legacy(dword(settings_key, "Hover", device_key), dword(settings_key, "CardOnClick", device_key)))
+    if let Some(mode) = dword(settings_key, "CardOpen", device_key).and_then(CardOpen::from_value) {
+        return mode;
+    }
+    let hover = dword(settings_key, "Hover", device_key);
+    let click = dword(settings_key, "CardOnClick", device_key);
+    if hover.is_some() || click.is_some() {
+        return CardOpen::from_legacy(hover, click);
+    }
+    if is_sensor_key(device_key) {
+        sensor_defaults(settings_key).open
+    } else {
+        CardOpen::default()
+    }
 }
 
 pub fn set_card_open(settings_key: &str, device_key: &str, mode: CardOpen) -> bool {
@@ -325,7 +335,11 @@ fn dismiss_value(mode: CardDismiss) -> u32 {
 }
 
 pub fn card_dismiss(settings_key: &str, device_key: &str) -> CardDismiss {
-    dismiss_mode(dword(settings_key, "CardDismiss", device_key))
+    match dword(settings_key, "CardDismiss", device_key) {
+        Some(v) => dismiss_mode(Some(v)),
+        None if is_sensor_key(device_key) => sensor_defaults(settings_key).dismiss,
+        None => CardDismiss::default(),
+    }
 }
 
 pub fn set_card_dismiss(settings_key: &str, device_key: &str, mode: CardDismiss) -> bool {
@@ -362,7 +376,11 @@ pub fn set_battery_only(settings_key: &str, device_key: &str, on: bool) -> bool 
 
 /// "Glowing icon": the device's icon on the strip has a soft glow in its own colour.
 pub fn glow(settings_key: &str, device_key: &str) -> bool {
-    dword(settings_key, "Glow", device_key).is_some_and(|v| v != 0)
+    match dword(settings_key, "Glow", device_key) {
+        Some(v) => v != 0,
+        None if is_sensor_key(device_key) => sensor_defaults(settings_key).glow,
+        None => false,
+    }
 }
 
 pub fn set_glow(settings_key: &str, device_key: &str, on: bool) -> bool {
@@ -442,15 +460,108 @@ fn decode_color(v: u32) -> IconColor {
 }
 
 pub fn icon_color(settings_key: &str, device_key: &str) -> IconColor {
-    inst::open(HKCU, &sub(settings_key, "IconColor"), false)
-        .and_then(|k| k.get(device_key))
-        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-        .map(decode_color)
-        .unwrap_or(IconColor::Taskbar)
+    match dword(settings_key, "IconColor", device_key) {
+        Some(v) => decode_color(v),
+        None if is_sensor_key(device_key) => sensor_defaults(settings_key).color,
+        None => IconColor::Taskbar,
+    }
 }
 
 pub fn set_icon_color(settings_key: &str, device_key: &str, c: IconColor) -> bool {
     inst::create(HKCU, &sub(settings_key, "IconColor")).is_some_and(|k| k.set_dword(device_key, encode_color(c)))
+}
+
+// ---- shared defaults for system-monitor items ------------------------------------------------
+
+const SENSOR_DEFAULTS: &str = "SensorDefaults";
+const SENSOR_OVERRIDE_SUBKEYS: &[&str] = &["CardOpen", "Hover", "CardOnClick", "CardDismiss", "IconColor", "Glow"];
+
+/// Shared display & card defaults for system-monitor items (`sys:*`). Any sensor without an
+/// explicit per-item override inherits these values live.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SensorDefaults {
+    pub open: CardOpen,
+    pub dismiss: CardDismiss,
+    pub color: IconColor,
+    pub glow: bool,
+}
+
+impl Default for SensorDefaults {
+    fn default() -> Self {
+        Self {
+            open: CardOpen::default(),
+            dismiss: CardDismiss::default(),
+            color: IconColor::Taskbar,
+            glow: false,
+        }
+    }
+}
+
+impl SensorDefaults {
+    fn encode(self) -> String {
+        [1, self.open as u32, dismiss_value(self.dismiss), encode_color(self.color), u32::from(self.glow)]
+            .map(|v| v.to_string())
+            .join("|")
+    }
+
+    fn decode(value: &str) -> Option<Self> {
+        let fields = value.split('|').collect::<Vec<_>>();
+        let ["1", open, dismiss, color, glow] = fields.as_slice() else { return None };
+        let glow = match *glow {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let dismiss = match dismiss.parse::<u32>().ok()? {
+            0 => CardDismiss::Away,
+            1 => CardDismiss::OutsideClick,
+            _ => return None,
+        };
+        Some(Self {
+            open: CardOpen::from_value(open.parse().ok()?)?,
+            dismiss,
+            color: decode_color(color.parse().ok()?),
+            glow,
+        })
+    }
+
+    pub fn custom_rgb(self) -> Option<(u8, u8, u8)> {
+        match self.color {
+            IconColor::Rgb(r, g, b) => Some((r, g, b)),
+            _ => None,
+        }
+    }
+}
+
+fn is_sensor_key(device_key: &str) -> bool {
+    device_key.starts_with(crate::sysmon::SYS_PREFIX)
+}
+
+pub fn sensor_defaults(settings_key: &str) -> SensorDefaults {
+    util::reg_get_string(settings_key, SENSOR_DEFAULTS)
+        .and_then(|v| SensorDefaults::decode(&v))
+        .unwrap_or_default()
+}
+
+pub fn set_sensor_defaults(settings_key: &str, defaults: SensorDefaults) -> bool {
+    util::reg_set_string(settings_key, SENSOR_DEFAULTS, &defaults.encode())
+}
+
+pub fn sensor_has_overrides(settings_key: &str, device_key: &str) -> bool {
+    is_sensor_key(device_key)
+        && SENSOR_OVERRIDE_SUBKEYS.iter().any(|name| dword(settings_key, name, device_key).is_some())
+}
+
+pub fn reset_sensor_to_defaults(settings_key: &str, device_key: &str) -> bool {
+    if !is_sensor_key(device_key) {
+        return false;
+    }
+    for name in SENSOR_OVERRIDE_SUBKEYS {
+        if let Some(k) = inst::open(HKCU, &sub(settings_key, name), true) {
+            k.delete_value(device_key);
+        }
+    }
+    true
 }
 
 // ---- defaults for newly recognized devices ----------------------------------------------------
@@ -2349,5 +2460,37 @@ mod tests {
         assert_eq!(saved, k(&["new", "a", "b", "c", "gone"]));
         assert_eq!(decode_menu_id(MENU_BASE + STRIDE + ITEM_MOVE_BACK), Some((1, DeviceAction::Move(false))));
         assert_eq!(decode_menu_id(MENU_BASE + ITEM_RESET_HISTORY), Some((0, DeviceAction::ResetHistory)));
+    }
+
+    #[test]
+    fn sensor_defaults_apply_until_overridden_and_reset_cleanly() {
+        let sk = format!(r"Software\BatteryHub-Test-SensorDefaults-{}", std::process::id());
+        let def = SensorDefaults {
+            open: CardOpen::Click,
+            dismiss: CardDismiss::Away,
+            color: IconColor::Rgb(0, 183, 195),
+            glow: true,
+        };
+        assert!(set_sensor_defaults(&sk, def));
+        assert_eq!(sensor_defaults(&sk), def);
+        // Non-overridden sensors inherit all 4 settings; normal wireless devices do not.
+        assert_eq!(card_open(&sk, "sys:cpu"), CardOpen::Click);
+        assert_eq!(card_dismiss(&sk, "sys:cpu"), CardDismiss::Away);
+        assert_eq!(icon_color(&sk, "sys:cpu"), IconColor::Rgb(0, 183, 195));
+        assert!(glow(&sk, "sys:cpu"));
+        assert!(!sensor_has_overrides(&sk, "sys:cpu"));
+        assert_eq!(card_open(&sk, "hid:mouse"), CardOpen::HoverCard);
+        assert!(!glow(&sk, "hid:mouse"));
+        // Overriding one property leaves the other properties inheriting defaults.
+        assert!(set_icon_color(&sk, "sys:cpu", IconColor::Rgb(247, 99, 12)));
+        assert!(sensor_has_overrides(&sk, "sys:cpu"));
+        assert_eq!(icon_color(&sk, "sys:cpu"), IconColor::Rgb(247, 99, 12));
+        assert_eq!(card_open(&sk, "sys:cpu"), CardOpen::Click);
+        assert!(glow(&sk, "sys:cpu"));
+        // Resetting restores full inheritance.
+        assert!(reset_sensor_to_defaults(&sk, "sys:cpu"));
+        assert!(!sensor_has_overrides(&sk, "sys:cpu"));
+        assert_eq!(icon_color(&sk, "sys:cpu"), IconColor::Rgb(0, 183, 195));
+        assert!(inst::delete_tree(HKCU, &sk));
     }
 }

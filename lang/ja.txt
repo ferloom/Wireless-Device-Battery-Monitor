@@ -495,3 +495,6 @@ Devices = デバイス
 Settings... = 設定...
 System monitor = システムモニター
 Customize = カスタマイズ
+Default = 既定
+Follow defaults = 既定の設定に従う
+Applies to items without custom settings = 個別に変更されていない項目に適用されます

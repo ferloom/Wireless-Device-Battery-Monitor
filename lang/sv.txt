@@ -495,3 +495,6 @@ Devices = Enheter
 Settings... = Inställningar...
 System monitor = Systemövervakning
 Customize = Anpassa
+Default = Standard
+Follow defaults = Följ standard
+Applies to items without custom settings = Gäller för objekt utan egna inställningar

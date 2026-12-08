@@ -502,6 +502,12 @@ const ID_UNIT_C: u32 = 208;
 const ID_UNIT_F: u32 = 209;
 const ID_SENS_TAB_OVERVIEW: u32 = 220;
 const ID_SENS_TAB_ITEMS: u32 = 221;
+const ID_SENS_PICK_DEFAULT: u32 = 222;
+const ID_SENS_DEF_CARD_OPEN_DROP: u32 = 223;
+const ID_SENS_DEF_CARD_DISMISS_DROP: u32 = 224;
+const ID_SENS_DEF_COLOR_DROP: u32 = 225;
+const ID_SENS_DEF_GLOW: u32 = 226;
+const ID_SENS_FOLLOW: u32 = 227;
 
 // Devices section
 const ID_DEV_PICK_BASE: u32 = 300; // + index (0..64)
@@ -605,13 +611,18 @@ struct CachedDevice {
     is_merged: bool,
     was_separated: bool,
     has_join_targets: bool,
+    sensor_overridden: bool,
 }
 
 impl CachedDevice {
     fn load(snap: &Snapshot, selected_key: Option<&str>, is_system: bool) -> Option<Self> {
-        let sel_idx = selected_key
-            .and_then(|k| snap.devices.iter().position(|(d, _)| d.is_system() == is_system && d.key == k))
-            .or_else(|| snap.devices.iter().position(|(d, _)| d.is_system() == is_system))?;
+        let sel_idx = if is_system {
+            selected_key.and_then(|k| snap.devices.iter().position(|(d, _)| d.is_system() && d.key == k))?
+        } else {
+            selected_key
+                .and_then(|k| snap.devices.iter().position(|(d, _)| !d.is_system() && d.key == k))
+                .or_else(|| snap.devices.iter().position(|(d, _)| !d.is_system()))?
+        };
         let (d, _) = &snap.devices[sel_idx];
         let sys = d.is_system();
         let merged = settings::merged_targets(SETTINGS_KEY);
@@ -644,6 +655,7 @@ impl CachedDevice {
             is_merged,
             was_separated,
             has_join_targets,
+            sensor_overridden: sys && settings::sensor_has_overrides(SETTINGS_KEY, &d.key),
         })
     }
 }
@@ -786,6 +798,7 @@ struct Win {
     cached_langs: CachedLangs,
     cached_device: Option<CachedDevice>,
     cached_sensor: Option<CachedDevice>,
+    cached_sensor_defaults: settings::SensorDefaults,
     cached_profile: CachedProfile,
 }
 
@@ -898,14 +911,18 @@ impl LayoutCtx<'_> {
             return;
         }
         let pad = self.px(16.0);
-        let dw = self.px(210.0).min(self.w / 2);
+        let display = strip_parenthetical(current);
+        let df = self.fonts.get(self.px(13.0), 400, Face::Text);
+        let min_dw = self.px(210.0).min(self.w / 2);
+        let max_dw = ((self.w * 55) / 100).max(min_dw);
+        let dw = (self.b.measure(&display, df).cx + self.px(42.0)).clamp(min_dw, max_dw);
         let dh = self.px(32.0);
         let drc = rect(r.right - pad - dw, r.top + (h - dh) / 2, dw, dh);
         let f = self.fonts.get(self.px(14.0), 400, Face::Text);
         let fg = if enabled { self.theme.text } else { self.theme.faint };
         self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: drc.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let hv = if enabled { self.hover_f(id) } else { 0.0 };
-        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drc, current, hv, self.open_dropdown == Some(id), enabled);
+        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drc, &display, hv, self.open_dropdown == Some(id), enabled);
         if enabled {
             self.hit(drc, id);
         }
@@ -919,7 +936,8 @@ impl LayoutCtx<'_> {
         }
         let pad = self.px(16.0);
         let f = self.fonts.get(self.px(14.0), 400, Face::Text);
-        let bw = (self.b.measure(btn_label, f).cx + self.px(28.0)).clamp(self.px(92.0), self.px(230.0));
+        let max_bw = (self.w - self.px(140.0)).max(self.px(160.0));
+        let bw = (self.b.measure(btn_label, f).cx + self.px(28.0)).clamp(self.px(88.0), max_bw);
         let bh = self.px(32.0);
         let brc = rect(r.right - pad - bw, r.top + (h - bh) / 2, bw, bh);
         let fg = if enabled { self.theme.text } else { self.theme.faint };
@@ -939,11 +957,11 @@ impl LayoutCtx<'_> {
         }
         let pad = self.px(16.0);
         let gap = self.px(8.0);
-        let bh = self.px(30.0);
-        let f = self.fonts.get(self.px(13.0), 400, Face::Text);
+        let bh = self.px(32.0);
+        let f = self.fonts.get(self.px(14.0), 400, Face::Text);
         let mut right = r.right - pad;
         for &(id, text, primary, enabled) in buttons.iter().rev() {
-            let bw = (self.b.measure(text, f).cx + self.px(22.0)).max(self.px(64.0));
+            let bw = (self.b.measure(text, f).cx + self.px(26.0)).max(self.px(72.0));
             let brc = rect(right - bw, r.top + (h - bh) / 2, bw, bh);
             let hv = if enabled { self.hover_f(id) } else { 0.0 };
             gui::button(self.b, self.fonts, &self.theme, self.s, brc, text, primary, hv, enabled);
@@ -952,8 +970,7 @@ impl LayoutCtx<'_> {
             }
             right = brc.left - gap;
         }
-        let lf = self.fonts.get(self.px(14.0), 400, Face::Text);
-        self.b.text(label, lf, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.b.text(label, f, self.theme.text, RECT { left: r.left + pad, top: r.top, right: right - self.px(8.0), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     fn stepper_dropdown_row(&mut self, label: &str, value_text: &str, id_dec: u32, can_dec: bool, id_drop: u32, id_inc: u32, can_inc: bool, enabled: bool) {
@@ -1035,6 +1052,7 @@ impl Win {
         let sensor_tab = if section == Section::Sensors && selected_sensor.is_some() { 1 } else { 0 };
         let cached_device = CachedDevice::load(&snap, selected_device.as_deref(), false);
         let cached_sensor = CachedDevice::load(&snap, selected_sensor.as_deref(), true);
+        let cached_sensor_defaults = settings::sensor_defaults(SETTINGS_KEY);
         let cached_profile = CachedProfile::load(0);
         Self {
             hwnd,
@@ -1075,6 +1093,7 @@ impl Win {
             cached_langs,
             cached_device,
             cached_sensor,
+            cached_sensor_defaults,
             cached_profile,
         }
     }
@@ -1116,6 +1135,7 @@ impl Win {
     fn refresh_device_cache(&mut self) {
         self.cached_device = CachedDevice::load(&self.snap, self.selected_device.as_deref(), false);
         self.cached_sensor = CachedDevice::load(&self.snap, self.selected_sensor.as_deref(), true);
+        self.cached_sensor_defaults = settings::sensor_defaults(SETTINGS_KEY);
     }
 
     fn refresh_profile_cache(&mut self) {
@@ -1340,15 +1360,10 @@ impl Win {
         } else {
             self.selected_device = self.snap.devices.iter().find(|(d, _)| !d.is_system()).map(|(d, _)| d.key.clone());
         }
-        if let Some(sel) = &self.selected_sensor {
-            if !self.snap.devices.iter().any(|(d, _)| d.is_system() && &d.key == sel) {
-                self.selected_sensor = self.snap.devices.iter().find(|(d, _)| d.is_system()).map(|(d, _)| d.key.clone());
-            }
-        } else {
-            self.selected_sensor = self.snap.devices.iter().find(|(d, _)| d.is_system()).map(|(d, _)| d.key.clone());
-        }
-        if self.selected_sensor.is_none() {
-            self.sensor_tab = 0;
+        if let Some(sel) = &self.selected_sensor
+            && !self.snap.devices.iter().any(|(d, _)| d.is_system() && &d.key == sel)
+        {
+            self.selected_sensor = None;
         }
         self.refresh_device_cache();
         self.refresh_profile_cache();
@@ -1362,6 +1377,9 @@ impl Win {
             && let Some((i, (d, _))) = self.snap.devices.iter().enumerate().find(|(_, (d, _))| d.is_system() == is_system && d.key == key)
         {
             return Some((i, d));
+        }
+        if is_system {
+            return None;
         }
         self.snap.devices.iter().enumerate().find(|(_, (d, _))| d.is_system() == is_system).map(|(i, (d, _))| (i, d))
     }
@@ -1445,7 +1463,7 @@ impl Win {
             };
             match self.section {
                 Section::Widget => paint_widget(&mut ctx, &self.snap),
-                Section::Sensors => paint_sensors(&mut ctx, &self.snap, self.sensor_tab, self.selected_sensor.as_deref(), self.cached_sensor.as_ref()),
+                Section::Sensors => paint_sensors(&mut ctx, &self.snap, self.sensor_tab, self.selected_sensor.as_deref(), self.cached_sensor.as_ref(), self.cached_sensor_defaults),
                 Section::Devices => paint_devices(&mut ctx, &self.snap, self.selected_device.as_deref(), self.cached_device.as_ref()),
                 Section::Defaults => paint_defaults(&mut ctx, self.selected_profile, &self.cached_profile),
                 Section::General => paint_general(&mut ctx, &self.snap, &self.cached_langs),
@@ -1649,6 +1667,18 @@ impl Win {
                 }
                 ClickAction::None
             }
+            ID_SENS_PICK_DEFAULT => {
+                if self.selected_sensor.is_some() {
+                    self.selected_sensor = None;
+                    self.dropdown = None;
+                    self.refresh_device_cache();
+                    self.mark_dirty();
+                }
+                ClickAction::None
+            }
+            ID_SENS_DEF_CARD_OPEN_DROP | ID_SENS_DEF_CARD_DISMISS_DROP | ID_SENS_DEF_COLOR_DROP | ID_SENS_DEF_GLOW => {
+                self.prepare_sensor_default_click(id, anchor)
+            }
             // Devices & system sensors
             id if (ID_DEV_PICK_BASE..ID_DEV_PICK_BASE + 64).contains(&id) => {
                 let idx = (id - ID_DEV_PICK_BASE) as usize;
@@ -1658,12 +1688,13 @@ impl Win {
                     } else {
                         self.selected_device = Some(d.key.clone());
                     }
+                    self.dropdown = None;
                     self.refresh_device_cache();
                     self.mark_dirty();
                 }
                 ClickAction::None
             }
-            ID_DEV_DASHBOARD | ID_DEV_SPEED_TEST | ID_DEV_RENAME | ID_DEV_RESET_NAME | ID_DEV_CUSTOM_ICON | ID_DEV_RESET_ICON | ID_DEV_BUDS_DROP | ID_DEV_SHOW | ID_DEV_KEEP
+            ID_SENS_FOLLOW | ID_DEV_DASHBOARD | ID_DEV_SPEED_TEST | ID_DEV_RENAME | ID_DEV_RESET_NAME | ID_DEV_CUSTOM_ICON | ID_DEV_RESET_ICON | ID_DEV_BUDS_DROP | ID_DEV_SHOW | ID_DEV_KEEP
             | ID_DEV_BATTERY_ONLY | ID_DEV_RISE_CHARGING | ID_DEV_MOVE_BACK | ID_DEV_MOVE_ON | ID_DEV_CARD_OPEN_DROP | ID_DEV_CARD_DISMISS_DROP | ID_DEV_CARD_CHART
             | ID_DEV_CARD_TIME | ID_DEV_COLOR_DROP | ID_DEV_GLOW | ID_DEV_THRESHOLD_DROP | ID_DEV_RED_ICON | ID_DEV_ALERTS | ID_DEV_JOIN_DROP | ID_DEV_UNMERGE
             | ID_DEV_RESET_HISTORY | ID_DEV_SAVE_PROFILE_DROP => {
@@ -1730,6 +1761,7 @@ impl Win {
         let key = &d.key;
         let cmd = |action: &str| ClickAction::SendCmd(format!("dev:{idx}:{action}"));
         match id {
+            ID_SENS_FOLLOW => cmd("reset_sensor_defaults"),
             ID_DEV_DASHBOARD => cmd("dashboard"),
             ID_DEV_SPEED_TEST => cmd("speed_test"),
             ID_DEV_RENAME => cmd("rename"),
@@ -1822,6 +1854,44 @@ impl Win {
                 let defaults = settings::NewDeviceDefaults::from_device(SETTINGS_KEY, key);
                 let items = DeviceProfile::ALL.iter().map(|p| (p.label(), p.stored(SETTINGS_KEY) == Some(defaults), true)).collect();
                 let cmds = (0..DeviceProfile::ALL.len()).map(|i| format!("dev:{idx}:save_profile:{i}")).collect();
+                self.popup(anchor, items, cmds)
+            }
+            _ => ClickAction::None,
+        }
+    }
+
+    fn prepare_sensor_default_click(&self, id: u32, anchor: RECT) -> ClickAction {
+        let def = settings::sensor_defaults(SETTINGS_KEY);
+        match id {
+            ID_SENS_DEF_GLOW => ClickAction::SendCmd("sens_def:toggle_glow".to_string()),
+            ID_SENS_DEF_CARD_OPEN_DROP => {
+                let modes = [CardOpen::HoverCard, CardOpen::HoverTip, CardOpen::Click, CardOpen::Nothing];
+                let items = modes.iter().map(|m| (card_open_label(*m), *m == def.open, true)).collect();
+                let cmds = modes.iter().map(|m| format!("sens_def:card_open:{}", *m as u32)).collect();
+                self.popup(anchor, items, cmds)
+            }
+            ID_SENS_DEF_CARD_DISMISS_DROP => {
+                let items = vec![
+                    (tr("When the mouse leaves the card"), def.dismiss == CardDismiss::Away, true),
+                    (tr("When I click elsewhere (like Control Center)"), def.dismiss == CardDismiss::OutsideClick, true),
+                ];
+                let cmds = vec!["sens_def:card_dismiss:away".to_string(), "sens_def:card_dismiss:click".to_string()];
+                self.popup(anchor, items, cmds)
+            }
+            ID_SENS_DEF_COLOR_DROP => {
+                let cur = def.color;
+                let mut items = vec![(tr("Taskbar colour"), cur == IconColor::Taskbar, true)];
+                let mut cmds = vec!["sens_def:color:taskbar".to_string()];
+                let mut preset = false;
+                for (pi, (name, (r, g, b))) in settings::PRESETS.iter().enumerate() {
+                    let on = cur == IconColor::Rgb(*r, *g, *b);
+                    preset |= on;
+                    items.push((tr(name), on, true));
+                    cmds.push(format!("sens_def:color:preset:{pi}"));
+                }
+                let own = matches!(cur, IconColor::Rgb(..)) && !preset;
+                items.push((tr("Custom colour..."), own, true));
+                cmds.push("sens_def:color:custom".to_string());
                 self.popup(anchor, items, cmds)
             }
             _ => ClickAction::None,
@@ -2010,6 +2080,32 @@ fn paint_dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, win_w: i
     }
 }
 
+/// Strips trailing Win32 menu-dialog ellipses (`...` / `…`) so Settings buttons and labels
+/// read cleanly without duplicating i18n keys.
+fn clean_ellipsis(s: &str) -> &str {
+    let t = s.trim_end();
+    t.strip_suffix("...")
+        .or_else(|| t.strip_suffix('\u{2026}'))
+        .map_or(t, str::trim_end)
+}
+
+/// Removes parenthetical notes (`(...)` / `（...）`) for compact collapsed dropdown buttons;
+/// the expanded flyout still shows the full descriptive labels.
+fn strip_parenthetical(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0u32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() { s.to_string() } else { cleaned }
+}
+
 fn card_open_label(mode: CardOpen) -> String {
     match mode {
         CardOpen::HoverCard | CardOpen::HoverTip => format!("{} · {}", tr("On hover"), tr(mode.label())),
@@ -2115,28 +2211,37 @@ fn paint_widget(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     c.toggle_row(ID_LOCK_ORDER, &tr("Lock device positions"), s.lock_order, true);
 }
 
-fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, sensor_tab: usize, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
+fn paint_sensors(
+    c: &mut LayoutCtx<'_>,
+    s: &Snapshot,
+    sensor_tab: usize,
+    selected_key: Option<&str>,
+    cached: Option<&CachedDevice>,
+    sensor_defaults: settings::SensorDefaults,
+) {
     let sensors: Vec<(usize, &DeviceStatus)> = s.devices.iter().enumerate().take(64).filter(|(_, (d, _))| d.is_system()).map(|(i, (d, _))| (i, d)).collect();
-    let tab = if sensors.is_empty() { 0 } else { sensor_tab.min(1) };
+    let tab = sensor_tab.min(1);
 
-    // Top sub-tabs: Overview (global switches + temperature) vs Customize (per-sensor appearance/order/card)
+    // Top sub-tabs: Overview (global switches + temperature) vs Customize (shared default + per-sensor)
     let tab_h = c.px(32.0);
     let tab_gap = c.px(8.0);
     let tf = c.fonts.get(c.px(13.0), 400, Face::Text);
     let overview_lbl = tr("Overview");
-    let items_lbl = format!("{}  ({})", tr("Customize"), sensors.len());
+    let items_lbl = if sensors.is_empty() {
+        tr("Customize")
+    } else {
+        format!("{}  ({})", tr("Customize"), sensors.len())
+    };
     let mut tx = c.x;
-    for (id, lbl, active, enabled) in [
-        (ID_SENS_TAB_OVERVIEW, &overview_lbl, tab == 0, true),
-        (ID_SENS_TAB_ITEMS, &items_lbl, tab == 1, !sensors.is_empty()),
+    for (id, lbl, active) in [
+        (ID_SENS_TAB_OVERVIEW, &overview_lbl, tab == 0),
+        (ID_SENS_TAB_ITEMS, &items_lbl, tab == 1),
     ] {
         let tw = (c.b.measure(lbl, tf).cx + c.px(24.0)).max(c.px(84.0));
         let trc = rect(tx, c.y, tw, tab_h);
         if c.visible(trc.top, tab_h) {
-            gui::pill(c.b, c.fonts, &c.theme, c.s, trc, lbl, active, if enabled { c.hover_f(id) } else { 0.0 }, enabled);
-            if enabled {
-                c.hit(trc, id);
-            }
+            gui::pill(c.b, c.fonts, &c.theme, c.s, trc, lbl, active, c.hover_f(id), true);
+            c.hit(trc, id);
         }
         tx += tw + tab_gap;
     }
@@ -2149,10 +2254,13 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, sensor_tab: usize, selecte
         c.toggle_row(ID_CPU_TEMP, &tr(crate::sysmon::CPU_TEMPERATURE_LABEL), s.cpu_temp, true);
         c.toggle_row(ID_GPU_TEMP, &tr(crate::sysmon::GPU_TEMPERATURE_LABEL), s.gpu_temp, true);
         if !s.cpu_ready {
-            c.button_row(ID_CPU_ADMIN, &tr("CPU temperature: allow with administrator rights..."), &tr("Temperature"), false, true);
+            let lbl = tr("CPU temperature: allow with administrator rights...");
+            c.button_row(ID_CPU_ADMIN, clean_ellipsis(&lbl), &tr("Temperature"), false, true);
         }
         if s.cpu_installed {
-            c.button_row(ID_CPU_REMOVE, &tr("Remove the CPU temperature driver..."), &tr("Remove the CPU temperature driver..."), false, true);
+            let lbl = tr("Remove the CPU temperature driver...");
+            let clean = clean_ellipsis(&lbl);
+            c.button_row(ID_CPU_REMOVE, clean, clean, false, true);
         }
         c.toggle_row(ID_TEMP_TEXT, &tr("Show the temperature beside the ring"), s.temp_text, s.ring);
         let chosen = if s.hot_from == 0 { crate::sysmon::HOT_C } else { s.hot_from };
@@ -2169,16 +2277,23 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, sensor_tab: usize, selecte
         return;
     }
 
-    // Per-sensor display customization (CPU, GPU, RAM, temperatures, network)
-    let Some(cd) = cached else { return };
+    // Selector bar: "Default" (applies to all non-overridden sensors) + each active sensor
     let mut cx = c.x;
     let ch = c.px(32.0);
     let gap = c.px(6.0);
     let f = c.fonts.get(c.px(13.0), 400, Face::Text);
-    let sel_idx = selected_key
-        .and_then(|k| sensors.iter().find(|(_, d)| d.key == k).map(|(i, _)| *i))
-        .unwrap_or(sensors[0].0);
+    let sel_idx = selected_key.and_then(|k| sensors.iter().find(|(_, d)| d.key == k).map(|(i, _)| *i));
     let mut row_y = c.y;
+
+    let def_lbl = tr("Default");
+    let def_pw = (c.b.measure(&def_lbl, f).cx + c.px(22.0)).max(c.px(64.0)).min(c.w);
+    let def_rc = rect(cx, row_y, def_pw, ch);
+    if c.visible(def_rc.top, ch) {
+        gui::pill(c.b, c.fonts, &c.theme, c.s, def_rc, &def_lbl, sel_idx.is_none(), c.hover_f(ID_SENS_PICK_DEFAULT), true);
+        c.hit(def_rc, ID_SENS_PICK_DEFAULT);
+    }
+    cx += def_pw + gap;
+
     for &(i, d) in &sensors {
         let lbl = format!("{}  ({})", d.name, d.level_in(s.units()));
         let pw = (c.b.measure(&lbl, f).cx + c.px(20.0)).min(c.w);
@@ -2189,21 +2304,40 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, sensor_tab: usize, selecte
         let id = ID_DEV_PICK_BASE + i as u32;
         let prc = rect(cx, row_y, pw, ch);
         if c.visible(prc.top, ch) {
-            gui::pill(c.b, c.fonts, &c.theme, c.s, prc, &lbl, i == sel_idx, c.hover_f(id), true);
+            gui::pill(c.b, c.fonts, &c.theme, c.s, prc, &lbl, sel_idx == Some(i), c.hover_f(id), true);
             c.hit(prc, id);
         }
         cx += pw + gap;
     }
     c.y = row_y + ch + c.px(12.0);
 
+    // Default customization: applies to every sensor that has not been overridden individually
+    let Some(sel_idx) = sel_idx else {
+        c.info_row(&tr("Applies to items without custom settings"));
+        c.dropdown_row(ID_SENS_DEF_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(sensor_defaults.open), true);
+        if sensor_defaults.open == CardOpen::Click {
+            let dismiss_lbl = if sensor_defaults.dismiss == CardDismiss::Away {
+                tr("When the mouse leaves the card")
+            } else {
+                tr("When I click elsewhere (like Control Center)")
+            };
+            c.dropdown_row(ID_SENS_DEF_CARD_DISMISS_DROP, &tr("Close the card"), &dismiss_lbl, true);
+        }
+        c.dropdown_row(ID_SENS_DEF_COLOR_DROP, &tr("Icon colour"), &settings::icon_color_label(sensor_defaults.color), true);
+        c.toggle_row(ID_SENS_DEF_GLOW, &tr("Glowing icon"), sensor_defaults.glow, true);
+        return;
+    };
+
+    // Per-sensor display customization (CPU, GPU, RAM, temperatures, network)
+    let Some(cd) = cached else { return };
     let (d, _) = &s.devices[sel_idx];
     let network = d.kind == DeviceKind::Network;
 
     let mut quick: Vec<(u32, String, bool, bool)> = Vec::new();
     if network {
-        quick.push((ID_DEV_SPEED_TEST, tr("Internet speed test (browser)..."), false, true));
+        quick.push((ID_DEV_SPEED_TEST, clean_ellipsis(&tr("Internet speed test (browser)...")).to_string(), false, true));
     }
-    quick.push((ID_DEV_RENAME, tr("Rename device..."), false, true));
+    quick.push((ID_DEV_RENAME, clean_ellipsis(&tr("Rename device...")).to_string(), false, true));
     if s.renamed.contains(&d.key) {
         quick.push((ID_DEV_RESET_NAME, tr("Use the device's own name"), false, true));
     }
@@ -2225,14 +2359,17 @@ fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, sensor_tab: usize, selecte
     );
 
     if !network {
-        let custom_lbl = tr("Custom icon...");
+        let custom_raw = tr("Custom icon...");
+        let custom_lbl = clean_ellipsis(&custom_raw);
         let reset_lbl = tr("Use the built-in icon");
         c.action_buttons_row(
-            &tr("Custom icon..."),
-            &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, true), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
+            custom_lbl,
+            &[(ID_DEV_CUSTOM_ICON, custom_lbl, false, true), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
         );
     }
 
+    c.section_heading(&tr(settings::INFORMATION_DISPLAY));
+    c.toggle_row(ID_SENS_FOLLOW, &tr("Follow defaults"), !cd.sensor_overridden, true);
     let mode = cd.card_open;
     c.dropdown_row(ID_DEV_CARD_OPEN_DROP, &tr(settings::INFORMATION_DISPLAY), &card_open_label(mode), true);
     if mode == CardOpen::Click {
@@ -2288,8 +2425,8 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
 
     // Quick actions row
     let mut quick: Vec<(u32, String, bool, bool)> = vec![
-        (ID_DEV_DASHBOARD, tr("Dashboard..."), true, true),
-        (ID_DEV_RENAME, tr("Rename device..."), false, true),
+        (ID_DEV_DASHBOARD, clean_ellipsis(&tr("Dashboard...")).to_string(), true, true),
+        (ID_DEV_RENAME, clean_ellipsis(&tr("Rename device...")).to_string(), false, true),
     ];
     if s.renamed.contains(&d.key) {
         quick.push((ID_DEV_RESET_NAME, tr("Use the device's own name"), false, true));
@@ -2314,11 +2451,12 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     );
 
     // Custom icon & earbuds layout
-    let custom_lbl = tr("Custom icon...");
+    let custom_raw = tr("Custom icon...");
+    let custom_lbl = clean_ellipsis(&custom_raw);
     let reset_lbl = tr("Use the built-in icon");
     c.action_buttons_row(
-        &tr("Custom icon..."),
-        &[(ID_DEV_CUSTOM_ICON, &custom_lbl, false, true), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
+        custom_lbl,
+        &[(ID_DEV_CUSTOM_ICON, custom_lbl, false, true), (ID_DEV_RESET_ICON, &reset_lbl, false, cd.has_custom_icon)],
     );
     if d.kind == DeviceKind::Earbuds && d.buds.is_some() {
         let cur_lbl = BudsStyle::ALL.iter().find(|(st, _)| *st == cd.buds_style).map_or_else(String::new, |(_, l)| tr(l));
@@ -2347,8 +2485,10 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     let th = cd.threshold;
     c.dropdown_row(ID_DEV_THRESHOLD_DROP, &trf("Red warning at or below {level}%", &[("level", &th.to_string())]), &format!("{th}%"), true);
     c.toggle_row(ID_DEV_RED_ICON, &tr("Red icon at the warning level"), cd.red_icon, true);
-    let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), cd.notify_threshold);
-    c.button_row(ID_DEV_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
+    let alerts_raw = tr("Battery alerts...");
+    let alerts_clean = clean_ellipsis(&alerts_raw);
+    let alert_btn = format!("{alerts_clean}  ·  {}%", cd.notify_threshold);
+    c.button_row(ID_DEV_ALERTS, alerts_clean, &alert_btn, false, true);
     c.toggle_row(ID_DEV_BATTERY_ONLY, &tr("Battery only (no history, statistics or forecast)"), only, true);
     if d.kind == DeviceKind::Phone {
         c.toggle_row(ID_DEV_RISE_CHARGING, &tr("Rising level means charging (experimental)"), cd.rise_charging, true);
@@ -2362,7 +2502,9 @@ fn paint_devices(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>
     }
 
     c.dropdown_row(ID_DEV_SAVE_PROFILE_DROP, &tr("Set as defaults for new devices"), &tr(settings::NEW_DEVICE_PROFILES), true);
-    c.button_row(ID_DEV_RESET_HISTORY, &tr("Reset measurements..."), &tr("Reset measurements..."), false, true);
+    let reset_hist_raw = tr("Reset measurements...");
+    let reset_hist = clean_ellipsis(&reset_hist_raw);
+    c.button_row(ID_DEV_RESET_HISTORY, reset_hist, reset_hist, false, true);
 }
 
 fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize, cached: &CachedProfile) {
@@ -2412,8 +2554,10 @@ fn paint_defaults(c: &mut LayoutCtx<'_>, selected_profile: usize, cached: &Cache
         true,
     );
     c.toggle_row(ID_PROF_RED_ICON, &tr("Red icon at the warning level"), values.red, true);
-    let alert_btn = format!("{}  ·  {}%", tr("Battery alerts..."), values.notify_threshold);
-    c.button_row(ID_PROF_ALERTS, &tr("Battery alerts..."), &alert_btn, false, true);
+    let alerts_raw = tr("Battery alerts...");
+    let alerts_clean = clean_ellipsis(&alerts_raw);
+    let alert_btn = format!("{alerts_clean}  ·  {}%", values.notify_threshold);
+    c.button_row(ID_PROF_ALERTS, alerts_clean, &alert_btn, false, true);
 }
 
 fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot, cached_langs: &CachedLangs) {
@@ -2435,10 +2579,11 @@ fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot, cached_langs: &CachedLangs
     } else {
         tr("Current: Windows default sound")
     };
-    let imp = tr("Import sound file (.wav)...");
+    let imp_raw = tr("Import sound file (.wav)...");
+    let imp = clean_ellipsis(&imp_raw);
     let tst = tr("Test sound");
     let rst = tr("Reset to Windows default");
-    c.action_buttons_row(&sound_lbl, &[(ID_SOUND_IMPORT, &imp, false, true), (ID_SOUND_TEST, &tst, false, true), (ID_SOUND_RESET, &rst, false, s.has_custom_sound)]);
+    c.action_buttons_row(&sound_lbl, &[(ID_SOUND_IMPORT, imp, false, true), (ID_SOUND_TEST, &tst, false, true), (ID_SOUND_RESET, &rst, false, s.has_custom_sound)]);
 
     c.section_heading(&tr("Language"));
     let cur_lang = if s.lang.is_empty() {
@@ -2447,9 +2592,10 @@ fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot, cached_langs: &CachedLangs
         cached_langs.langs.iter().find(|(c, _)| c.eq_ignore_ascii_case(&s.lang)).map_or_else(|| s.lang.clone(), |(_, n)| n.clone())
     };
     c.dropdown_row(ID_LANG_DROP, &tr("Language"), &cur_lang, true);
-    let new_l = tr("Create your own language...");
+    let new_raw = tr("Create your own language...");
+    let new_l = clean_ellipsis(&new_raw);
     let dir_l = tr("Open the languages folder");
-    c.action_buttons_row(&tr("Language"), &[(ID_LANG_NEW, &new_l, false, true), (ID_LANG_FOLDER, &dir_l, false, true)]);
+    c.action_buttons_row(&tr("Language"), &[(ID_LANG_NEW, new_l, false, true), (ID_LANG_FOLDER, &dir_l, false, true)]);
 
     c.section_heading(&tr("Settings"));
     c.toggle_row(ID_AUTOSTART, &tr("Automatically start with Windows"), s.autostart, true);
@@ -2458,10 +2604,15 @@ fn paint_general(c: &mut LayoutCtx<'_>, s: &Snapshot, cached_langs: &CachedLangs
 }
 
 fn paint_help(c: &mut LayoutCtx<'_>, s: &Snapshot) {
-    let upd_lbl = if s.update_busy { tr("Checking for updates...") } else { tr("Check for updates...") };
-    c.button_row(ID_CHECK_UPDATES, &upd_lbl, &upd_lbl, true, !s.update_busy);
-    c.button_row(ID_VERSIONS, &tr("Install another version..."), &tr("Install another version..."), false, true);
-    c.button_row(ID_REQUEST, &tr("Request support for a device..."), &tr("Request support for a device..."), false, true);
+    let upd_raw = if s.update_busy { tr("Checking for updates...") } else { tr("Check for updates...") };
+    let upd_lbl = if s.update_busy { upd_raw.as_str() } else { clean_ellipsis(&upd_raw) };
+    c.button_row(ID_CHECK_UPDATES, upd_lbl, upd_lbl, true, !s.update_busy);
+    let ver_raw = tr("Install another version...");
+    let ver_lbl = clean_ellipsis(&ver_raw);
+    c.button_row(ID_VERSIONS, ver_lbl, ver_lbl, false, true);
+    let req_raw = tr("Request support for a device...");
+    let req_lbl = clean_ellipsis(&req_raw);
+    c.button_row(ID_REQUEST, req_lbl, req_lbl, false, true);
 
     c.section_heading(&tr("Help"));
     c.button_row(ID_HELP_GITHUB, &tr("Go to the GitHub page"), "GitHub", false, true);
@@ -3114,6 +3265,19 @@ mod tests {
         for s in Section::ALL {
             assert_eq!(Section::from_slug(s.slug()), s);
         }
+    }
+
+    #[test]
+    fn button_and_dropdown_label_helpers() {
+        assert_eq!(clean_ellipsis("仪表板..."), "仪表板");
+        assert_eq!(clean_ellipsis("Internet speed test (browser)..."), "Internet speed test (browser)");
+        assert_eq!(clean_ellipsis("Test…"), "Test");
+        assert_eq!(clean_ellipsis("Normal"), "Normal");
+        assert_eq!(strip_parenthetical("当我点击别处时（像快速设置）"), "当我点击别处时");
+        assert_eq!(strip_parenthetical("When I click elsewhere (like Control Center)"), "When I click elsewhere");
+        assert_eq!(strip_parenthetical("Windows 语言 (中文（简体）)"), "Windows 语言");
+        assert_eq!(strip_parenthetical("任务栏颜色"), "任务栏颜色");
+        assert_eq!(strip_parenthetical("(only)"), "(only)");
     }
 
     #[test]

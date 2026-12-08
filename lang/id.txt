@@ -495,3 +495,6 @@ Devices = Perangkat
 Settings... = Pengaturan...
 System monitor = Monitor sistem
 Customize = Sesuaikan
+Default = Default
+Follow defaults = Ikuti default
+Applies to items without custom settings = Berlaku untuk item tanpa pengaturan khusus

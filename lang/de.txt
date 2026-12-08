@@ -495,3 +495,6 @@ Devices = Geräte
 Settings... = Einstellungen...
 System monitor = Systemmonitor
 Customize = Anpassen
+Default = Standard
+Follow defaults = Standard übernehmen
+Applies to items without custom settings = Gilt für Einträge ohne eigene Einstellungen

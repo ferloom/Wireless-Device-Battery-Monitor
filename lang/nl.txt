@@ -495,3 +495,6 @@ Devices = Apparaten
 Settings... = Instellingen...
 System monitor = Systeemmonitor
 Customize = Aanpassen
+Default = Standaard
+Follow defaults = Standaard volgen
+Applies to items without custom settings = Geldt voor items zonder eigen instellingen

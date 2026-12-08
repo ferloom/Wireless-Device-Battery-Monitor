@@ -495,3 +495,6 @@ Devices = Zařízení
 Settings... = Nastavení...
 System monitor = Monitor systému
 Customize = Přizpůsobit
+Default = Výchozí
+Follow defaults = Použít výchozí
+Applies to items without custom settings = Platí pro položky bez vlastního nastavení

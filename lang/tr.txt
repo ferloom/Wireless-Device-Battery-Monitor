@@ -495,3 +495,6 @@ Devices = Cihazlar
 Settings... = Ayarlar...
 System monitor = Sistem izleyici
 Customize = Özelleştir
+Default = Varsayılan
+Follow defaults = Varsayılanları izle
+Applies to items without custom settings = Özel ayarı olmayan öğelere uygulanır

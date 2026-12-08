@@ -495,3 +495,6 @@ Devices = อุปกรณ์
 Settings... = การตั้งค่า...
 System monitor = สถานะระบบ
 Customize = ปรับแต่ง
+Default = ค่าเริ่มต้น
+Follow defaults = ใช้ตามค่าเริ่มต้น
+Applies to items without custom settings = ใช้กับรายการที่ไม่ได้ตั้งค่าแยกไว้

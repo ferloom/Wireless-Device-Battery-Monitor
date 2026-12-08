@@ -495,3 +495,6 @@ Devices = Eszközök
 Settings... = Beállítások...
 System monitor = Rendszerfigyelő
 Customize = Testreszabás
+Default = Alapértelmezett
+Follow defaults = Alapértelmezett követése
+Applies to items without custom settings = Az egyéni beállítás nélküli elemekre vonatkozik

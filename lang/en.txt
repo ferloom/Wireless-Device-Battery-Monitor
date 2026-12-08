@@ -496,3 +496,6 @@ Devices = Devices
 Settings... = Settings...
 System monitor = System monitor
 Customize = Customize
+Default = Default
+Follow defaults = Follow defaults
+Applies to items without custom settings = Applies to items without custom settings

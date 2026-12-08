@@ -495,3 +495,6 @@ Devices = 장치
 Settings... = 설정...
 System monitor = 시스템 모니터
 Customize = 사용자 지정
+Default = 기본값
+Follow defaults = 기본값 따르기
+Applies to items without custom settings = 개별 변경하지 않은 항목에 적용됩니다

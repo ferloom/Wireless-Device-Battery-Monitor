@@ -499,3 +499,6 @@ Devices = Dispozitive
 Settings... = Setări...
 System monitor = Monitor sistem
 Customize = Personalizează
+Default = Implicit
+Follow defaults = Urmează valorile implicite
+Applies to items without custom settings = Se aplică elementelor fără setări personalizate

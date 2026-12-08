@@ -495,3 +495,6 @@ Devices = Dispositivos
 Settings... = Configurações...
 System monitor = Monitor do sistema
 Customize = Personalizar
+Default = Padrão
+Follow defaults = Seguir padrões
+Applies to items without custom settings = Aplica-se aos itens sem configurações personalizadas

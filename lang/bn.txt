@@ -495,3 +495,6 @@ Devices = ডিভাইস
 Settings... = সেটিংস...
 System monitor = সিস্টেম মনিটর
 Customize = কাস্টমাইজ
+Default = ডিফল্ট
+Follow defaults = ডিফল্ট অনুসরণ করুন
+Applies to items without custom settings = আলাদা সেটিংস ছাড়া আইটেমগুলোতে প্রযোজ্য

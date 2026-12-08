@@ -495,3 +495,6 @@ Devices = Thiết bị
 Settings... = Cài đặt...
 System monitor = Giám sát hệ thống
 Customize = Tùy chỉnh
+Default = Mặc định
+Follow defaults = Theo mặc định
+Applies to items without custom settings = Áp dụng cho các mục chưa tùy chỉnh riêng
