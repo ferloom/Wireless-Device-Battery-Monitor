@@ -494,3 +494,4 @@ Driver default = ড্রাইভারের ডিফল্ট
 Devices = ডিভাইস
 Settings... = সেটিংস...
 System monitor = সিস্টেম মনিটর
+Customize = কাস্টমাইজ

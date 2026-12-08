@@ -494,3 +494,4 @@ Driver default = Standaard van stuurprogramma
 Devices = Apparaten
 Settings... = Instellingen...
 System monitor = Systeemmonitor
+Customize = Aanpassen

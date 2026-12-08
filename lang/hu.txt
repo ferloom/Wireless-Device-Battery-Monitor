@@ -494,3 +494,4 @@ Driver default = Illesztőprogram alapértéke
 Devices = Eszközök
 Settings... = Beállítások...
 System monitor = Rendszerfigyelő
+Customize = Testreszabás

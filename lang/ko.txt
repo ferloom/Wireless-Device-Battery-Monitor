@@ -494,3 +494,4 @@ Driver default = 드라이버 기본값
 Devices = 장치
 Settings... = 설정...
 System monitor = 시스템 모니터
+Customize = 사용자 지정

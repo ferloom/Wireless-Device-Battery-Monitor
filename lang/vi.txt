@@ -494,3 +494,4 @@ Driver default = Mặc định của trình điều khiển
 Devices = Thiết bị
 Settings... = Cài đặt...
 System monitor = Giám sát hệ thống
+Customize = Tùy chỉnh

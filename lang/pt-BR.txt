@@ -494,3 +494,4 @@ Driver default = Padrão do driver
 Devices = Dispositivos
 Settings... = Configurações...
 System monitor = Monitor do sistema
+Customize = Personalizar

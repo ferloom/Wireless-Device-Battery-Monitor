@@ -494,3 +494,4 @@ Driver default = Bawaan driver
 Devices = Perangkat
 Settings... = Pengaturan...
 System monitor = Monitor sistem
+Customize = Sesuaikan

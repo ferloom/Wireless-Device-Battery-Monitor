@@ -494,3 +494,4 @@ Driver default = 驅動程式預設
 Devices = 裝置
 Settings... = 設定...
 System monitor = 系統狀態
+Customize = 單項自訂

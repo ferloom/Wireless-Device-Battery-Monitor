@@ -495,3 +495,4 @@ Driver default = Driver default
 Devices = Devices
 Settings... = Settings...
 System monitor = System monitor
+Customize = Customize

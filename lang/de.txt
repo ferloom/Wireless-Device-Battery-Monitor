@@ -494,3 +494,4 @@ Driver default = Treiberstandard
 Devices = Geräte
 Settings... = Einstellungen...
 System monitor = Systemmonitor
+Customize = Anpassen

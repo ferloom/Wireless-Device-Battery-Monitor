@@ -498,3 +498,4 @@ Driver default = Implicit al driverului
 Devices = Dispozitive
 Settings... = Setări...
 System monitor = Monitor sistem
+Customize = Personalizează

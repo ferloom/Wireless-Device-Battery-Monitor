@@ -494,3 +494,4 @@ Driver default = ค่าเริ่มต้นของไดรเวอร
 Devices = อุปกรณ์
 Settings... = การตั้งค่า...
 System monitor = สถานะระบบ
+Customize = ปรับแต่ง

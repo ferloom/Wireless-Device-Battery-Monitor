@@ -498,6 +498,8 @@ const ID_TEMP_TEXT: u32 = 206;
 const ID_HOT_DROP: u32 = 207;
 const ID_UNIT_C: u32 = 208;
 const ID_UNIT_F: u32 = 209;
+const ID_SENS_TAB_OVERVIEW: u32 = 220;
+const ID_SENS_TAB_ITEMS: u32 = 221;
 
 // Devices section
 const ID_DEV_PICK_BASE: u32 = 300; // + index (0..64)
@@ -752,6 +754,7 @@ struct Win {
     hover: Option<u32>,
     tracking: bool,
     section: Section,
+    sensor_tab: usize,
     selected_device: Option<String>,
     selected_sensor: Option<String>,
     selected_profile: usize,
@@ -1025,6 +1028,7 @@ impl Win {
         let snap = Snapshot::default();
         let cached_langs = CachedLangs::load();
         let (selected_device, selected_sensor) = if section == Section::Sensors { (None, device_key) } else { (device_key, None) };
+        let sensor_tab = if section == Section::Sensors && selected_sensor.is_some() { 1 } else { 0 };
         let cached_device = CachedDevice::load(&snap, selected_device.as_deref(), false);
         let cached_sensor = CachedDevice::load(&snap, selected_sensor.as_deref(), true);
         let cached_profile = CachedProfile::load(0);
@@ -1041,6 +1045,7 @@ impl Win {
             hover: None,
             tracking: false,
             section,
+            sensor_tab,
             selected_device,
             selected_sensor,
             selected_profile: 0,
@@ -1330,6 +1335,9 @@ impl Win {
         } else {
             self.selected_sensor = self.snap.devices.iter().find(|(d, _)| d.is_system()).map(|(d, _)| d.key.clone());
         }
+        if self.selected_sensor.is_none() {
+            self.sensor_tab = 0;
+        }
         self.refresh_device_cache();
         self.refresh_profile_cache();
         self.mark_dirty();
@@ -1425,7 +1433,7 @@ impl Win {
             };
             match self.section {
                 Section::Widget => paint_widget(&mut ctx, &self.snap),
-                Section::Sensors => paint_sensors(&mut ctx, &self.snap, self.selected_sensor.as_deref(), self.cached_sensor.as_ref()),
+                Section::Sensors => paint_sensors(&mut ctx, &self.snap, self.sensor_tab, self.selected_sensor.as_deref(), self.cached_sensor.as_ref()),
                 Section::Devices => paint_devices(&mut ctx, &self.snap, self.selected_device.as_deref(), self.cached_device.as_ref()),
                 Section::Defaults => paint_defaults(&mut ctx, self.selected_profile, &self.cached_profile),
                 Section::General => paint_general(&mut ctx, &self.snap, &self.cached_langs),
@@ -1616,6 +1624,19 @@ impl Win {
             }
             ID_UNIT_C => cmd("set:temp_unit:c"),
             ID_UNIT_F => cmd("set:temp_unit:f"),
+            ID_SENS_TAB_OVERVIEW | ID_SENS_TAB_ITEMS => {
+                let next = if id == ID_SENS_TAB_ITEMS { 1 } else { 0 };
+                if self.sensor_tab != next {
+                    self.sensor_tab = next;
+                    self.scroll_pos = 0.0;
+                    self.scroll_target = 0.0;
+                    self.dropdown = None;
+                    self.page_slide = 10.0 * self.s;
+                    self.ensure_anim();
+                    self.mark_dirty();
+                }
+                ClickAction::None
+            }
             // Devices & system sensors
             id if (ID_DEV_PICK_BASE..ID_DEV_PICK_BASE + 64).contains(&id) => {
                 let idx = (id - ID_DEV_PICK_BASE) as usize;
@@ -2082,38 +2103,62 @@ fn paint_widget(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     c.toggle_row(ID_LOCK_ORDER, &tr("Lock device positions"), s.lock_order, true);
 }
 
-fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
-    c.toggle_row(ID_LOADS, &tr("Show CPU, GPU and RAM"), s.loads, true);
-    c.toggle_row(ID_NET, &tr("Show network speed"), s.net, true);
-    c.section_heading(&tr("Temperature"));
-    c.toggle_row(ID_CPU_TEMP, &tr(crate::sysmon::CPU_TEMPERATURE_LABEL), s.cpu_temp, true);
-    c.toggle_row(ID_GPU_TEMP, &tr(crate::sysmon::GPU_TEMPERATURE_LABEL), s.gpu_temp, true);
-    if !s.cpu_ready {
-        c.button_row(ID_CPU_ADMIN, &tr("CPU temperature: allow with administrator rights..."), &tr("Temperature"), false, true);
-    }
-    if s.cpu_installed {
-        c.button_row(ID_CPU_REMOVE, &tr("Remove the CPU temperature driver..."), &tr("Remove the CPU temperature driver..."), false, true);
-    }
-    c.toggle_row(ID_TEMP_TEXT, &tr("Show the temperature beside the ring"), s.temp_text, s.ring);
-    let chosen = if s.hot_from == 0 { crate::sysmon::HOT_C } else { s.hot_from };
-    let units = s.units();
-    let hot_label = if chosen < 0 { tr("Never") } else { units.display(f64::from(chosen)) };
-    c.dropdown_row(ID_HOT_DROP, &tr("Turn red from"), &hot_label, true);
-    c.pills_row(
-        &tr("Temperature"),
-        &[
-            (ID_UNIT_C, TemperatureUnit::Celsius.symbol().to_string(), !s.temp_unit_f, true),
-            (ID_UNIT_F, TemperatureUnit::Fahrenheit.symbol().to_string(), s.temp_unit_f, true),
-        ],
-    );
-
-    // Per-sensor display customization (only system monitors: CPU, GPU, RAM, temperatures, network)
+fn paint_sensors(c: &mut LayoutCtx<'_>, s: &Snapshot, sensor_tab: usize, selected_key: Option<&str>, cached: Option<&CachedDevice>) {
     let sensors: Vec<(usize, &DeviceStatus)> = s.devices.iter().enumerate().take(64).filter(|(_, (d, _))| d.is_system()).map(|(i, (d, _))| (i, d)).collect();
-    if sensors.is_empty() {
+    let tab = if sensors.is_empty() { 0 } else { sensor_tab.min(1) };
+
+    // Top sub-tabs: Overview (global switches + temperature) vs Customize (per-sensor appearance/order/card)
+    let tab_h = c.px(32.0);
+    let tab_gap = c.px(8.0);
+    let tf = c.fonts.get(c.px(13.0), 400, Face::Text);
+    let overview_lbl = tr("Overview");
+    let items_lbl = format!("{}  ({})", tr("Customize"), sensors.len());
+    let mut tx = c.x;
+    for (id, lbl, active, enabled) in [
+        (ID_SENS_TAB_OVERVIEW, &overview_lbl, tab == 0, true),
+        (ID_SENS_TAB_ITEMS, &items_lbl, tab == 1, !sensors.is_empty()),
+    ] {
+        let tw = (c.b.measure(lbl, tf).cx + c.px(24.0)).max(c.px(84.0));
+        let trc = rect(tx, c.y, tw, tab_h);
+        if c.visible(trc.top, tab_h) {
+            gui::pill(c.b, c.fonts, &c.theme, c.s, trc, lbl, active, if enabled { c.hover_f(id) } else { 0.0 }, enabled);
+            if enabled {
+                c.hit(trc, id);
+            }
+        }
+        tx += tw + tab_gap;
+    }
+    c.y += tab_h + c.px(14.0);
+
+    if tab == 0 {
+        c.toggle_row(ID_LOADS, &tr("Show CPU, GPU and RAM"), s.loads, true);
+        c.toggle_row(ID_NET, &tr("Show network speed"), s.net, true);
+        c.section_heading(&tr("Temperature"));
+        c.toggle_row(ID_CPU_TEMP, &tr(crate::sysmon::CPU_TEMPERATURE_LABEL), s.cpu_temp, true);
+        c.toggle_row(ID_GPU_TEMP, &tr(crate::sysmon::GPU_TEMPERATURE_LABEL), s.gpu_temp, true);
+        if !s.cpu_ready {
+            c.button_row(ID_CPU_ADMIN, &tr("CPU temperature: allow with administrator rights..."), &tr("Temperature"), false, true);
+        }
+        if s.cpu_installed {
+            c.button_row(ID_CPU_REMOVE, &tr("Remove the CPU temperature driver..."), &tr("Remove the CPU temperature driver..."), false, true);
+        }
+        c.toggle_row(ID_TEMP_TEXT, &tr("Show the temperature beside the ring"), s.temp_text, s.ring);
+        let chosen = if s.hot_from == 0 { crate::sysmon::HOT_C } else { s.hot_from };
+        let units = s.units();
+        let hot_label = if chosen < 0 { tr("Never") } else { units.display(f64::from(chosen)) };
+        c.dropdown_row(ID_HOT_DROP, &tr("Turn red from"), &hot_label, true);
+        c.pills_row(
+            &tr("Temperature"),
+            &[
+                (ID_UNIT_C, TemperatureUnit::Celsius.symbol().to_string(), !s.temp_unit_f, true),
+                (ID_UNIT_F, TemperatureUnit::Fahrenheit.symbol().to_string(), s.temp_unit_f, true),
+            ],
+        );
         return;
     }
+
+    // Per-sensor display customization (CPU, GPU, RAM, temperatures, network)
     let Some(cd) = cached else { return };
-    c.section_heading(&tr("Widget"));
     let mut cx = c.x;
     let ch = c.px(32.0);
     let gap = c.px(6.0);
@@ -2799,6 +2844,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         if !dev.is_empty() {
                             if target_sec == Section::Sensors {
                                 w.selected_sensor = Some(dev.to_string());
+                                w.sensor_tab = 1;
                             } else {
                                 w.selected_device = Some(dev.to_string());
                             }

@@ -494,3 +494,4 @@ Driver default = Drivrutinens standard
 Devices = Enheter
 Settings... = Inställningar...
 System monitor = Systemövervakning
+Customize = Anpassa

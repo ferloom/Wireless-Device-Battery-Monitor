@@ -494,3 +494,4 @@ Driver default = Výchozí podle ovladače
 Devices = Zařízení
 Settings... = Nastavení...
 System monitor = Monitor systému
+Customize = Přizpůsobit

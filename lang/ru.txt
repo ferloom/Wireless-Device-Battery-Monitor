@@ -494,3 +494,4 @@ Driver default = По умолчанию для драйвера
 Devices = Устройства
 Settings... = Настройки...
 System monitor = Монитор системы
+Customize = Настроить

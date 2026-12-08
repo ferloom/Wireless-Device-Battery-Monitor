@@ -494,3 +494,4 @@ Driver default = Sürücü varsayılanı
 Devices = Cihazlar
 Settings... = Ayarlar...
 System monitor = Sistem izleyici
+Customize = Özelleştir

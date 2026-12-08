@@ -494,3 +494,4 @@ Driver default = 驱动默认
 Devices = 设备
 Settings... = 设置...
 System monitor = 系统状态
+Customize = 单项自定义
