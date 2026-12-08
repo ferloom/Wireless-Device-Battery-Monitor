@@ -1262,24 +1262,34 @@ pub fn toggle_animated(b: &mut Buffer, t: &Theme, s: f32, r: RECT, progress: f32
 
 /// Windows 11 dropdown button: rounded box, left-aligned current choice and right-aligned chevron.
 #[allow(clippy::too_many_arguments)]
-pub fn dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label: &str, hover: f32, enabled: bool) {
+pub fn dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, r: RECT, label: &str, hover: f32, open: bool, enabled: bool) {
     let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-    let fill = if enabled { mix(t.button, t.button_hover, hover) } else { mix(t.button, t.bg, 0.5) };
+    let active_hv = if open { 1.0 } else { hover };
+    let fill = if enabled { mix(t.button, t.button_hover, active_hv) } else { mix(t.button, t.bg, 0.5) };
     let fg = if enabled { t.text } else { t.faint };
     if b.alpha_mode {
-        let (fa, sa) = if t.dark { (0.09 + 0.05 * hover, 0.14) } else { (0.72 + 0.12 * hover, 0.10) };
+        let (fa, sa) = if t.dark {
+            (0.09 + 0.05 * active_hv, if open { 0.24 } else { 0.14 })
+        } else {
+            (0.72 + 0.14 * active_hv, if open { 0.18 } else { 0.10 })
+        };
         let s_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
         b.card_glass(x, y, w, h, 4.0 * s, rgb(255, 255, 255), if enabled { fa } else { fa * 0.5 }, s_col, sa);
     } else {
-        b.card(x, y, w, h, 4.0 * s, fill, t.stroke);
+        b.card(x, y, w, h, 4.0 * s, fill, if open { t.accent } else { t.stroke });
+    }
+    if open && enabled {
+        let bar_h = (2.0 * s).max(2.0);
+        b.rrect(x + 1.0, y + h - bar_h, (w - 2.0).max(0.0), bar_h, 1.0, t.accent, 0.95);
     }
     let pad = (10.0 * s).round() as i32;
     let chev_w = (22.0 * s).round() as i32;
     let f = fonts.get((13.0 * s).round() as i32, 400, Face::Text);
     b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: (r.right - chev_w).max(r.left + pad), bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     let ic = fonts.get((10.0 * s).round() as i32, 400, Face::Icons);
-    let chev_fg = if enabled { t.dim } else { t.faint };
-    b.text("\u{E70D}", ic, chev_fg, RECT { left: r.right - chev_w, top: r.top, right: r.right - (4.0 * s).round() as i32, bottom: r.bottom }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    let chev_fg = if !enabled { t.faint } else if open { t.accent } else { t.dim };
+    let chev = if open { "\u{E70E}" } else { "\u{E70D}" };
+    b.text(chev, ic, chev_fg, RECT { left: r.right - chev_w, top: r.top, right: r.right - (4.0 * s).round() as i32, bottom: r.bottom }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 /// Selectable chip / segmented pill option.

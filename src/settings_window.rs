@@ -21,7 +21,9 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, CreateWaitableTimerW, SetWaitableTimer, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -30,7 +32,7 @@ use crate::device::{DeviceKind, DeviceStatus, TemperatureUnit};
 use crate::gui::{self, Buffer, Face, Fonts, Hits, Theme, rect};
 use crate::i18n::{n_, tr, trf};
 use crate::settings::{self, BudsStyle, CardDismiss, CardOpen, DeviceProfile, IconColor};
-use crate::ui::{self, glyph, rgb};
+use crate::ui::{glyph, rgb};
 
 pub const CLASS: PCWSTR = w!("BatteryHub.Settings");
 const TASKBAR_CLASS: PCWSTR = w!("BatteryHub.Taskbar.Main");
@@ -658,12 +660,77 @@ enum ClickAction {
     SendCmd(String),
     OpenReport,
     Popup {
-        hwnd: HWND,
-        dark: bool,
         anchor: RECT,
         items: Vec<(String, bool, bool)>,
         commands: Vec<String>,
     },
+}
+
+struct DropdownFlyout {
+    id: u32,
+    anchor: RECT,
+    items: Vec<(String, bool, bool)>,
+    commands: Vec<String>,
+    hover_idx: Option<usize>,
+    scroll_pos: f32,
+    scroll_target: f32,
+    open_anim: f32,
+    sb_drag: Option<(i32, f32)>,
+    panel_rect: RECT,
+    list_rect: RECT,
+    item_h: i32,
+    max_scroll: f32,
+    sb_track: RECT,
+    sb_thumb: RECT,
+    opens_up: bool,
+}
+
+impl DropdownFlyout {
+    fn item_at(&self, x: i32, y: i32) -> Option<usize> {
+        let right = if self.max_scroll > 0.5 { self.sb_track.left } else { self.list_rect.right };
+        if x < self.list_rect.left || x >= right || y < self.list_rect.top || y >= self.list_rect.bottom || self.item_h <= 0 {
+            return None;
+        }
+        let idx = ((y - self.list_rect.top) + self.scroll_pos.round() as i32) / self.item_h;
+        if idx >= 0 && (idx as usize) < self.items.len() { Some(idx as usize) } else { None }
+    }
+
+    fn ensure_visible(&mut self, idx: usize) {
+        if self.max_scroll <= 0.5 || self.item_h <= 0 {
+            return;
+        }
+        let item_top = (idx as i32 * self.item_h) as f32;
+        let item_bot = item_top + self.item_h as f32;
+        let view_h = (self.list_rect.bottom - self.list_rect.top).max(self.item_h) as f32;
+        if item_top < self.scroll_target {
+            self.scroll_target = item_top.clamp(0.0, self.max_scroll);
+        } else if item_bot > self.scroll_target + view_h {
+            self.scroll_target = (item_bot - view_h).clamp(0.0, self.max_scroll);
+        }
+    }
+
+    fn step_hover(&mut self, dir: i32) -> bool {
+        let n = self.items.len();
+        if n == 0 {
+            return false;
+        }
+        let start = self
+            .hover_idx
+            .or_else(|| self.items.iter().position(|(_, checked, enabled)| *checked && *enabled));
+        let mut cur = match start {
+            Some(i) => i as i32,
+            None => if dir > 0 { -1 } else { n as i32 },
+        };
+        for _ in 0..n {
+            cur = (cur + dir).rem_euclid(n as i32);
+            if self.items[cur as usize].2 {
+                self.hover_idx = Some(cur as usize);
+                self.ensure_visible(cur as usize);
+                return true;
+            }
+        }
+        false
+    }
 }
 
 struct Win {
@@ -691,6 +758,9 @@ struct Win {
     sb_hover: bool,
     sb_expand: f32,
     sb_drag: Option<(i32, f32)>,
+    /// Active Fluent dropdown flyout and click-dismiss guard.
+    dropdown: Option<DropdownFlyout>,
+    suppress_click: bool,
     /// Smooth micro-animations (sidebar accent pill, page slide-in, per-toggle progress).
     nav_bar_y: f32,
     nav_bar_target: f32,
@@ -721,6 +791,7 @@ struct LayoutCtx<'a> {
     mica: bool,
     s: f32,
     hover: Option<u32>,
+    open_dropdown: Option<u32>,
     x: i32,
     w: i32,
     y: i32,
@@ -819,7 +890,7 @@ impl LayoutCtx<'_> {
         let fg = if enabled { self.theme.text } else { self.theme.faint };
         self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: drc.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let hv = if enabled { self.hover_f(id) } else { 0.0 };
-        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drc, current, hv, enabled);
+        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drc, current, hv, self.open_dropdown == Some(id), enabled);
         if enabled {
             self.hit(drc, id);
         }
@@ -889,7 +960,7 @@ impl LayoutCtx<'_> {
         let fg = if enabled { self.theme.text } else { self.theme.faint };
         self.b.text(label, f, fg, RECT { left: r.left + pad, top: r.top, right: dec_r.left - pad, bottom: r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         gui::button(self.b, self.fonts, &self.theme, self.s, dec_r, "-", false, if enabled && can_dec { self.hover_f(id_dec) } else { 0.0 }, enabled && can_dec);
-        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drop_r, value_text, if enabled { self.hover_f(id_drop) } else { 0.0 }, enabled);
+        gui::dropdown(self.b, self.fonts, &self.theme, self.s, drop_r, value_text, if enabled { self.hover_f(id_drop) } else { 0.0 }, self.open_dropdown == Some(id_drop), enabled);
         gui::button(self.b, self.fonts, &self.theme, self.s, inc_r, "+", false, if enabled && can_inc { self.hover_f(id_inc) } else { 0.0 }, enabled && can_inc);
         if enabled {
             if can_dec {
@@ -970,6 +1041,8 @@ impl Win {
             sb_hover: false,
             sb_expand: 0.0,
             sb_drag: None,
+            dropdown: None,
+            suppress_click: false,
             nav_bar_y: nav_y,
             nav_bar_target: nav_y,
             page_slide: 0.0,
@@ -1086,6 +1159,32 @@ impl Win {
             }
         }
 
+        // Active Fluent dropdown flyout reveal & internal smooth scroll
+        let mut drop_changed = false;
+        if let Some(d) = self.dropdown.as_mut() {
+            let old_anim = (d.open_anim * 200.0).round() as i32;
+            let k_drop = 1.0 - (-dt * 28.0).exp();
+            if (1.0 - d.open_anim).abs() > 0.005 {
+                d.open_anim += (1.0 - d.open_anim) * k_drop;
+                active = true;
+            } else {
+                d.open_anim = 1.0;
+            }
+            if (d.open_anim * 200.0).round() as i32 != old_anim {
+                drop_changed = true;
+            }
+            let old_ds = d.scroll_pos.round() as i32;
+            if (d.scroll_target - d.scroll_pos).abs() > 0.35 {
+                d.scroll_pos += (d.scroll_target - d.scroll_pos) * k_scroll;
+                active = true;
+            } else {
+                d.scroll_pos = d.scroll_target;
+            }
+            if d.scroll_pos.round() as i32 != old_ds {
+                drop_changed = true;
+            }
+        }
+
         if !active {
             self.stop_anim();
         }
@@ -1093,13 +1192,77 @@ impl Win {
             || self.nav_bar_y.round() as i32 != old_nav
             || self.page_slide.round() as i32 != old_slide
             || (self.sb_expand * 100.0).round() as i32 != old_sb
-            || toggles_changed;
+            || toggles_changed
+            || drop_changed;
         if changed {
             self.mark_dirty();
         }
     }
 
+    fn close_dropdown(&mut self) -> bool {
+        if self.dropdown.take().is_some() {
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn open_dropdown(&mut self, id: u32, anchor: RECT, items: Vec<(String, bool, bool)>, commands: Vec<String>) {
+        if self.dropdown.as_ref().is_some_and(|d| d.id == id) {
+            self.close_dropdown();
+            return;
+        }
+        if items.is_empty() {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let h = rc.bottom.max(1);
+        let item_h = self.px(34.0).max(24);
+        let pad_y = self.px(5.0);
+        let gap = self.px(4.0);
+        let margin = self.px(10.0);
+        let max_h = self.px(320.0);
+        let total_list_h = items.len() as i32 * item_h;
+        let desired_h = (total_list_h + 2 * pad_y).min(max_h);
+        let space_below = (h - margin - (anchor.bottom + gap)).max(0);
+        let space_above = ((anchor.top - gap) - margin).max(0);
+        let opens_up = space_below < desired_h && space_above > space_below;
+        let avail = if opens_up { space_above } else { space_below };
+        let panel_h = desired_h.min(avail.max(item_h + 2 * pad_y)).min((h - 2 * margin).max(item_h + 2 * pad_y));
+        let list_h = (panel_h - 2 * pad_y).max(item_h);
+        let max_scroll = (total_list_h - list_h).max(0) as f32;
+        let checked_idx = items.iter().position(|(_, checked, _)| *checked);
+        let init_scroll = checked_idx
+            .map(|i| ((i as i32 * item_h) as f32 - (list_h - item_h) as f32 * 0.5).clamp(0.0, max_scroll))
+            .unwrap_or(0.0);
+        self.dropdown = Some(DropdownFlyout {
+            id,
+            anchor,
+            items,
+            commands,
+            hover_idx: None,
+            scroll_pos: init_scroll,
+            scroll_target: init_scroll,
+            open_anim: 0.0,
+            sb_drag: None,
+            panel_rect: RECT::default(),
+            list_rect: RECT::default(),
+            item_h,
+            max_scroll,
+            sb_track: RECT::default(),
+            sb_thumb: RECT::default(),
+            opens_up,
+        });
+        self.ensure_anim();
+        self.mark_dirty();
+    }
+
     fn switch_section(&mut self, sec: Section) {
+        self.dropdown = None;
         if self.section != sec {
             self.section = sec;
             self.scroll_pos = 0.0;
@@ -1197,6 +1360,7 @@ impl Win {
         // Clip scrolled content cleanly so transparent Mica header & bottom edge stay untouched.
         b.set_clip(Some(RECT { left: nav_w, top: view_top, right: w, bottom: view_bottom }));
         let start_y = view_top - self.scroll_pos.round() as i32 + self.page_slide.round() as i32;
+        let open_drop_id = self.dropdown.as_ref().map(|d| d.id);
         let end_y = {
             let mut ctx = LayoutCtx {
                 b: &mut b,
@@ -1206,7 +1370,8 @@ impl Win {
                 theme: t,
                 mica: self.mica,
                 s: self.s,
-                hover: self.hover,
+                hover: if open_drop_id.is_some() { None } else { self.hover },
+                open_dropdown: open_drop_id,
                 x: content_x,
                 w: content_w,
                 y: start_y,
@@ -1291,12 +1456,20 @@ impl Win {
         let bar_h = 16.0 * self.s;
         b.rrect(self.px(10.0) as f32 + 1.0 * self.s, self.nav_bar_y - bar_h / 2.0, 3.0 * self.s, bar_h, 1.5 * self.s, t.accent, 1.0);
 
+        // Windows 11 Fluent dropdown flyout (drawn above all page & chrome layers)
+        if let Some(d) = self.dropdown.as_mut() {
+            if let Some(fresh_anchor) = self.hits.rect_of(d.id) {
+                d.anchor = fresh_anchor;
+            }
+            paint_dropdown(&mut b, &mut self.fonts, &t, self.s, w, h, d);
+        }
+
         b.blit(hdc);
         self.buf = Some(b);
     }
 
     fn popup(&self, anchor: RECT, items: Vec<(String, bool, bool)>, commands: Vec<String>) -> ClickAction {
-        ClickAction::Popup { hwnd: self.hwnd, dark: self.theme.dark, anchor, items, commands }
+        ClickAction::Popup { anchor, items, commands }
     }
 
     fn prepare_click(&mut self, id: u32) -> ClickAction {
@@ -1622,25 +1795,151 @@ impl Win {
     }
 }
 
-fn popup_choice(hwnd: HWND, dark: bool, anchor: RECT, items: &[(String, bool, bool)]) -> Option<usize> {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return None };
-        for (i, (label, checked, enabled)) in items.iter().enumerate() {
-            let mut flags = MF_STRING;
-            if *checked {
-                flags |= MF_CHECKED;
-            }
-            if !*enabled {
-                flags |= MF_GRAYED;
-            }
-            let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(label.as_str()));
+fn paint_dropdown(b: &mut Buffer, fonts: &mut Fonts, t: &Theme, s: f32, win_w: i32, win_h: i32, d: &mut DropdownFlyout) {
+    let px = |v: f32| (v * s).round() as i32;
+    let item_h = px(34.0).max(24);
+    let pad_y = px(5.0);
+    let pad_x = px(5.0);
+    let gap = px(4.0);
+    let margin = px(10.0);
+    let max_h = px(320.0);
+    let total_list_h = d.items.len() as i32 * item_h;
+    let desired_h = (total_list_h + 2 * pad_y).min(max_h);
+    let space_below = (win_h - margin - (d.anchor.bottom + gap)).max(0);
+    let space_above = ((d.anchor.top - gap) - margin).max(0);
+    let opens_up = space_below < desired_h && space_above > space_below;
+    let avail = if opens_up { space_above } else { space_below };
+    let full_h = desired_h.min(avail.max(item_h + 2 * pad_y)).min((win_h - 2 * margin).max(item_h + 2 * pad_y));
+    let full_list_h = (full_h - 2 * pad_y).max(item_h);
+    let max_scroll = (total_list_h - full_list_h).max(0) as f32;
+    let needs_scroll = max_scroll > 0.5;
+
+    let item_font = fonts.get(px(13.5), 400, Face::Text);
+    let mut max_text_w = 0i32;
+    for (label, _, _) in &d.items {
+        max_text_w = max_text_w.max(b.measure(label, item_font).cx);
+    }
+    let anchor_w = (d.anchor.right - d.anchor.left).max(px(120.0));
+    let extra_w = px(32.0) + if needs_scroll { px(12.0) } else { 0 };
+    let panel_w = (max_text_w + extra_w).clamp(anchor_w, (win_w - 2 * margin).max(anchor_w));
+    let mut panel_left = d.anchor.left;
+    if panel_left + panel_w > win_w - margin {
+        panel_left = d.anchor.right - panel_w;
+    }
+    panel_left = panel_left.clamp(margin, (win_w - margin - panel_w).max(margin));
+
+    let full_top = if opens_up {
+        (d.anchor.top - gap - full_h).max(margin)
+    } else {
+        (d.anchor.bottom + gap).min((win_h - margin - full_h).max(margin))
+    };
+    let full_bottom = full_top + full_h;
+
+    let eased = d.open_anim.clamp(0.0, 1.0);
+    let vis_h = (full_h as f32 * (0.65 + 0.35 * eased)).round() as i32;
+    let slide = ((1.0 - eased) * 5.0 * s * if opens_up { 1.0 } else { -1.0 }).round() as i32;
+    let vis_top = if opens_up { full_bottom - vis_h + slide } else { full_top + slide };
+    let vis_bottom = vis_top + vis_h;
+
+    d.item_h = item_h;
+    d.opens_up = opens_up;
+    d.max_scroll = max_scroll;
+    d.scroll_target = d.scroll_target.clamp(0.0, max_scroll);
+    d.scroll_pos = d.scroll_pos.clamp(0.0, max_scroll);
+    d.panel_rect = RECT { left: panel_left, top: full_top, right: panel_left + panel_w, bottom: full_bottom };
+    d.list_rect = RECT { left: panel_left + pad_x, top: full_top + pad_y, right: panel_left + panel_w - pad_x, bottom: full_bottom - pad_y };
+
+    b.set_clip(None);
+    let rad = 8.0 * s;
+
+    // Soft layered Fluent elevation shadow
+    let shadow_layers: [(f32, f32, f32); 4] = if t.dark {
+        [(10.0, 5.0, 0.06), (6.0, 3.5, 0.11), (3.0, 2.0, 0.17), (1.0, 1.0, 0.24)]
+    } else {
+        [(10.0, 5.0, 0.025), (6.0, 3.5, 0.045), (3.0, 2.0, 0.075), (1.0, 1.0, 0.11)]
+    };
+    for (spread, dy, alpha) in shadow_layers {
+        let sp = spread * s;
+        let off_y = dy * s;
+        b.rrect(
+            panel_left as f32 - sp,
+            vis_top as f32 - sp * 0.35 + off_y,
+            panel_w as f32 + 2.0 * sp,
+            vis_h as f32 + 1.35 * sp,
+            rad + sp * 0.5,
+            rgb(0, 0, 0),
+            alpha * eased,
+        );
+    }
+
+    // Elevated Win11 flyout surface + crisp 1 px border
+    let panel_bg = if t.dark { rgb(44, 44, 44) } else { rgb(249, 249, 249) };
+    let border_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+    let border_a = if t.dark { 0.12 } else { 0.10 };
+    b.rrect(panel_left as f32, vis_top as f32, panel_w as f32, vis_h as f32, rad, panel_bg, 1.0);
+    b.rrect_stroke(panel_left as f32, vis_top as f32, panel_w as f32, vis_h as f32, rad, border_col, border_a);
+
+    let clip_list = RECT {
+        left: panel_left + 1,
+        top: (vis_top + pad_y).max(vis_top + 1),
+        right: panel_left + panel_w - 1,
+        bottom: (vis_bottom - pad_y).min(vis_bottom - 1),
+    };
+    if clip_list.bottom <= clip_list.top {
+        return;
+    }
+
+    let sb_reserve = if needs_scroll { px(12.0) } else { 0 };
+    let item_left = panel_left + pad_x;
+    let item_right = panel_left + panel_w - pad_x - sb_reserve;
+    let scroll_px = d.scroll_pos.round() as i32;
+
+    b.set_clip(Some(clip_list));
+    for (i, (label, checked, enabled)) in d.items.iter().enumerate() {
+        let iy = vis_top + pad_y + i as i32 * item_h - scroll_px;
+        if iy + item_h <= clip_list.top || iy >= clip_list.bottom {
+            continue;
         }
-        let mut pt = POINT { x: anchor.left, y: anchor.bottom };
-        let _ = ClientToScreen(hwnd, &mut pt);
-        ui::set_menu_theme(hwnd, dark);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, None, hwnd, None).0 as usize;
-        let _ = DestroyMenu(menu);
-        cmd.checked_sub(1)
+        let hovered = d.hover_idx == Some(i) && *enabled;
+        let row_r = RECT { left: item_left, top: iy + px(2.0), right: item_right, bottom: iy + item_h - px(2.0) };
+        if *checked || hovered {
+            let hl_col = if t.dark { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+            let hl_a = match (*checked, hovered) {
+                (true, true) => if t.dark { 0.12 } else { 0.085 },
+                (false, true) => if t.dark { 0.085 } else { 0.06 },
+                (true, false) => if t.dark { 0.065 } else { 0.045 },
+                (false, false) => 0.0,
+            };
+            b.rrect(row_r.left as f32, row_r.top as f32, (row_r.right - row_r.left) as f32, (row_r.bottom - row_r.top) as f32, 4.0 * s, hl_col, hl_a);
+        }
+        if *checked {
+            let bar_h = 16.0 * s;
+            let bar_y = iy as f32 + (item_h as f32 - bar_h) * 0.5;
+            b.rrect(row_r.left as f32 + 1.0 * s, bar_y, 3.0 * s, bar_h, 1.5 * s, t.accent, 1.0);
+        }
+        let fg = if *enabled { t.text } else { t.faint };
+        let text_r = RECT { left: row_r.left + px(11.0), top: iy, right: row_r.right - px(8.0), bottom: iy + item_h };
+        b.text(label, item_font, fg, text_r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    b.set_clip(None);
+
+    // Mini overlay scrollbar inside long flyouts (e.g. Language / Position)
+    if needs_scroll {
+        let track_top = clip_list.top + px(2.0);
+        let track_bottom = clip_list.bottom - px(2.0);
+        let track_h = (track_bottom - track_top).max(1) as f32;
+        let thumb_h = (track_h * full_list_h as f32 / total_list_h.max(1) as f32).clamp(24.0 * s, track_h);
+        let frac = (d.scroll_pos / max_scroll).clamp(0.0, 1.0);
+        let ty = track_top as f32 + frac * (track_h - thumb_h);
+        let tw = (if d.sb_drag.is_some() { 6.0 } else { 4.0 }) * s;
+        let tx = (panel_left + panel_w) as f32 - 4.0 * s - tw;
+        let hit_w = px(14.0);
+        d.sb_track = RECT { left: panel_left + panel_w - hit_w, top: track_top, right: panel_left + panel_w, bottom: track_bottom };
+        d.sb_thumb = RECT { left: panel_left + panel_w - hit_w, top: ty.floor() as i32, right: panel_left + panel_w, bottom: (ty + thumb_h).ceil() as i32 };
+        b.rrect(tx, ty, tw, thumb_h, tw / 2.0, t.dim, if d.sb_drag.is_some() { 0.78 } else { 0.50 });
+    } else {
+        d.sb_track = RECT::default();
+        d.sb_thumb = RECT::default();
     }
 }
 
@@ -1681,7 +1980,7 @@ fn paint_widget(c: &mut LayoutCtx<'_>, s: &Snapshot) {
     let cur_sz = if s.text_size == 0 { TEXT_SIZE_DEFAULT } else { s.text_size };
     let sz_label = TEXT_SIZES.iter().find(|(sz, _)| *sz == cur_sz).map_or_else(|| format!("{cur_sz} px"), |(_, l)| tr(l));
     c.dropdown_row(ID_TEXT_SIZE_DROP, &tr("Percentage text size"), &sz_label, true);
-    c.toggle_row(ID_TEXT_BOLD, &tr("Bold percentage text"), s.text_bold, true);
+    c.toggle_row(ID_TEXT_BOLD, &tr("Bold text"), s.text_bold, true);
     c.toggle_row(ID_CHARGE_ANIM, &tr("Charging animation"), s.charge_anim, true);
     c.toggle_row(ID_LEVEL_COLORS, &tr("Colour by level (green, yellow, red)"), s.level_colors, true);
     c.toggle_row(ID_BADGES, &tr("Show connection icons"), s.badges, true);
@@ -2030,7 +2329,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_SIZE => {
-                with(|w| w.mark_dirty());
+                with(|w| {
+                    w.dropdown = None;
+                    w.mark_dirty();
+                });
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    with(|w| {
+                        w.close_dropdown();
+                    });
+                }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
@@ -2042,6 +2352,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let rc = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 with(|w| {
+                    w.dropdown = None;
                     w.s = dpi.max(96) as f32 / 96.0;
                     w.nav_bar_target = Win::nav_item_center_y(w.s, w.section);
                     w.nav_bar_y = w.nav_bar_target;
@@ -2066,6 +2377,35 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
                 with(|w| {
+                    w.suppress_click = false;
+                    if let Some(d) = w.dropdown.as_mut() {
+                        if d.max_scroll > 0.5 && Win::point_in_rect(d.sb_thumb, x, y) {
+                            d.sb_drag = Some((y, d.scroll_pos));
+                            d.scroll_target = d.scroll_pos;
+                            SetCapture(hwnd);
+                            w.mark_dirty();
+                        } else if d.max_scroll > 0.5 && Win::point_in_rect(d.sb_track, x, y) {
+                            let track_h = (d.sb_track.bottom - d.sb_track.top).max(1) as f32;
+                            let thumb_h = (d.sb_thumb.bottom - d.sb_thumb.top).max(1) as f32;
+                            let travel = (track_h - thumb_h).max(1.0);
+                            let frac = ((y - d.sb_track.top) as f32 - thumb_h * 0.5) / travel;
+                            let next = (frac.clamp(0.0, 1.0) * d.max_scroll).clamp(0.0, d.max_scroll);
+                            d.scroll_pos = next;
+                            d.scroll_target = next;
+                            d.sb_drag = Some((y, next));
+                            SetCapture(hwnd);
+                            w.mark_dirty();
+                        } else if Win::point_in_rect(d.panel_rect, x, y) {
+                            // Selection happens cleanly on WM_LBUTTONUP.
+                        } else {
+                            // Clicking outside the flyout (including its trigger button) closes it without reopening.
+                            w.dropdown = None;
+                            w.suppress_click = true;
+                            w.hover = w.hits.at(x, y);
+                            w.mark_dirty();
+                        }
+                        return;
+                    }
                     if Win::point_in_rect(w.sb_thumb, x, y) {
                         w.sb_drag = Some((y, w.scroll_pos));
                         w.scroll_target = w.scroll_pos;
@@ -2100,6 +2440,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = TrackMouseEvent(&mut tme);
                         w.tracking = true;
                     }
+                    if let Some(d) = w.dropdown.as_mut() {
+                        if let Some((start_y, start_scroll)) = d.sb_drag {
+                            let track_h = (d.sb_track.bottom - d.sb_track.top).max(1) as f32;
+                            let thumb_h = (d.sb_thumb.bottom - d.sb_thumb.top).max(1) as f32;
+                            let travel = (track_h - thumb_h).max(1.0);
+                            let old_px = d.scroll_pos.round() as i32;
+                            let next = (start_scroll + (y - start_y) as f32 * (d.max_scroll / travel)).clamp(0.0, d.max_scroll);
+                            d.scroll_pos = next;
+                            d.scroll_target = next;
+                            if next.round() as i32 != old_px {
+                                w.mark_dirty();
+                            }
+                            return;
+                        }
+                        let next = d.item_at(x, y).filter(|&i| d.items[i].2);
+                        if next != d.hover_idx {
+                            d.hover_idx = next;
+                            w.mark_dirty();
+                        }
+                        return;
+                    }
                     if let Some((start_y, start_scroll)) = w.sb_drag {
                         let mut rc = RECT::default();
                         let _ = GetClientRect(hwnd, &mut rc);
@@ -2133,6 +2494,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|w| {
                     w.tracking = false;
                     let mut changed = w.hover.take().is_some();
+                    if let Some(d) = w.dropdown.as_mut()
+                        && d.hover_idx.take().is_some()
+                    {
+                        changed = true;
+                    }
                     if w.sb_hover {
                         w.sb_hover = false;
                         w.ensure_anim();
@@ -2147,6 +2513,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) as i16) as f32;
                 with(|w| {
+                    if let Some(d) = w.dropdown.as_mut() {
+                        if d.max_scroll > 0.5 {
+                            let step = d.item_h.max(24) as f32 * 2.5;
+                            let next = (d.scroll_target - (delta / 120.0) * step).clamp(0.0, d.max_scroll);
+                            if (next - d.scroll_target).abs() > 0.1 {
+                                d.scroll_target = next;
+                                w.ensure_anim();
+                            }
+                        }
+                        return;
+                    }
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
                     let max_sc = w.max_scroll(rc.bottom);
@@ -2160,6 +2537,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let was_drop_drag = with(|w| w.dropdown.as_mut().and_then(|d| d.sb_drag.take()).is_some()).unwrap_or(false);
+                if was_drop_drag {
+                    let _ = ReleaseCapture();
+                    with(|w| w.mark_dirty());
+                    return LRESULT(0);
+                }
                 let was_drag = with(|w| w.sb_drag.take().is_some()).unwrap_or(false);
                 if was_drag {
                     let _ = ReleaseCapture();
@@ -2169,44 +2552,118 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     });
                     return LRESULT(0);
                 }
+                let suppressed = with(|w| {
+                    let s = w.suppress_click;
+                    w.suppress_click = false;
+                    s
+                })
+                .unwrap_or(false);
+                if suppressed {
+                    return LRESULT(0);
+                }
                 let x = (lp.0 & 0xFFFF) as i16 as i32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
                 let action = with(|w| {
+                    if let Some(d) = w.dropdown.as_ref() {
+                        let picked = d.item_at(x, y).filter(|&i| d.items[i].2).and_then(|i| d.commands.get(i).cloned());
+                        if let Some(cmd) = picked {
+                            w.dropdown = None;
+                            w.hover = w.hits.at(x, y);
+                            w.mark_dirty();
+                            return Some(ClickAction::SendCmd(cmd));
+                        }
+                        if !Win::point_in_rect(d.panel_rect, x, y) {
+                            w.dropdown = None;
+                            w.hover = w.hits.at(x, y);
+                            w.mark_dirty();
+                        }
+                        return Some(ClickAction::None);
+                    }
                     let id = w.hits.at(x, y)?;
-                    Some(w.prepare_click(id))
+                    match w.prepare_click(id) {
+                        ClickAction::Popup { anchor, items, commands } => {
+                            w.open_dropdown(id, anchor, items, commands);
+                            Some(ClickAction::None)
+                        }
+                        other => Some(other),
+                    }
                 })
                 .flatten()
                 .unwrap_or(ClickAction::None);
-                // WIN borrow is dropped before TrackPopupMenu or cross-process SendMessageTimeoutW
+                // WIN borrow is dropped before cross-process SendMessageTimeoutW
                 // so incoming WM_PAINT and COPY_SNAPSHOT messages are never blocked or dropped.
                 match action {
-                    ClickAction::None => {}
+                    ClickAction::None | ClickAction::Popup { .. } => {}
                     ClickAction::SendCmd(cmd) => {
                         let _ = send_to_taskbar(hwnd, COPY_CMD, cmd.as_bytes());
                     }
                     ClickAction::OpenReport => crate::report_window::show(),
-                    ClickAction::Popup { hwnd: phwnd, dark, anchor, items, commands } => {
-                        if let Some(i) = popup_choice(phwnd, dark, anchor, &items)
-                            && let Some(cmd) = commands.get(i)
-                        {
-                            let _ = send_to_taskbar(hwnd, COPY_CMD, cmd.as_bytes());
-                        }
-                    }
                 }
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
                 with(|w| {
+                    let mut changed = false;
+                    if let Some(d) = w.dropdown.as_mut()
+                        && d.sb_drag.take().is_some()
+                    {
+                        changed = true;
+                    }
                     if w.sb_drag.take().is_some() {
                         w.ensure_anim();
+                        changed = true;
+                    }
+                    if changed {
                         w.mark_dirty();
                     }
                 });
                 LRESULT(0)
             }
-            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
+            WM_KEYDOWN => {
+                let vk = wp.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    let closed = with(|w| w.close_dropdown()).unwrap_or(false);
+                    if !closed {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                    let dir = if vk == VK_DOWN.0 { 1 } else { -1 };
+                    let handled = with(|w| {
+                        let Some(d) = w.dropdown.as_mut() else { return false };
+                        if d.step_hover(dir) {
+                            w.ensure_anim();
+                            w.mark_dirty();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                    if handled {
+                        return LRESULT(0);
+                    }
+                }
+                if vk == VK_RETURN.0 {
+                    let cmd = with(|w| {
+                        let d = w.dropdown.as_ref()?;
+                        let idx = d
+                            .hover_idx
+                            .or_else(|| d.items.iter().position(|(_, checked, enabled)| *checked && *enabled))?;
+                        if !d.items.get(idx).is_some_and(|(_, _, en)| *en) {
+                            return None;
+                        }
+                        let c = d.commands.get(idx).cloned();
+                        w.dropdown = None;
+                        w.mark_dirty();
+                        c
+                    })
+                    .flatten();
+                    if let Some(cmd) = cmd {
+                        let _ = send_to_taskbar(hwnd, COPY_CMD, cmd.as_bytes());
+                        return LRESULT(0);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_COPYDATA => {
                 let cds = &*(lp.0 as *const COPYDATASTRUCT);
@@ -2475,6 +2932,7 @@ mod tests {
                 mica: true,
                 s: 1.0,
                 hover: None,
+                open_dropdown: None,
                 x: 242,
                 w: 900,
                 y: 64 - frame * 8,
@@ -2501,6 +2959,7 @@ mod tests {
                 mica: true,
                 s: 1.0,
                 hover: None,
+                open_dropdown: None,
                 x: 242,
                 w: 900,
                 y: 64 - (frame % 30) * 10,
