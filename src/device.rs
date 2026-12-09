@@ -787,6 +787,96 @@ pub fn hid_device_present(status: &DeviceStatus) -> bool {
     })
 }
 
+/// The two links on which one device can answer at the same time: its own 2.4 GHz receiver, and its
+/// USB cable while it is plugged in (to charge, usually).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Cable,
+    Wireless,
+}
+
+impl Link {
+    /// The link a status was read over, when it is one of those two.
+    fn of(via: &str) -> Option<Self> {
+        match via {
+            "USB cable" => Some(Self::Cable),
+            "2.4 GHz receiver" => Some(Self::Wireless),
+            _ => None,
+        }
+    }
+}
+
+/// A device name without the words that only say how it is connected, so that "K70 RGB (2.4 GHz)"
+/// and "K70 RGB" count as one name: letters and digits only, lowercased.
+fn link_name(name: &str) -> String {
+    let mut out: String = name.chars().filter(|c: &char| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for suffix in ["24ghz", "24g", "wireless", "receiver", "dongle"] {
+            if let Some(len) = out.strip_suffix(suffix).map(str::len) {
+                out.truncate(len);
+                changed = true;
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The vendor of the hardware a reading came through, or 0 when it is not known.
+fn link_vendor(s: &DeviceStatus) -> u16 {
+    s.hw.map_or(s.vid, |hw| hw.0)
+}
+
+/// Folds the readings of one device that answered over both its cable and its receiver into the
+/// single entry the user sees: the receiver's (a cable comes and goes, its key must not), taking
+/// the cable's reading while the cable is live. Without this, plugging in a keyboard or mouse that
+/// also has a 2.4 GHz receiver shows it twice, and the two entries disagree about asleep, charging
+/// and level.
+///
+/// Two connections are taken for one device only when they are the same kind of device, of the same
+/// vendor, on one cable and one receiver, and their names match apart from the connection words -
+/// the same evidence the "join two connections" offer is built on.
+fn unify_cable_and_receiver(out: &mut Vec<DeviceStatus>) {
+    let mut cable = 0;
+    while cable < out.len() {
+        if Link::of(&out[cable].via) != Some(Link::Cable) {
+            cable += 1;
+            continue;
+        }
+        let name = link_name(&out[cable].name);
+        let vendor = link_vendor(&out[cable]);
+        let partner = (0..out.len()).find(|&other| {
+            other != cable
+                && Link::of(&out[other].via) == Some(Link::Wireless)
+                && out[other].kind == out[cable].kind
+                && vendor != 0
+                && link_vendor(&out[other]) == vendor
+                && !name.is_empty()
+                && link_name(&out[other].name) == name
+        });
+        let Some(partner) = partner else {
+            cable += 1;
+            continue;
+        };
+        let plugged = out.remove(cable);
+        let kept = if partner > cable { partner - 1 } else { partner };
+        let receiver = &mut out[kept];
+        if plugged.has_live_state() && plugged.percent >= 0 {
+            receiver.percent = plugged.percent;
+            receiver.measured_at = plugged.measured_at;
+            receiver.charging = plugged.charging;
+            receiver.charging_estimated = plugged.charging_estimated;
+            receiver.full = plugged.full;
+            receiver.level_text = plugged.level_text;
+            receiver.awaiting_report = false;
+            receiver.via = plugged.via;
+        }
+        // One entry was removed, so the index now holds the next status: look at it again.
+    }
+}
+
 /// Queries every supported device, enumerating them first. Blocking (a second or two); call from a
 /// worker thread.
 pub fn poll_all_devices() -> Vec<DeviceStatus> {
@@ -1010,7 +1100,9 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::generic::poll(&mut ctx);
     drivers::xbox_headset::poll(&mut ctx);
     drivers::xinput::poll(&mut ctx);
-    ctx.out
+    let mut out = ctx.out;
+    unify_cable_and_receiver(&mut out);
+    out
 }
 
 /// Prints every HID collection (to help adding support for new devices).
@@ -1146,5 +1238,122 @@ mod missing_tests {
     #[test]
     fn bluetooth_devices_disappear_when_disconnected() {
         assert_eq!(missing_device(None, false, 300, 1, 150), Missing::Remove);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn status(key: &str, name: &str, via: &str, kind: DeviceKind, pid: u16, percent: i32) -> DeviceStatus {
+        DeviceStatus { key: key.into(), name: name.into(), via: via.into(), kind, percent, hw: Some((0x1B1C, pid)), ..Default::default() }
+    }
+
+    fn keys(out: &[DeviceStatus]) -> Vec<&str> {
+        out.iter().map(|s| s.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_device_on_its_cable_and_on_its_receiver_is_one_entry() {
+        let mut out = vec![
+            status("corsair:1b50", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62),
+            status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x1B4E, 90),
+        ];
+        unify_cable_and_receiver(&mut out);
+        assert_eq!(keys(&out), ["corsair:1b50"]); // the receiver's key is the one that stays
+        assert_eq!(out[0].percent, 90); // the cable's reading is the live one
+        assert_eq!(out[0].via, "USB cable");
+        assert_eq!(out[0].hw, Some((0x1B1C, 0x1B50))); // being there still follows the receiver
+    }
+
+    #[test]
+    fn a_sleeping_cable_leaves_the_receivers_reading_alone() {
+        let mut sleeping = status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x1B4E, 90);
+        sleeping.asleep = true;
+        let mut out = vec![status("corsair:1b50", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62), sleeping];
+        unify_cable_and_receiver(&mut out);
+        assert_eq!(keys(&out), ["corsair:1b50"]);
+        assert_eq!(out[0].percent, 62);
+        assert_eq!(out[0].via, "2.4 GHz receiver");
+    }
+
+    #[test]
+    fn the_connection_words_in_a_name_do_not_hide_one_device() {
+        let mut out = vec![
+            status("x:1", "K70 RGB (2.4 GHz)", "2.4 GHz receiver", DeviceKind::Keyboard, 0x0001, 62),
+            status("x:2", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x0002, 80),
+        ];
+        unify_cable_and_receiver(&mut out);
+        assert_eq!(keys(&out), ["x:1"]);
+        assert_eq!(out[0].percent, 80);
+    }
+
+    #[test]
+    fn a_charging_cable_and_an_asleep_receiver_are_one_device() {
+        let mut cable = status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x1B4E, 100);
+        cable.charging = true;
+        let mut receiver = status("corsair:1b50", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62);
+        receiver.asleep = true;
+        receiver.connected = false;
+        let mut out = vec![receiver, cable];
+        unify_cable_and_receiver(&mut out);
+        assert_eq!(keys(&out), ["corsair:1b50"]);
+        assert_eq!(out[0].percent, 100, "the reading over the cable, while it charges, is the one shown");
+        assert!(out[0].charging);
+    }
+
+    #[test]
+    fn two_different_devices_are_never_folded() {
+        // Another name of the same vendor, another vendor, or another kind: all stay apart.
+        let other_name = vec![
+            status("corsair:1b50", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62),
+            status("corsair:1b4e", "K70 RGB PRO", "USB cable", DeviceKind::Keyboard, 0x1B4E, 90),
+        ];
+        let other_vendor = vec![
+            status("logitech:1", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62),
+            DeviceStatus { hw: Some((0x046D, 0x1B4E)), ..status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x1B4E, 90) },
+        ];
+        let other_kind = vec![
+            status("corsair:1b50", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62),
+            status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Mouse, 0x1B4E, 90),
+        ];
+        for mut out in [other_name, other_vendor, other_kind] {
+            unify_cable_and_receiver(&mut out);
+            assert_eq!(out.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_bluetooth_connection_is_not_folded_into_a_cable() {
+        let mut out = vec![
+            status("bt:{1}", "K70 RGB", "Bluetooth", DeviceKind::Keyboard, 0x1B50, 62),
+            status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x1B4E, 90),
+        ];
+        unify_cable_and_receiver(&mut out);
+        assert_eq!(out.len(), 2); // only the receiver and the cable are the same device
+    }
+
+    #[test]
+    fn other_devices_keep_their_place_and_their_entry() {
+        let mut out = vec![
+            status("razer:1", "DeathAdder V3", "2.4 GHz receiver", DeviceKind::Mouse, 0x0001, 55),
+            status("corsair:1b4e", "K70 RGB", "USB cable", DeviceKind::Keyboard, 0x1B4E, 90),
+            status("corsair:1b50", "K70 RGB", "2.4 GHz receiver", DeviceKind::Keyboard, 0x1B50, 62),
+            status("razer:2", "Basilisk V3", "USB cable", DeviceKind::Mouse, 0x0002, 70),
+        ];
+        unify_cable_and_receiver(&mut out);
+        assert_eq!(keys(&out), ["razer:1", "corsair:1b50", "razer:2"]);
+        assert_eq!(out[0].percent, 55);
+        assert_eq!(out[1].percent, 90);
+        assert_eq!(out[2].percent, 70);
+    }
+
+    #[test]
+    fn a_name_full_of_connection_words_is_still_one_name() {
+        assert_eq!(link_name("K70 RGB (2.4 GHz)"), link_name("K70 RGB"));
+        assert_eq!(link_name("K70 RGB Wireless"), link_name("K70 RGB"));
+        assert_eq!(link_name("  K70-RGB  "), link_name("k70 rgb"));
+        assert_ne!(link_name("K70 RGB"), link_name("K70 RGB PRO"));
+        assert_eq!(link_name(""), "");
     }
 }
