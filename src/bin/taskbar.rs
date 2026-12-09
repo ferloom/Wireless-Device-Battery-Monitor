@@ -10664,7 +10664,12 @@ fn tip_of(d: &DeviceStatus, units: TemperatureUnit) -> String {
     } else {
         String::new()
     };
-    format!("{}: {level}{state}", d.name)
+    let line = format!("{}: {level}{state}", d.name);
+    // The spare battery charging in the headset's dock (Arctis Nova Pro base station) on a line of its own.
+    match d.dock_text() {
+        Some(dock) => format!("{line}\n{}", trf("Dock battery: {dock}", &[("dock", &dock)])),
+        None => line,
+    }
 }
 
 /// `left` of a widget `w` wide moved clear of the span `other`: before it when widgets are placed
@@ -11694,6 +11699,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tooltip_shows_dock_spare_battery() {
+        let mut d = DeviceStatus { name: "Headset".into(), percent: 50, connected: true, ..Default::default() };
+        assert!(!tip_of(&d, TemperatureUnit::default()).contains('\n'));
+        d.dock_percent = Some(75);
+        let tip = tip_of(&d, TemperatureUnit::default());
+        assert_eq!(tip.lines().count(), 2);
+        assert!(tip.lines().nth(1).unwrap().contains("75"));
+    }
+
     #[test]
     fn a_history_change_waits_for_the_original_file_and_a_successful_save() {
         use batteryhub::history::{History, HistoryWriter, gap_limit, now_secs};
