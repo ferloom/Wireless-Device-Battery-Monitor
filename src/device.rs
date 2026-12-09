@@ -738,7 +738,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
-    ctx.out
+    unified(ctx.out)
 }
 
 /// What to do with a device that was shown before but is missing from the latest read.
@@ -875,6 +875,14 @@ fn unify_cable_and_receiver(out: &mut Vec<DeviceStatus>) {
         }
         // One entry was removed, so the index now holds the next status: look at it again.
     }
+}
+
+/// The statuses of one read as the user sees them: one device on its cable and on its receiver is
+/// one entry.
+fn unified(out: Vec<DeviceStatus>) -> Vec<DeviceStatus> {
+    let mut out = out;
+    unify_cable_and_receiver(&mut out);
+    out
 }
 
 /// Queries every supported device, enumerating them first. Blocking (a second or two); call from a
@@ -1100,9 +1108,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::generic::poll(&mut ctx);
     drivers::xbox_headset::poll(&mut ctx);
     drivers::xinput::poll(&mut ctx);
-    let mut out = ctx.out;
-    unify_cable_and_receiver(&mut out);
-    out
+    unified(ctx.out)
 }
 
 /// Prints every HID collection (to help adding support for new devices).
