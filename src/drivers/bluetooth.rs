@@ -51,7 +51,9 @@ fn kind_from_category(c: &str) -> DeviceKind {
     }
 }
 
-// Some NuPhy keyboards and the VXE X87 (#980) advertise a mouse interface over Bluetooth.
+// Some NuPhy keyboards, the VXE X87 (#980) and YUNZII keyboards advertise a mouse interface over
+// Bluetooth. YUNZII sells keyboards, so the brand is taken unless the name says mouse ("YUNZII AL80
+// BT2": LE, no class of device, container category unknown, HID collections keyboard + mouse).
 fn correct_known_kind(name: &str, detected: DeviceKind) -> DeviceKind {
     let name = name.trim().to_ascii_lowercase();
     let branded = name.strip_prefix("nuphy ");
@@ -60,6 +62,7 @@ fn correct_known_kind(name: &str, detected: DeviceKind) -> DeviceKind {
     };
     if matches_model(branded.unwrap_or(&name), "node 75")
         || matches_model(&name, "x87")
+        || name.strip_prefix("yunzii ").is_some_and(|n| !n.contains("mouse"))
         || branded.is_some_and(|n| ["air60", "air75", "air96", "halo65", "halo75", "halo96", "field75", "gem80", "kick75"]
             .iter().any(|model| matches_model(n, model)))
     {
@@ -417,8 +420,15 @@ mod tests {
     }
 
     #[test]
+    fn yunzii_keyboards_override_incorrect_bluetooth_kind() {
+        for name in ["YUNZII AL80 BT2", "YUNZII AL80 BT1", "YUNZII B75", "yunzii yz75"] {
+            assert_eq!(correct_known_kind(name, DeviceKind::Mouse), DeviceKind::Keyboard);
+        }
+    }
+
+    #[test]
     fn unrelated_devices_keep_their_kind() {
-        for name in ["NuPhy Mouse", "NuPhy unknown", "Node 750", "Logitech Mouse", "Air75"] {
+        for name in ["NuPhy Mouse", "NuPhy unknown", "Node 750", "Logitech Mouse", "Air75", "YUNZII Mouse", "Yunzii"] {
             assert_eq!(correct_known_kind(name, DeviceKind::Mouse), DeviceKind::Mouse);
         }
         assert_eq!(correct_known_kind("Other keyboard", DeviceKind::Keyboard), DeviceKind::Keyboard);
