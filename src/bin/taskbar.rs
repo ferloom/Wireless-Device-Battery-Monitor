@@ -860,6 +860,8 @@ struct App {
     /// While moving: the left edge of the dragged widget (client x), where the mouse holds it. Its
     /// layout already says where it goes when let go.
     moving_x: i32,
+    /// While moving: where it goes when let go, as of the last step.
+    moving_slot: Option<i32>,
     /// Devices no shown widget has: left out of the strip's list altogether.
     pool_hidden: HashSet<String>,
     app_icon: Option<HICON>,
@@ -2113,12 +2115,12 @@ where
 /// items in the compact style: the two lines are spaced out to fill it.
 fn speed_mask(reading: &str, text_font: HFONT, light: bool, height: Option<i32>) -> Mask {
     let (down, up) = speed_values(reading);
-    // Room for three digits and the unit: half of the readings need no more.
-    let room = mask("888M/s", text_font, light);
-    let arrow = room.h.max(6);
+    // Room for the widest reading: "55.0K/s" is a px or two wider than "888M/s".
+    let room = ["888M/s", "88.8M/s", "88,8M/s"].map(|r| mask(r, text_font, light));
+    let (room_w, arrow) = (room.iter().map(|m| m.w).max().unwrap_or(0), room[0].h.max(6));
     let (down, up) = (
-        speed_row(down, false, arrow, text_font, light, room.w),
-        speed_row(up, true, arrow, text_font, light, room.w),
+        speed_row(down, false, arrow, text_font, light, room_w),
+        speed_row(up, true, arrow, text_font, light, room_w),
     );
     let gap = height.map_or(2, |h| (h - up.h - down.h).max(2));
     stack_masks(&up, &down, gap)
@@ -4190,6 +4192,7 @@ impl App {
         // Held where the mouse is on it, or by its middle (the menu was elsewhere).
         let grab = if pt.x >= rc.left && pt.x < rc.right { pt.x - rc.left } else { (rc.right - rc.left) / 2 };
         self.moving_mates.clear();
+        self.moving_slot = None;
         self.moving = Some((strip, grab, before));
         let bar = self.bar_of(strip);
         self.moving_from = std::iter::once((self.taskbar, self.strip))
@@ -4249,10 +4252,11 @@ impl App {
         let at = p.x.clamp(0, (end.x - wide).max(0));
         let (mine, others): (Vec<_>, Vec<_>) = self.moving_from.iter().partition(|f| block.iter().any(|b| b.0 == f.0));
         let spans = |list: &[&(HWND, i32, i32, Layout)]| list.iter().map(|f| (f.1, f.2)).collect::<Vec<_>>();
-        let (slot, spots) = arrange(at, wide, &spans(&mine), &spans(&others), &self.icon_spans(bar, br), end.x, (SNAP * s) as i32);
+        let (slot, spots) = arrange(at, wide, &spans(&mine), &spans(&others), &self.icon_spans(bar, br), end.x, (SNAP * s) as i32, self.moving_slot);
         let mut to: Vec<(HWND, i32, i32)> = block.iter().map(|&(h, off)| (h, slot + off, width(h))).collect();
         to.extend(others.iter().zip(&spots).map(|(f, &x)| (f.0, x, f.2)));
         self.moving_x = at;
+        self.moving_slot = Some(slot);
         // The dragged one where the mouse is, the others (gliding) where they go for it.
         let mut shown: Vec<(HWND, i32)> = others.iter().zip(&spots).map(|(f, &x)| (f.0, x)).collect();
         shown.extend(block.iter().map(|&(h, off)| (h, at + off)));
@@ -11718,8 +11722,13 @@ fn hand_free_x(x: i32, w: i32, end: i32, s: f32) -> i32 {
 /// go for it. `was`: the dragged widgets' places before. Widgets that touch are a row: inside its
 /// own row the dragged one only changes places, the row stays where it is; leaving it, the row
 /// closes; put into another row, that one opens just enough, away from the nearer end. Elsewhere
-/// it stays where it is let go, never on `blocks` (the taskbar's icons).
-fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &[(i32, i32)], end: i32, snap: i32) -> (i32, Vec<i32>) {
+/// it stays where it is let go, never on `blocks` (the taskbar's icons). `now`, the place it had a
+/// moment ago, is left only for one clearly nearer, so a trembling hand does not swap to and fro.
+#[allow(clippy::too_many_arguments)]
+fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &[(i32, i32)], end: i32, snap: i32, now: Option<i32>) -> (i32, Vec<i32>) {
+    // Further than rows close by themselves, so nothing moves once it is let go.
+    let pull = snap * 5 / 2;
+    let off = |slot: i32| (slot - at).abs() - if now == Some(slot) { snap } else { 0 };
     let mid = at + w / 2;
     let mut x: Vec<i32> = others.iter().map(|o| o.0).collect();
     let mut all: Vec<(i32, i32, Option<usize>)> = others.iter().enumerate().map(|(i, o)| (o.0, o.0 + o.1, Some(i))).collect();
@@ -11739,7 +11748,7 @@ fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &
             let mut best = (i32::MAX, 0, 0);
             let mut slot = left;
             for k in 0..=rest.len() {
-                best = best.min(((slot - at).abs(), k, slot));
+                best = best.min((off(slot), k, slot));
                 slot += rest.get(k).map_or(0, |&i| others[i].1);
             }
             for (k, &i) in rest.iter().enumerate() {
@@ -11766,7 +11775,7 @@ fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &
         .into_iter()
         .map(|g| (g, inside(&g)))
         .filter(|(g, v)| g.1 - g.0 - v.iter().map(|&i| others[i].1).sum::<i32>() >= w)
-        .min_by_key(|(g, _)| (at.clamp(g.0, g.1 - w) - at).abs());
+        .min_by_key(|(g, _)| (at.clamp(g.0, g.1 - w) - at).abs() - if now.is_some_and(|n| (g.0..g.1).contains(&n)) { snap } else { 0 });
     let Some(((from, to), order)) = nearest else {
         // No room anywhere: everything as it was.
         return (was.iter().map(|o| o.0).min().unwrap_or(at), others.iter().map(|o| o.0).collect());
@@ -11778,10 +11787,8 @@ fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &
         let (a, b) = (if k > 0 { right(order[k - 1]) } else { from }, order.get(k).map_or(to, |&i| x[i]));
         let spot = if b - a >= w {
             let spot = at.clamp(a, b - w);
-            // A little further than rows close by themselves, so nothing moves once it is let go.
-            let pull = snap * 3 / 2;
             let spot = if spot - a <= pull { a } else if b - w - spot <= pull { b - w } else { spot };
-            ((spot - at).abs(), false, k, spot, false)
+            (off(spot), false, k, spot, false)
         } else {
             // The row around this place, from its first widget to the end of its last.
             let first = (1..k).rev().take_while(|&j| x[order[j]] - right(order[j - 1]) <= snap).last().map_or(k, |j| j);
@@ -11790,7 +11797,7 @@ fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &
             let stop = order.get(last).map_or(to, |&i| right(i));
             let rightwards = start - from <= to - stop;
             let spot = if rightwards { a } else { b - w };
-            ((spot - at).abs(), true, k, spot, rightwards)
+            (off(spot), true, k, spot, rightwards)
         };
         best = best.min(spot);
     }
@@ -11812,7 +11819,7 @@ fn arrange(at: i32, w: i32, was: &[(i32, i32)], others: &[(i32, i32)], blocks: &
         }
     }
     line_up(&order, &items, &mut x, from, to);
-    close_up(&order, &items, &mut x, from, to, snap);
+    close_up(&order, &items, &mut x, from, to, pull);
     let slot = x[me];
     x.truncate(me);
     (slot, x)
@@ -12929,12 +12936,16 @@ mod tests {
         // Four in a row at the left end; the first one dragged.
         let was = [(0, 44)];
         let rest = [(44, 44), (88, 44), (132, 58)];
-        let at = |x| arrange(x, 44, &was, &rest, &icons, 1000, 10);
+        let at = |x| arrange(x, 44, &was, &rest, &icons, 1000, 10, None);
         assert_eq!(at(0), (0, vec![44, 88, 132]));
         // Half a place on: they swap, the row stays where it was without a hole.
         assert_eq!(at(21), (0, vec![44, 88, 132]));
         assert_eq!(at(30), (44, vec![0, 88, 132]));
         assert_eq!(at(150), (146, vec![0, 44, 88]));
+        // Near the middle of two places it keeps the one it has.
+        let held = |x, now| arrange(x, 44, &was, &rest, &icons, 1000, 10, Some(now)).0;
+        assert_eq!((held(21, 0), held(24, 0), held(24, 44), held(21, 44)), (0, 0, 44, 44));
+        assert_eq!((held(30, 0), held(14, 44)), (44, 0));
         // Away from it: it stays where it is let go and the row closes.
         assert_eq!(at(250), (250, vec![0, 44, 88]));
         // Close to the icons: it joins them.
@@ -12944,12 +12955,12 @@ mod tests {
         assert_eq!(at(540), (600, vec![0, 44, 88]));
         // Into a row by the clock: it opens towards the free side.
         let clock = [(912, 44), (956, 44)];
-        assert_eq!(arrange(930, 44, &was, &clock, &icons, 1000, 10), (912, vec![868, 956]));
-        assert_eq!(arrange(990, 44, &was, &clock, &icons, 1000, 10), (956, vec![868, 912]));
+        assert_eq!(arrange(930, 44, &was, &clock, &icons, 1000, 10, None), (912, vec![868, 956]));
+        assert_eq!(arrange(990, 44, &was, &clock, &icons, 1000, 10, None), (956, vec![868, 912]));
         // Out of that row to the left: the rest stays at the clock.
-        assert_eq!(arrange(700, 44, &[(956, 44)], &[(868, 44), (912, 44)], &icons, 1000, 10), (700, vec![912, 956]));
+        assert_eq!(arrange(700, 44, &[(956, 44)], &[(868, 44), (912, 44)], &icons, 1000, 10, None), (700, vec![912, 956]));
         // No room anywhere: nothing moves.
-        assert_eq!(arrange(50, 80, &[(300, 80)], &[(0, 60)], &[(100, 990)], 1000, 10), (300, vec![0]));
+        assert_eq!(arrange(50, 80, &[(300, 80)], &[(0, 60)], &[(100, 990)], 1000, 10, None), (300, vec![0]));
     }
 
     /// Whatever is dragged wherever: no two overlap, none is on the icons, and placed again
@@ -12970,7 +12981,7 @@ mod tests {
             for step in 0..3000 {
                 let i = next(7) as usize;
                 let others: Vec<(i32, i32)> = w.iter().enumerate().filter(|o| o.0 != i).map(|o| *o.1).collect();
-                let (slot, rest) = arrange(next(end - w[i].1), w[i].1, &[w[i]], &others, &icons, end, snap);
+                let (slot, rest) = arrange(next(end - w[i].1), w[i].1, &[w[i]], &others, &icons, end, snap, None);
                 let mut rest = rest.into_iter();
                 let new: Vec<(i32, i32)> = (0..7).map(|k| (if k == i { slot } else { rest.next().unwrap() }, w[k].1)).collect();
                 let mut sorted = new.clone();
@@ -12984,6 +12995,31 @@ mod tests {
                 // (Rounded to within `snap` of its neighbour a row may still close up.)
                 assert!(placed.iter().zip(&new).all(|(a, b)| (a - b.0).abs() <= snap + 2), "{s} {step}: {new:?} placed {placed:?}");
                 w = placed.into_iter().zip(&new).map(|(x, n)| (x, n.1)).collect();
+            }
+        }
+    }
+
+    /// A hand trembling by 2 px, wherever it is, does not send the others to and fro.
+    #[test]
+    fn a_trembling_hand_does_not_shake_the_others() {
+        use super::arrange;
+        let icons = [(500, 1100)];
+        for row in [&[0, 44, 88, 132][..], &[200, 244, 288, 332], &[1410, 1454, 1498, 1542], &[0, 44, 1460, 1556], &[1150, 1194, 1300, 1344]] {
+            let w = |i: usize| if i == 1 { 58 } else { 44 };
+            let mut at = row[0];
+            let row: Vec<(i32, i32)> = (0..4).map(|i| (if i == 0 || row[i] - row[i - 1] > 44 { at = row[i]; at } else { at += w(i - 1); at }, w(i))).collect();
+            for i in 0..4 {
+                let others: Vec<(i32, i32)> = (0..4).filter(|&k| k != i).map(|k| row[k]).collect();
+                for x in 0..1600 - w(i) - 2 {
+                    let mut now = None;
+                    let mut seen: Vec<(bool, Vec<i32>)> = Vec::new();
+                    for k in 0..8 {
+                        let (slot, rest) = arrange(x + k % 2 * 2, w(i), &[row[i]], &others, &icons, 1600, 10, now);
+                        now = Some(slot);
+                        seen.push((k % 2 == 0, rest));
+                    }
+                    assert!(seen[2..].windows(2).all(|p| p[0].1 == p[1].1), "{row:?} {i} at {x}: {:?}", &seen[2..4]);
+                }
             }
         }
     }
