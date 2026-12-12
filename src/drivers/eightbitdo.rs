@@ -17,6 +17,14 @@
 //!
 //!   request  81 85 C0 00 ...
 //!   reply    02 05|04 .. .. C0 .. 2E (payload length) .. [21] = level %
+//!
+//! Ultimate 2C on its dongle (2DC8:310A): stock firmware reports no level, a community-patched pad and
+//! dongle do (github.com/GalaxyXYZ888/8bitdo-ultimate-2c-battery). Only a dongle whose flash holds
+//! the patch (8 bytes at 0x8368, read first) is sent the level query:
+//!
+//!   probe    81 05 05 00 00 00 08 00 .. [14..18] = 68 83 00 00, answered with the bytes at [18..26]
+//!   request  81 05 B0 00 ...
+//!   reply    02 05 00 00 B0 00 ... [18] = level % (0 = the pad has not reported yet)
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 use crate::util::{Deadline, hex4};
@@ -157,17 +165,41 @@ fn poll_3106(ctx: &mut PollContext) {
     ctx.add(s, VID, ULTIMATE_WIRED);
 }
 
-/// The Ultimate 2C's X-input dongle (310A): the Ultimate 2's read on its vendor channel, which the
-/// original C++ BatteryHub asks every 8BitDo pad that has one. Nobody has confirmed it on a 2C, so
-/// the pad is listed only when the dongle answers.
+/// The Ultimate 2C's X-input dongle: the patch's query if it is there, else the Ultimate 2's read
+/// (confirmed by nobody on a 2C). Listed only when the dongle answers.
 const ULTIMATE_2C: u16 = 0x310A;
+const REQUEST_2C_RELAY: [u8; 4] = [0x81, 0x05, 0xB0, 0x00];
+const ANSWER_2C_RELAY: [u8; 6] = [0x02, 0x05, 0x00, 0x00, 0xB0, 0x00];
+const REQUEST_2C_PROBE: [u8; 18] = [0x81, 0x05, 0x05, 0x00, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0x68, 0x83, 0, 0];
+const ANSWER_READ: [u8; 6] = [0x02, 0x05, 0x00, 0x00, 0x05, 0x00];
+/// The first bytes of the dongle patch's code; stock firmware has zeros there.
+const RELAY_SIGNATURE: [u8; 8] = [0x30, 0x65, 0x04, 0xEC, 0x23, 0x48, 0x81, 0xAB];
+
+/// The level in a patched dongle's reply (report id included).
+pub fn parse_2c_relay(r: &[u8]) -> Option<i32> {
+    (r.len() > 18 && r[..6] == ANSWER_2C_RELAY && (1..=100).contains(&r[18])).then(|| i32::from(r[18]))
+}
+
+/// Whether the probe found the patch; `None` if `r` is not the probe's reply.
+pub fn parse_relay_probe(r: &[u8]) -> Option<bool> {
+    (r.len() >= 26 && r[..6] == ANSWER_READ && r[6..8] == [8, 0] && r[14..18] == [0x68, 0x83, 0, 0]).then(|| r[18..26] == RELAY_SIGNATURE)
+}
 
 fn poll_2c_dongle(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, ULTIMATE_2C) {
         return;
     }
     let colls = ctx.find(VID, ULTIMATE_2C, |c| c.page() == 0xFF7A && c.usage() == 0x0001 && c.in_len() as usize == LEN && c.out_len() as usize == LEN);
-    let Some(percent) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&REQUEST, REPLY_MS, parse)) else { return };
+    let Some(percent) = colls.iter().find_map(|c| {
+        let d = HidDev::open(c)?;
+        if d.ask(&REQUEST_2C_PROBE, REPLY_MS, parse_relay_probe) == Some(true) {
+            d.ask(&REQUEST_2C_RELAY, REPLY_MS, parse_2c_relay)
+        } else {
+            d.ask(&REQUEST, REPLY_MS, parse)
+        }
+    }) else {
+        return;
+    };
     let s = DeviceStatus {
         key: "8bitdo:310a".into(),
         name: "8BitDo Ultimate 2C Wireless".into(),
@@ -237,6 +269,50 @@ mod tests {
         assert_eq!(parse_3c(&r), None);
         r[..3].copy_from_slice(&REQUEST_3C); // the request read back
         assert_eq!(parse_3c(&r), None);
+    }
+
+    #[test]
+    fn relay_dongle_reply() {
+        let mut r = [0u8; LEN];
+        r[..6].copy_from_slice(&ANSWER_2C_RELAY);
+        assert_eq!(parse_2c_relay(&r), None); // 0: the pad has not reported yet
+        r[18] = 72;
+        assert_eq!(parse_2c_relay(&r), Some(72));
+        r[18] = 101;
+        assert_eq!(parse_2c_relay(&r), None);
+        r[18] = 72;
+        r[4] = 0x05; // the flash-read answer (same prefix otherwise)
+        assert_eq!(parse_2c_relay(&r), None);
+        r[4] = 0xB0;
+        r[2] = 0x01; // status: error
+        assert_eq!(parse_2c_relay(&r), None);
+        assert_eq!(parse_2c_relay(&r[..18]), None);
+    }
+
+    #[test]
+    fn relay_probe_reply() {
+        let mut r = [0u8; LEN];
+        r[..6].copy_from_slice(&ANSWER_READ);
+        r[6] = 8;
+        r[14] = 0x68;
+        r[15] = 0x83;
+        r[18..26].copy_from_slice(&RELAY_SIGNATURE);
+        assert_eq!(parse_relay_probe(&r), Some(true));
+        r[18] = 0; // stock firmware: the gap is zeroed
+        assert_eq!(parse_relay_probe(&r), Some(false));
+        r[18..26].copy_from_slice(&RELAY_SIGNATURE);
+        r[15] = 0x84; // the reply of another address
+        assert_eq!(parse_relay_probe(&r), None);
+        r[15] = 0x83;
+        r[6] = 46; // another length
+        assert_eq!(parse_relay_probe(&r), None);
+        r[6] = 8;
+        r[4] = 0xB0; // the relay answer is not a read answer
+        assert_eq!(parse_relay_probe(&r), None);
+        assert_eq!(parse_relay_probe(&r[..25]), None);
+        // the request asks for 8 bytes at 0x8368
+        assert_eq!(REQUEST_2C_PROBE[6], 8);
+        assert_eq!(u32::from_le_bytes([REQUEST_2C_PROBE[14], REQUEST_2C_PROBE[15], REQUEST_2C_PROBE[16], REQUEST_2C_PROBE[17]]), 0x8368);
     }
 
     #[test]
