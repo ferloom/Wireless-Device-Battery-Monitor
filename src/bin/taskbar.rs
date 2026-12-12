@@ -888,7 +888,7 @@ struct App {
     /// (strip's screen x, tries) to have a segmented taskbar take the strip in (#850).
     segment_tries: (i32, u32),
     /// The notification area's left edge and when it was last there (`hold_tray_edge`).
-    tray_edge: Option<(i32, Instant)>,
+    tray_edge: RefCell<Option<(i32, Instant)>>,
     /// Keys of the devices with "Keep on the taskbar when disconnected".
     kept: HashSet<String>,
     /// Hours to keep the last known battery level of a sleeping/disconnected device (0 = driver default).
@@ -4392,6 +4392,16 @@ impl App {
         })
     }
 
+    /// The notification area's left edge to place every widget of `bar` by. Windows 10's taskbar:
+    /// following every reflow made the strip and the task buttons push each other back and forth
+    /// while a tray icon blinks (#1223).
+    fn held_tray_left(&self, bar: HWND, left: i32) -> i32 {
+        if bar != self.taskbar || self.strip_popup {
+            return left;
+        }
+        hold_tray_edge(&mut self.tray_edge.borrow_mut(), left, Instant::now())
+    }
+
     /// Taskbar rectangle (screen) and the screen x its widgets end at.
     fn bar_span(&self, bar: HWND) -> (RECT, i32) {
         let mut br = RECT::default();
@@ -4407,7 +4417,7 @@ impl App {
             };
             let mut tr = RECT::default();
             let _ = GetWindowRect(tray, &mut tr);
-            (br, tray_start(bar, tr.left))
+            (br, tray_start(bar, self.held_tray_left(bar, tr.left)))
         }
     }
 
@@ -5337,7 +5347,7 @@ impl App {
                     && tray_rect.bottom > br.top
             });
             let right = if has_tray {
-                tray_start(bar, tray_rect.left)
+                tray_start(bar, self.held_tray_left(bar, tray_rect.left))
             } else {
                 match FindWindowExW(Some(bar), None, w!("ClockButton"), None) {
                     Ok(clock) if !clock.0.is_null() && IsWindowVisible(clock).as_bool() => {
@@ -5679,11 +5689,7 @@ impl App {
             } else {
                 None
             };
-            // Windows 10's taskbar: following every reflow made the strip and the task buttons
-            // push each other back and forth while a tray icon blinks (#1223).
-            if !self.strip_popup {
-                tr.left = hold_tray_edge(&mut self.tray_edge, tr.left, Instant::now());
-            }
+            tr.left = self.held_tray_left(self.taskbar, tr.left);
             let right = tray_start(self.taskbar, tr.left);
             let Some(left) = dock.or_else(|| self.spot_left(self.strip, self.taskbar, bar, right, self.mv.size.cx, self.scale(), &lay)) else {
                 self.forget_room(self.taskbar);
@@ -7183,7 +7189,9 @@ impl App {
 
     /// Mouse at (x, y) on a strip: the device under it (along x, or along y on a vertical taskbar).
     fn hover(&mut self, on: HWND, x: i32, y: i32) {
-        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        // While a widget is dragged another one passing under the mouse makes Windows report that
+        // the mouse left: its card opened then and the drag lagged behind the mouse.
+        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.moving.is_some() {
             return;
         }
         let vertical = self.strip_vertical(on);
