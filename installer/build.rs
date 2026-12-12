@@ -22,5 +22,7 @@ fn main() {
     let actual = file_version::product_version(&p).unwrap_or_else(|| panic!("missing product version in {}", p.display()));
     assert_eq!(actual, expected, "payload version does not match VERSION for {}", p.display());
     let res = root.join("res");
-    resources::embed(&res, "BatteryHub Setup");
+    resources::embed(&res, "BatteryHub Setup", Some("BatteryHub-Taskbar-Setup.exe"));
+    // Release builds carry a valid PE checksum (the linker leaves it at 0 otherwise).
+    println!("cargo:rustc-link-arg-bins=/RELEASE");
 }

@@ -489,8 +489,25 @@ fn remove_dir_if_empty(log: &Log, p: &Path, removed: &mut Vec<String>) {
     }
 }
 
-/// Removes the Settings > Apps entry and the setup copy. When this setup *is* that copy (started
-/// from Settings), it cannot delete itself: a hidden command deletes it a few seconds after exit.
+/// Name of the setup copy in %TEMP% after it uninstalled itself (a fixed name: there is never more
+/// than one).
+const UNINSTALLED_COPY: &str = "BatteryHub-Setup-uninstalled.exe";
+
+/// Windows lets a running program be moved but not deleted, so the setup leaves the install folder
+/// for the temporary files, which Windows cleans up. The second folder is for a TEMP on another
+/// drive, where a running program cannot be moved to.
+fn move_to_temp(setup: &Path) -> std::io::Result<PathBuf> {
+    // Started from its own folder, this process would keep the folder from being removed.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
+    let to = std::env::temp_dir().join(UNINSTALLED_COPY);
+    std::fs::rename(setup, &to).map(|_| to).or_else(|_| {
+        let to = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Temp").join(UNINSTALLED_COPY);
+        std::fs::rename(setup, &to).map(|_| to)
+    })
+}
+
+/// Removes the Settings > Apps entry and the setup copy, also when this setup *is* that copy
+/// (started from Settings).
 fn unregister_app(ed: &Edition, log: &Log, dir: &Path, removed: &mut Vec<String>) {
     let key = apps_key(ed);
     if inst::open(HKCU, &key, false).is_some() && inst::delete_tree(HKCU, &key) {
@@ -503,17 +520,12 @@ fn unregister_app(ed: &Edition, log: &Log, dir: &Path, removed: &mut Vec<String>
     }
     let me = std::env::current_exe().ok();
     if me.as_deref().is_some_and(|m| same_file(m, &setup)) {
-        use std::os::windows::process::CommandExt;
-        let cmd =
-            format!("ping -n 6 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\" & rmdir \"{}\"", setup.display(), dir.display(), Edition::root_dir().display());
-        // CREATE_NO_WINDOW alone: with DETACHED_PROCESS it is ignored, and ping opened a window of
-        // its own.
-        match std::process::Command::new("cmd").arg("/c").raw_arg(&cmd).current_dir(std::env::temp_dir()).creation_flags(0x0800_0000).spawn() {
-            Ok(_) => {
-                log.ok(format!("{} will be deleted a few seconds after this window closes", setup.display()));
+        match move_to_temp(&setup) {
+            Ok(to) => {
+                log.ok(format!("Moved {} to {} (a running program cannot delete itself)", setup.display(), to.display()));
                 removed.push(format!("setup     {}", setup.display()));
             }
-            Err(e) => log.warn(format!("Could not schedule deleting {}: {e}", setup.display())),
+            Err(e) => log.warn(format!("Could not move {} out of the install folder: {e}", setup.display())),
         }
     } else {
         let _ = remove_file(log, &setup, removed, "setup    ");
@@ -768,6 +780,50 @@ mod tests {
         assert_eq!(program, b"new program");
         assert!(replaced);
         assert_eq!(registered.as_deref(), Some(inst::VERSION));
+    }
+
+    /// Uninstall from Settings > Apps: the running setup is the copy inside the install folder, and
+    /// its window may stay open for as long as the user likes.
+    #[test]
+    fn uninstalling_from_the_installed_copy_removes_the_folder_while_it_runs() {
+        const TEST: &str = "setup::tests::uninstalling_from_the_installed_copy_removes_the_folder_while_it_runs";
+        const ROLE: &str = "BATTERYHUB_SELF_UNINSTALL_TEST";
+        let ed = Edition {
+            name: "BatteryHub Self Uninstall Test",
+            short: "SelfUninstallTest",
+            exe: "self-uninstall-test-app.exe",
+            settings_key: r"Software\BatteryHubSelfUninstallTest",
+            window_class: "BatteryHub.SelfUninstallTest.Main",
+            run_value: None,
+            description: "self uninstall regression test",
+        };
+        if std::env::var_os(ROLE).is_some() {
+            let st = read_state(&ed);
+            assert!(same_file(&std::env::current_exe().unwrap(), &st.dir.join(SETUP_COPY)));
+            uninstall(&ed, &Log::new(TEST, None), &st, false, &|_, _| {}).unwrap();
+            assert!(!st.dir.exists());
+            return;
+        }
+        let temp = std::env::temp_dir().join(format!("BatteryHub-Self-Uninstall-{}", std::process::id()));
+        let dir = temp.join("installed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join(SETUP_COPY);
+        std::fs::copy(std::env::current_exe().unwrap(), &setup).unwrap();
+        std::fs::write(dir.join(ed.exe), b"program").unwrap();
+        inst::create(HKCU, ed.settings_key).unwrap().set_string("InstallLocation", dir.to_str().unwrap());
+        let status = std::process::Command::new(&setup)
+            .args(["--exact", TEST])
+            .env(ROLE, "1")
+            .env("TEMP", &temp)
+            .env("TMP", &temp)
+            .env("LOCALAPPDATA", &temp)
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        inst::delete_tree(HKCU, ed.settings_key);
+        let moved = temp.join(UNINSTALLED_COPY).exists();
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert!(status.success() && moved);
     }
 
     #[test]

@@ -59,6 +59,7 @@ Get **`BatteryHub-Taskbar-Setup-v2.9.exe`** from the [**latest release**](../../
 - Already installed? Use *Check for updates...* in the right-click menu, or run the new setup and click **Update**.
 - It does not interfere with the original C++ BatteryHub if you have that installed too.
 - Windows may show a SmartScreen warning because the file is not code-signed: *More info* → *Run anyway*.
+- **Smart App Control** (Windows 11) blocks unsigned programs it does not know yet and has no *Run anyway*. That is about the missing signature, not a virus found; BatteryHub cannot be installed there until the setup is signed or known to Microsoft.
 
 ## Support the project
 
@@ -253,7 +254,7 @@ Command line for scripts: `/install`, `/update`, `/uninstall`, `/S` (silent), `/
 
 | Where the files go | |
 |---|---|
-| Program | `%LOCALAPPDATA%\Programs\BatteryHub\Taskbar\batteryhub-taskbar.exe`, plus `BatteryHub-Setup.exe` (a copy of the setup that *Uninstall* in Settings runs) |
+| Program | `%LOCALAPPDATA%\Programs\BatteryHub\Taskbar\batteryhub-taskbar.exe`, plus `BatteryHub-Setup.exe` (a copy of the setup that *Uninstall* in Settings runs; a running program cannot delete itself, so uninstalling moves it to `%TEMP%\BatteryHub-Setup-uninstalled.exe`) |
 | Settings → Apps entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BatteryHub Taskbar` |
 | Shortcuts | Desktop and `Start Menu\Programs\BatteryHub\BatteryHub Taskbar.lnk` |
 | Settings | `HKCU\Software\BatteryHub\Taskbar`: `Thresholds` (per device), `RefreshMinutes`, `RefreshOnDeviceChange`, `SameNameJoinPrompt` (DWORD, 0 = no same-name offer, default on), `TaskbarOffset` (DWORD, gap from the clock in pixels), `TaskbarOffsetY` (DWORD, up / down shift in pixels, + = down), `WidgetMonitor` (`all`, `main` or a monitor id), `WidgetBackground`, `AutoCheckUpdates`, `SilentUpdates`, `NotificationIcons`, `ConnectionIcons` (DWORD), `History` (binary, last 24 hours of levels); per device also `IconFile` (path of a custom icon) and the `Merged` subkey (joined connections); `SameNameAsked` remembers pairs whose one-time join offer was already shown, each under its own subkey |

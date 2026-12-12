@@ -1,8 +1,9 @@
 // Shared by build.rs and installer/build.rs: writes a .rc file with the BatteryHub icon, the
 // application manifest and version information, and links it into every binary of the package.
 // Paths are made absolute here, so rc.exe finds the files from any directory.
+// `original_name` is the file name of a package with one program (None: the package has several).
 #[allow(dead_code)]
-pub fn embed(res_dir: &std::path::Path, description: &str) {
+pub fn embed(res_dir: &std::path::Path, description: &str, original_name: Option<&str>) {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ico = res_dir.join("batteryhub.ico");
     let manifest = res_dir.join("app.manifest");
@@ -17,6 +18,9 @@ pub fn embed(res_dir: &std::path::Path, description: &str) {
     nums.resize(4, "0".into());
     let comma = nums.join(",");
     let esc = |p: &std::path::Path| p.display().to_string().replace('\\', "\\\\");
+    let names = original_name
+        .map(|n| format!("\n      VALUE \"InternalName\", \"{}\"\n      VALUE \"OriginalFilename\", \"{n}\"", n.trim_end_matches(".exe")))
+        .unwrap_or_default();
     let rc = format!(
         r#"#pragma code_page(65001)
 1 ICON "{ico}"
@@ -33,7 +37,7 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "BatteryHub"
       VALUE "FileDescription", "{description}"
-      VALUE "FileVersion", "{version}"
+      VALUE "FileVersion", "{version}"{names}
       VALUE "ProductName", "BatteryHub"
       VALUE "ProductVersion", "{version}"
       VALUE "LegalCopyright", "GPL-3.0-or-later"
