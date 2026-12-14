@@ -62,12 +62,12 @@ const K673_ID: (u16, u16) = (0x3554, 0xFA09);
 /// Models the BY device-info reply names, on receivers that many keyboards share: ((VID, PID),
 /// the receiver's USB product name, the reply's six model bytes, the keyboard's name).
 const MODELS: [((u16, u16), &str, [u8; 6], &str); 5] = [
-    (K673_ID, "2.4G Wireless Receiver", K673_MODEL, "Redragon UCAL K673 PRO"),
     ((0x41E4, 0x2001), "MCHOSE 2.4G Wireless", [0x03, 0, 0, 0, 0x03, 0x35], "MCHOSE G75 PRO V2"), // #892
     ((0x3554, 0xFA09), "2.4G Wireless Receiver", [0x03, 0, 0, 0, 0x03, 0x1A], "Cyberlynx RX75 Pro"), // #891
     // MCHOSE model codes from M HUB's keyboardPwds table (command 0x05), as in the original C++.
     ((0x05AC, 0x024F), "2.4G Wireless Receiver", [0x03, 0, 0, 0, 0x00, 0x77], "MCHOSE K99"),
     ((0x05AC, 0x024F), "2.4G Wireless Receiver", [0x03, 0, 0, 0, 0x01, 0xDF], "MCHOSE K99 V2"),
+    (K673_ID, "2.4G Wireless Receiver", K673_MODEL, "Redragon UCAL K673 PRO"),
 ];
 const IDENTITY_RETRY: Duration = Duration::from_secs(5 * 60);
 const DEADLINE_MS: u64 = 4000;
