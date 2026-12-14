@@ -618,6 +618,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
+    drivers::weikav_nut108::poll(&mut ctx);
     drivers::atk_hub::poll(&mut ctx);
     drivers::gsky::poll(&mut ctx);
     drivers::semico::poll(&mut ctx);
@@ -883,6 +884,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
+    drivers::weikav_nut108::poll(&mut ctx);
     drivers::atk_hub::poll(&mut ctx);
     drivers::gsky::poll(&mut ctx);
     drivers::semico::poll(&mut ctx);

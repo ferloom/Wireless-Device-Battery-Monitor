@@ -314,6 +314,8 @@ If the slots are hidden, separated, or too narrow for the strip, BatteryHub uses
 
 ## Supported devices
 
+**WEIKAV NUT108 (`342D:E554`)** — battery level and charging through the 2.4 GHz receiver with [nut108-signalrgb](https://github.com/lie-jiu/nut108-signalrgb) firmware 69.1.0 or later. Stock firmware and wired battery readings are unsupported.
+
 | Family | Notes |
 |---|---|
 | Logitech | HID++ 1.0 / 2.0 over Unifying, Bolt, LIGHTSPEED, Bluetooth and USB, plus G headsets (voltage curves) |
