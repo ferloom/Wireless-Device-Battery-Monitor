@@ -6399,7 +6399,19 @@ impl App {
             name_text = format!("{}…", chars.iter().collect::<String>().trim_end());
             name = mask(&name_text, name_f, light);
         }
-        let w = (name.w + buds_w + 2 * pad + px(26.0)).clamp(px(300.0), px(400.0));
+        let dpi_row_w = d
+            .dpi
+            .as_ref()
+            .filter(|dpi| d.has_live_state() && !dpi.stages.is_empty())
+            .map(|dpi| {
+                let label_w = mask(&tr("DPI"), small_f, light).w;
+                let max_text_w = dpi.stages.iter().map(|(_, v)| mask(&v.to_string(), small_f, light).w).max().unwrap_or(0);
+                let chip_w = (max_text_w + px(10.0)).clamp(px(30.0), px(56.0));
+                let n = dpi.stages.len() as i32;
+                2 * pad + label_w + px(10.0) + n * chip_w + (n - 1) * px(4.0)
+            })
+            .unwrap_or(0);
+        let w = (name.w + buds_w + 2 * pad + px(26.0)).max(dpi_row_w).clamp(px(300.0), px(400.0));
         let chart_h = px(80.0);
         // Drawn on a tall canvas, then cut to the content's height plus the bottom margin.
         let tall = px(420.0);
@@ -7055,7 +7067,13 @@ impl App {
         let key = content.key.clone();
         let main = self.main;
         batteryhub::window_results::spawn(main, WM_DPI_DONE, move || {
-            let dpi = if vid == 0x046D { batteryhub::drivers::logitech::set_dpi(&key, value) } else { batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot) };
+            let dpi = if vid == 0x046D {
+                batteryhub::drivers::logitech::set_dpi(&key, value)
+            } else if batteryhub::drivers::mchose::supports_dpi(vid, pid) {
+                batteryhub::drivers::mchose::set_dpi_stage(vid, pid, slot)
+            } else {
+                batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot)
+            };
             batteryhub::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });
@@ -7097,6 +7115,8 @@ impl App {
             if self.card_anim.at.is_none() {
                 self.card_frame(1.0);
             }
+        } else {
+            self.refresh_open_card(false);
         }
     }
 
@@ -10022,7 +10042,7 @@ unsafe fn show_menu_once(
                 );
                 icons.set(appearance, ID_GREY_CARD as u32, false, ui::glyph::PICTURE);
                 let _ = AppendMenuW(appearance, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-                let _ = AppendMenuW(appearance, MF_STRING | check(batteryhub::drivers::razer::dpi_shown()), ID_MOUSE_DPI, &windows::core::HSTRING::from(tr("Mouse DPI on the hover card (Razer, Logitech)")));
+                let _ = AppendMenuW(appearance, MF_STRING | check(batteryhub::drivers::razer::dpi_shown()), ID_MOUSE_DPI, &windows::core::HSTRING::from(tr("Mouse DPI on the hover card (Razer, Logitech, MCHOSE)")));
                 icons.set(appearance, ID_MOUSE_DPI as u32, false, ui::glyph::TOUCH);
                 // What is shown about the icons, and the icon itself.
                 if let Ok(sub) = CreatePopupMenu() {

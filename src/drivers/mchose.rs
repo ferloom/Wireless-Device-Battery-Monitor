@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::device::{DeviceKind, DeviceStatus, DpiState, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{hex4, sleep_ms};
 
@@ -57,8 +57,227 @@ const AX5_NAME: &str = "ax5 promax";
 /// Feature reports, in the order they are tried.
 const REPORTS: [u8; 2] = [0x12, 0x11];
 const CMD_STATUS: u8 = 0x06;
+const CMD_CONFIG_READ: u8 = 0x67;
+const CMD_CONFIG_WRITE: u8 = 0x57;
+const CONFIG_LEN: usize = 63;
+const DPI_STAGES: usize = 6;
+pub const DPI_MIN: u16 = 50;
+pub const DPI_MAX: u16 = 42_000;
+const DPI_STEP: u16 = 50;
 const ATTEMPTS: usize = 5;
+const CONFIG_ATTEMPTS: usize = 6;
+const MIN_GAP: Duration = Duration::from_millis(30);
 const ASLEEP_QUERY_EVERY: Duration = Duration::from_secs(60);
+
+/// Serialises HID config/status transactions across background polling and interactive DPI writes.
+static IO_LOCK: Mutex<()> = Mutex::new(());
+
+/// The mouse stops answering if talked to too fast (mchose-linux PROTOCOL.md): keep a short floor
+/// between feature transactions.
+fn pace() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = *last {
+        let elapsed = at.elapsed();
+        if elapsed < MIN_GAP {
+            sleep_ms((MIN_GAP - elapsed).as_millis() as u64);
+        }
+    }
+    *last = Some(Instant::now());
+}
+
+/// Whether `vid:pid` belongs to the MCHOSE feature-report (`0x12` config block) family that
+/// supports on-board DPI stage reading and editing.
+pub fn supports_dpi(vid: u16, pid: u16) -> bool {
+    vid == VID || (vid == VID_REALTEK && REALTEK_PIDS.contains(&pid)) || A5_V2_ULTRA.contains(&(vid, pid))
+}
+
+/// Builds a `0x12` feature report for `cmd` and optional raw config `body`, with every payload byte
+/// inverted (`^ 0xFF`).
+pub fn config_request(cmd: u8, body: Option<&[u8]>, len: usize) -> Vec<u8> {
+    let mut r = vec![0xFF; len.max(2 + CONFIG_LEN)];
+    r[0] = 0x12;
+    r[1] = cmd ^ 0xFF;
+    if let Some(body) = body {
+        for (dst, &src) in r[2..].iter_mut().zip(body.iter()) {
+            *dst = src ^ 0xFF;
+        }
+    }
+    r
+}
+
+/// Decodes a `0x12 0x67` full-config feature reply into its 63-byte raw body.
+pub fn decode_config(r: &[u8]) -> Option<[u8; CONFIG_LEN]> {
+    if r.len() < 2 + CONFIG_LEN || r[0] != 0x12 || r[1] != CMD_CONFIG_READ ^ 0xFF {
+        return None;
+    }
+    let mut body = [0u8; CONFIG_LEN];
+    let mut any_non_zero = false;
+    for (dst, &src) in body.iter_mut().zip(&r[2..2 + CONFIG_LEN]) {
+        let v = src ^ 0xFF;
+        *dst = v;
+        any_non_zero |= v != 0;
+    }
+    any_non_zero.then_some(body)
+}
+
+/// Extracts the on-board DPI stages and active stage from a 63-byte `0x12 0x67` config block.
+/// Byte 1 low nibble = wired active stage, byte 2 low nibble = 2.4 GHz active stage,
+/// bytes 4..16 = 6 X-axis DPI stages (u16 LE), byte 16 = enabled stage count.
+pub fn parse_dpi(body: &[u8; CONFIG_LEN], cable: bool) -> Option<DpiState> {
+    let count = body[16] as usize;
+    if !(1..=DPI_STAGES).contains(&count) {
+        return None;
+    }
+    let active = ((if cable { body[1] } else { body[2] }) & 0x0F) as usize;
+    if active >= count {
+        return None;
+    }
+    let mut stages = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 4 + i * 2;
+        let v = u16::from_le_bytes([body[off], body[off + 1]]);
+        if !(DPI_MIN..=DPI_MAX).contains(&v) {
+            return None;
+        }
+        stages.push((i as u8, v));
+    }
+    Some(DpiState { active, stages })
+}
+
+/// Validates and snaps a requested DPI value to the nearest 50-DPI sensor step.
+pub fn snap_dpi(value: u16) -> Option<u16> {
+    if !(DPI_MIN..=DPI_MAX).contains(&value) {
+        return None;
+    }
+    let step = u32::from(DPI_STEP);
+    let snapped = ((u32::from(value) + step / 2) / step) * step;
+    Some((snapped as u16).clamp(DPI_MIN, DPI_MAX))
+}
+
+/// Whether `got` matches `wrote`, ignoring bytes owned by the mouse firmware:
+/// byte 3 (flips between 0x00 and 0x02 on stage change) and bit 0 of byte 17 (`sensor`).
+fn config_matches(wrote: &[u8; CONFIG_LEN], got: &[u8; CONFIG_LEN]) -> bool {
+    for i in 0..CONFIG_LEN {
+        if i == 3 {
+            continue;
+        }
+        if i == 17 {
+            if (wrote[i] & !0x01) != (got[i] & !0x01) {
+                return false;
+            }
+            continue;
+        }
+        if wrote[i] != got[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn set_config_stage(body: &mut [u8; CONFIG_LEN], slot: usize) -> bool {
+    let count = body[16] as usize;
+    if slot >= count || slot >= DPI_STAGES {
+        return false;
+    }
+    let s = (slot as u8) & 0x0F;
+    body[1] = (body[1] & 0xF0) | s;
+    body[2] = (body[2] & 0xF0) | s;
+    true
+}
+
+fn set_config_dpi(body: &mut [u8; CONFIG_LEN], slot: usize, value: u16) -> bool {
+    let count = body[16] as usize;
+    if slot >= count || slot >= DPI_STAGES {
+        return false;
+    }
+    let le = value.to_le_bytes();
+    let x_off = 4 + slot * 2;
+    let y_off = 51 + slot * 2;
+    body[x_off..x_off + 2].copy_from_slice(&le);
+    body[y_off..y_off + 2].copy_from_slice(&le);
+    true
+}
+
+fn read_config(d: &HidDev, len: usize) -> Option<[u8; CONFIG_LEN]> {
+    if len < 2 + CONFIG_LEN {
+        return None;
+    }
+    let req = config_request(CMD_CONFIG_READ, None, len);
+    for attempt in 0..CONFIG_ATTEMPTS {
+        if attempt > 0 {
+            sleep_ms(80 * attempt as u64);
+        }
+        pace();
+        if !d.set_feature(&req) {
+            return None;
+        }
+        sleep_ms(50);
+        pace();
+        if let Some(body) = d.get_feature(0x12).and_then(|r| decode_config(&r)) {
+            return Some(body);
+        }
+    }
+    None
+}
+
+fn write_config_and_confirm(d: &HidDev, len: usize, target: &[u8; CONFIG_LEN]) -> Option<[u8; CONFIG_LEN]> {
+    let req = config_request(CMD_CONFIG_WRITE, Some(target), len);
+    pace();
+    if !d.set_feature(&req) {
+        return None;
+    }
+    for attempt in 0..CONFIG_ATTEMPTS {
+        sleep_ms(100 * (attempt as u64 + 1));
+        if let Some(got) = read_config(d, len)
+            && config_matches(target, &got)
+        {
+            return Some(got);
+        }
+    }
+    None
+}
+
+fn open_dpi(vid: u16, pid: u16) -> Option<(HidDev, usize, [u8; CONFIG_LEN])> {
+    if !supports_dpi(vid, pid) {
+        return None;
+    }
+    for c in crate::device::colls_of(vid, pid) {
+        if c.page() != 0xFF01 || c.usage() != 0x0001 || c.feat_len() < (2 + CONFIG_LEN) as u16 {
+            continue;
+        }
+        let Some(d) = HidDev::open_feature_only(&c) else { continue };
+        let len = c.feat_len() as usize;
+        if let Some(body) = read_config(&d, len) {
+            return Some((d, len, body));
+        }
+    }
+    None
+}
+
+/// Switches the mouse's active DPI stage to `slot` (left-click on a hover-card chip).
+pub fn set_dpi_stage(vid: u16, pid: u16, slot: usize) -> Option<DpiState> {
+    let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (d, len, mut body) = open_dpi(vid, pid)?;
+    if !set_config_stage(&mut body, slot) {
+        return None;
+    }
+    let confirmed = write_config_and_confirm(&d, len, &body)?;
+    parse_dpi(&confirmed, false)
+}
+
+/// Changes the DPI of `slot` to `value` (snapped to the nearest 50 DPI step) and writes the config
+/// block back, keeping X and Y axes equal.
+pub fn set_dpi_value(vid: u16, pid: u16, slot: usize, value: u16) -> Option<DpiState> {
+    let value = snap_dpi(value)?;
+    let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (d, len, mut body) = open_dpi(vid, pid)?;
+    if !set_config_dpi(&mut body, slot, value) {
+        return None;
+    }
+    let confirmed = write_config_and_confirm(&d, len, &body)?;
+    parse_dpi(&confirmed, false)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
@@ -126,16 +345,26 @@ pub fn decode_fields(r: &[u8], fields: &[u16]) -> Option<Status> {
     Some(Status::Reading(p[9] as i32, charging, p[8] == 0 && charging))
 }
 
-fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
+fn query(c: &HidColl, fields: &[u16]) -> Option<(Status, Option<DpiState>)> {
+    let _guard = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = HidDev::open_feature_only(c)?;
     let len = c.feat_len() as usize;
     if (c.vid, c.pid) == A5_ULTRA {
         let parse = if product(c) == AX5_NAME { decode_ax5 } else { decode_a5_ultra };
-        return query_report(&d, 0x11, len, parse);
+        return query_report(&d, 0x11, len, parse).map(|s| (s, None));
     }
     // The first A5 Ultra shares 3837:100C with the V2 but answers as on 0BDA:4762 (#1135).
     let first_gen = (c.vid, c.pid) == (VID_REALTEK, 0x100C) && product(c) == A5_ULTRA_NAMES[0];
-    REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields).or_else(|| decode_a5_ultra(r).filter(|_| first_gen))))
+    let status = REPORTS.iter().find_map(|&report| {
+        query_report(&d, report, len, |r| decode_fields(r, fields).or_else(|| decode_a5_ultra(r).filter(|_| first_gen)))
+    })?;
+    let dpi = match status {
+        Status::Reading(_, _, cable) if supports_dpi(c.vid, c.pid) && crate::drivers::razer::dpi_shown() => {
+            read_config(&d, len).and_then(|body| parse_dpi(&body, cable))
+        }
+        _ => None,
+    };
+    Some((status, dpi))
 }
 
 fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Option<Status>) -> Option<Status> {
@@ -145,10 +374,12 @@ fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Opt
         if attempt > 0 {
             sleep_ms(100);
         }
+        pace();
         if !d.set_feature(&req) {
             break;
         }
         sleep_ms(120);
+        pace();
         match d.get_feature(report).and_then(|r| parse(&r)) {
             Some(s @ Status::Reading(..)) => return Some(s),
             Some(Status::Asleep) => best = Some(Status::Asleep),
@@ -187,7 +418,7 @@ pub fn poll(ctx: &mut PollContext) {
         if !due {
             continue; // asleep: the app keeps showing the last level
         }
-        let Some((c, status)) = colls.iter().find_map(|c| query(c, fields).map(|s| (c, s))) else { continue };
+        let Some((c, (status, dpi))) = colls.iter().find_map(|c| query(c, fields).map(|r| (c, r))) else { continue };
         {
             let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
             let m = g.get_or_insert_with(HashMap::new);
@@ -209,6 +440,7 @@ pub fn poll(ctx: &mut PollContext) {
             charging,
             hw: Some((vid, pid)),
             grace_sec: 1800,
+            dpi,
             ..Default::default()
         };
         ctx.add(s, vid, pid);
@@ -297,5 +529,62 @@ mod tests {
         assert_eq!(decode_ax5(&short(&[0, 0, 0, 0, 0, 0, 0, 0, 0x09, 101, 0])), None);
         assert_eq!(decode_ax5(&reply(&good)), None);
         assert!(known_on_shared_id("ax5 promax") && known_on_shared_id("a5 ultra") && known_on_shared_id("g3 mouse 8k") && !known_on_shared_id("other"));
+    }
+
+    #[test]
+    fn dpi_config_decode_edit_and_match() {
+        // Real MCHOSE A7 Pro (5253:1021, FW 5.4.7.4) 0x12 0x67 payload:
+        // 6 stages [400, 800, 1600, 3200, 6400, 26000], active stage 2 (1600 DPI).
+        let mut body = [0u8; CONFIG_LEN];
+        body[1] = 0x22;
+        body[2] = 0x22;
+        body[3] = 0x02;
+        let stages = [400u16, 800, 1600, 3200, 6400, 26000];
+        for (i, v) in stages.iter().enumerate() {
+            body[4 + i * 2..6 + i * 2].copy_from_slice(&v.to_le_bytes());
+            body[51 + i * 2..53 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
+        body[16] = 6;
+        body[17] = 0x9E;
+
+        let raw = config_request(CMD_CONFIG_READ, Some(&body), 65);
+        assert_eq!(decode_config(&raw), Some(body));
+        assert_eq!(decode_config(&config_request(CMD_CONFIG_READ, None, 65)), None);
+
+        let dpi = parse_dpi(&body, false).unwrap();
+        assert_eq!(dpi.active, 2);
+        assert_eq!(dpi.stages, vec![(0, 400), (1, 800), (2, 1600), (3, 3200), (4, 6400), (5, 26000)]);
+
+        let mut edited = body;
+        assert!(set_config_stage(&mut edited, 1));
+        assert_eq!(edited[1], 0x21);
+        assert_eq!(edited[2], 0x21);
+        assert!(set_config_dpi(&mut edited, 2, 1650));
+        assert_eq!(u16::from_le_bytes([edited[8], edited[9]]), 1650);
+        assert_eq!(u16::from_le_bytes([edited[55], edited[56]]), 1650);
+        assert!(!set_config_stage(&mut edited, 6));
+        assert!(!set_config_dpi(&mut edited, 6, 1600));
+
+        // Firmware-owned bytes (offset 3 and sensor bit 0) are tolerated on read-back confirmation.
+        let mut readback = edited;
+        readback[3] = 0x00;
+        readback[17] |= 0x01;
+        assert!(config_matches(&edited, &readback));
+        readback[8] ^= 1;
+        assert!(!config_matches(&edited, &readback));
+
+        assert_eq!(snap_dpi(49), None);
+        assert_eq!(snap_dpi(50), Some(50));
+        assert_eq!(snap_dpi(1624), Some(1600));
+        assert_eq!(snap_dpi(1625), Some(1650));
+        assert_eq!(snap_dpi(26000), Some(26000));
+        assert_eq!(snap_dpi(42000), Some(42000));
+        assert_eq!(snap_dpi(42001), None);
+
+        assert!(supports_dpi(0x5253, 0x1021));
+        assert!(supports_dpi(0x3837, 0x100C));
+        assert!(supports_dpi(0x41E4, 0x1102));
+        assert!(!supports_dpi(0x0BDA, 0x4762));
+        assert!(!supports_dpi(0x1532, 0x007B));
     }
 }

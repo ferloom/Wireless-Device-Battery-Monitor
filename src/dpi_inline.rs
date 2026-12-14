@@ -2,7 +2,7 @@
 //! whose "Modify DPI" menu item was chosen. It only looks like the chip turned into an input
 //! field: the chip itself is drawn pixels on a layered, never-activated popup and cannot own
 //! a native edit control, so this is a small topmost window over it. It takes the keyboard,
-//! Enter saves (Razer or Logitech write on a worker thread), Esc or losing focus cancels.
+//! Enter saves (Razer, Logitech or MCHOSE write on a worker thread), Esc or losing focus cancels.
 //!
 //! Runs inside the taskbar process: the window shares its message loop.
 use std::cell::RefCell;
@@ -191,7 +191,12 @@ impl Editor {
             self.bad();
             return false;
         };
-        if !(100..=20000).contains(&v) {
+        let (min_dpi, max_dpi) = if crate::drivers::mchose::supports_dpi(self.vid, self.pid) {
+            (crate::drivers::mchose::DPI_MIN, crate::drivers::mchose::DPI_MAX)
+        } else {
+            (100, 20000)
+        };
+        if !(min_dpi..=max_dpi).contains(&v) {
             self.bad();
             return false;
         }
@@ -201,7 +206,13 @@ impl Editor {
         }
         let (vid, pid, slot, key) = (self.vid, self.pid, self.slot, self.key.clone());
         crate::window_results::spawn(self.owner, self.msg, move || {
-            let dpi = if vid == 0x046D { crate::drivers::logitech::set_dpi(&key, v) } else { crate::drivers::razer::set_dpi_value(vid, pid, slot, v) };
+            let dpi = if vid == 0x046D {
+                crate::drivers::logitech::set_dpi(&key, v)
+            } else if crate::drivers::mchose::supports_dpi(vid, pid) {
+                crate::drivers::mchose::set_dpi_value(vid, pid, slot, v)
+            } else {
+                crate::drivers::razer::set_dpi_value(vid, pid, slot, v)
+            };
             crate::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });
