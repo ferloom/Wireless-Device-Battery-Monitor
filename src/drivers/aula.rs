@@ -513,6 +513,17 @@ mod tests {
     }
 
     #[test]
+    fn k673_literal_wire_frames() {
+        // Raw input reports from the owner's cable insertion/removal capture.
+        let charging = [0x13, 0x0A, 1, 0, 4, 5, 0x64, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x9C];
+        let unplugged = [0x13, 0x0A, 1, 0, 4, 5, 0x64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x8B];
+        assert_eq!(decode_k673(&charging), Some((100, true)));
+        assert_eq!(decode_k673(&unplugged), Some((100, false)));
+        // A syntactically valid zero level is not confused with an unrelated subtype.
+        assert_eq!(decode_k673(&k673_report(0, 1, 5)), Some((0, false)));
+    }
+
+    #[test]
     fn k673_invalid_reports() {
         assert_eq!(decode_k673(&k673_report(0, 0, 7)), None);
         assert_eq!(decode_k673(&k673_report(101, 1, 5)), None);
