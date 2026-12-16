@@ -125,7 +125,8 @@ fn decode_nova_pro_omni(pid: u16, r: &[u8]) -> DeviceStatus {
 
 /// Nova family: 00 B0 -> status block; layout depends on the model.
 fn nova_family(d: &HidDev, pid: u16) -> Option<DeviceStatus> {
-    let r = write_read(d, &[0x00, 0xB0], 1000).filter(|r| r.len() >= 7)?;
+    // GG reads the same collection, so its replies (e.g. firmware versions) arrive here too.
+    let r = query_echo(d, 0xB0, 7)?;
     Some(decode_nova(pid, &r))
 }
 
@@ -135,7 +136,7 @@ fn decode_nova(pid: u16, r: &[u8]) -> DeviceStatus {
     if [0x220E, 0x2212, 0x2216, 0x2236].contains(&pid) {
         s = headset(pid, "SteelSeries Arctis 7+");
         s.connected = r[1] != 0x01;
-        s.percent = map_to_100(r[2] as i32, 0, 4);
+        (s.percent, s.step) = quarters(r[2]);
         s.charging = r[3] == 0x01;
     } else if [0x2269, 0x226D, 0x2232, 0x2253].contains(&pid) {
         let nova5 = [0x2232, 0x2253].contains(&pid);
@@ -164,12 +165,17 @@ fn decode_nova(pid: u16, r: &[u8]) -> DeviceStatus {
         s = headset(pid, "SteelSeries Arctis Nova 7");
         s.connected = r[3] != 0x00;
         s.charging = r[3] == 0x01 || r[3] == 0x02;
-        s.percent = if discrete { map_to_100(r[2] as i32, 0, 4) } else { clamp100(r[2] as i32) };
+        (s.percent, s.step) = if discrete { quarters(r[2]) } else { (clamp100(r[2] as i32), 0) };
     }
     if !s.connected {
         s.percent = -1;
     }
     s
+}
+
+/// A 0..4 battery level as (percent, step); anything else is unknown.
+fn quarters(level: u8) -> (i32, i32) {
+    (if level <= 4 { i32::from(level) * 25 } else { -1 }, 25)
 }
 
 // ---- keyboards ---------------------------------------------------------------------------------
@@ -220,13 +226,17 @@ fn query_echo(d: &HidDev, cmd: u8, min_len: usize) -> Option<Vec<u8>> {
             continue;
         }
         let Some(r) = d.read(wait) else { continue };
-        if r.len() >= min_len && r[0] == cmd {
+        if echoes(&r, cmd, min_len) {
             return Some(r);
         }
         if r.len() >= 2 && r[0] == 0x40 && r[1] == 0xFF {
             return None;
         }
     }
+}
+
+fn echoes(r: &[u8], cmd: u8, min_len: usize) -> bool {
+    r.len() >= min_len && r[0] == cmd
 }
 
 struct AeroxModel {
@@ -444,6 +454,27 @@ mod tests {
         assert!(s.connected);
         assert_eq!(s.name, "SteelSeries Arctis GameBuds X");
         assert_eq!(s.percent, 12);
+    }
+
+    // 00 B0 and 00 10 (firmware version, asked by SteelSeries GG) replies from an Arctis 7+.
+    #[test]
+    fn arctis_7_plus_levels_and_power_states() {
+        let read = |conn, level, power| decode_nova(0x220E, &[0xB0, conn, level, power, 0x01, 0x64, 0x00]);
+        let s = read(0x03, 0x03, 0x01);
+        assert!(s.connected && s.charging);
+        assert_eq!((s.percent, s.step), (75, 25));
+        assert!(!read(0x03, 0x03, 0x03).charging); // on battery
+        assert!(!read(0x03, 0x03, 0x02).charging); // on power, not charging
+        assert_eq!(read(0x03, 0x05, 0x03).percent, -1);
+        let s = decode_nova(0x220E, &[0xB0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(!s.connected);
+    }
+
+    #[test]
+    fn a_reply_to_another_command_is_not_a_battery_reading() {
+        let version = [0x10, 0x30, 0x2E, 0x30, 0x31, 0x2E, 0x30, 0x31, 0x35];
+        assert!(!echoes(&version, 0xB0, 7));
+        assert!(echoes(&[0xB0, 0x03, 0x03, 0x03, 0x01, 0x64, 0x00], 0xB0, 7));
     }
 
     #[test]

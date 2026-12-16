@@ -919,7 +919,7 @@ impl Dash {
                 t.faint
             } else if charging {
                 t.blue
-            } else if percent <= threshold {
+            } else if percent <= d.warn_at(threshold) {
                 t.red
             } else {
                 t.green

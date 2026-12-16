@@ -59,7 +59,7 @@ pub fn set_threshold(settings_key: &str, device_key: &str, value: i32) -> bool {
 
 /// Low = discharging, a known level, at or below the device's warning level.
 pub fn is_low(s: &DeviceStatus, threshold: i32) -> bool {
-    !s.awaiting_report && !s.charging && !s.is_full() && s.connected && s.percent >= 0 && s.percent <= threshold
+    !s.awaiting_report && !s.charging && !s.is_full() && s.connected && s.percent >= 0 && s.percent <= s.warn_at(threshold)
 }
 
 /// "Colour by level": red at or below the device's warning level, yellow up to twice that, green
@@ -84,7 +84,7 @@ pub fn band_of(level: i32, threshold: i32) -> LevelBand {
 /// The band of a device's level, under the same conditions as `is_low` (on battery, connected,
 /// with a level); None otherwise.
 pub fn level_band(s: &DeviceStatus, threshold: i32) -> Option<LevelBand> {
-    (!s.charging && !s.is_full() && s.connected && s.percent >= 0).then(|| band_of(s.percent, threshold))
+    (!s.charging && !s.is_full() && s.connected && s.percent >= 0).then(|| band_of(s.percent, s.warn_at(threshold)))
 }
 
 /// Earbuds: the band of each bud (left, right), as `buds_low` judges each bud.
