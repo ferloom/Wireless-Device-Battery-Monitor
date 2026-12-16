@@ -128,7 +128,7 @@ impl Notifications {
         if !device.connected || device.asleep {
             return false;
         }
-        let threshold = prefs.notify_threshold as i32;
+        let threshold = device.warn_at(prefs.notify_threshold as i32);
         if device.charging || device.is_full() || device.percent >= (threshold + 5).min(100) {
             self.forget(&device.key);
             return false;
@@ -197,7 +197,7 @@ impl BedtimeAlerts {
             && device.connected
             && !device.charging
             && !device.is_full()
-            && (0..=below).contains(&device.percent)
+            && (0..=device.warn_at(below)).contains(&device.percent)
             && !self.0.contains(&device.key)
     }
 
@@ -231,7 +231,7 @@ impl VoiceAlerts {
             self.stages.insert(device.key.clone(), 2);
             return Some(10);
         }
-        if device.percent <= 20 && stage < 1 {
+        if device.percent <= device.warn_at(20) && stage < 1 {
             self.stages.insert(device.key.clone(), 1);
             return Some(20);
         }
@@ -735,6 +735,28 @@ mod tests {
         assert!(toasts.check(&device, prefs));
         device.percent = 3;
         assert!(!toasts.check(&device, prefs));
+    }
+
+    #[test]
+    fn a_device_with_quarter_levels_warns_at_25_and_again_when_empty() {
+        let prefs = Preferences::default(); // 5%
+        let mut toasts = Notifications::default();
+        let mut headset = DeviceStatus { key: "headset".into(), percent: 50, step: 25, ..Default::default() };
+        assert!(!toasts.check(&headset, prefs));
+        headset.percent = 25;
+        assert!(toasts.check(&headset, prefs));
+        assert!(!toasts.check(&headset, prefs));
+        headset.percent = 0;
+        assert!(toasts.check(&headset, prefs));
+        assert!(crate::settings::is_low(&headset, 15));
+        headset.percent = 25;
+        assert!(crate::settings::is_low(&headset, 15) && !crate::settings::is_low(&headset, 0));
+        assert_eq!(crate::settings::level_band(&headset, 15), Some(crate::settings::LevelBand::Low));
+
+        let mut voice = VoiceAlerts::default();
+        assert_eq!(voice.observe(&headset), Some(20));
+        headset.percent = 0;
+        assert_eq!(voice.observe(&headset), Some(10));
     }
 
     #[test]

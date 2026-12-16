@@ -183,6 +183,8 @@ pub struct DeviceStatus {
     pub buds: Option<Buds>,
     /// Set when the device only reports coarse levels ("Low", "Full", ...).
     pub level_text: String,
+    /// Distance in percent between the levels of a device that reports only a few; 0 = fine.
+    pub step: i32,
     /// Level of the spare battery in the device's charging dock; None = no dock, or it is empty.
     pub dock_percent: Option<i32>,
     pub charging: bool,
@@ -225,6 +227,7 @@ impl Default for DeviceStatus {
             detail: String::new(),
             buds: None,
             level_text: String::new(),
+            step: 0,
             dock_percent: None,
             charging: false,
             charging_estimated: false,
@@ -247,6 +250,12 @@ impl Default for DeviceStatus {
 pub const AWAITING_REPORT_LABEL: &str = n_("Battery reading not updated");
 
 impl DeviceStatus {
+    /// The warning level to use for this device. A device with coarse levels would skip a lower
+    /// one and only warn when empty, so it warns at its last step. 0 stays 0.
+    pub fn warn_at(&self, threshold: i32) -> i32 {
+        if threshold > 0 { threshold.max(self.step) } else { threshold }
+    }
+
     pub fn has_live_state(&self) -> bool {
         self.connected && !self.asleep && !self.awaiting_report
     }
