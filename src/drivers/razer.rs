@@ -3,6 +3,8 @@
 //!   [6] command class  [7] command id  [8..87] arguments  [88] crc (xor of 2..87)  [89] reserved
 //! Battery: class 07 id 80 -> args[1] = 0..255. Charging: class 07 id 84 -> args[1] = 1.
 //! Reference: OpenRazer.
+use std::sync::Mutex;
+
 use crate::device::{DeviceKind, DeviceStatus, DpiState, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{clamp100, guess_kind, hex4, sleep_ms};
@@ -210,7 +212,52 @@ pub fn set_dpi_value(vid: u16, pid: u16, slot: usize, value: u16) -> Option<DpiS
     dpi_read(&d, tid)
 }
 
+/// Last good reading of a Razer mouse, kept while its receiver stays plugged in.
+struct LastGood {
+    pid: u16,
+    path: String,
+    status: DeviceStatus,
+}
+
+static LAST_GOOD: Mutex<Vec<LastGood>> = Mutex::new(Vec::new());
+
+fn remember_last_good(last: &mut Vec<LastGood>, pid: u16, path: &str, status: &DeviceStatus) {
+    if status.kind != DeviceKind::Mouse || status.percent < 0 {
+        return;
+    }
+    if let Some(entry) = last.iter_mut().find(|entry| entry.pid == pid && entry.path.eq_ignore_ascii_case(path)) {
+        entry.status = status.clone();
+    } else {
+        last.retain(|entry| entry.pid != pid);
+        last.push(LastGood { pid, path: path.to_string(), status: status.clone() });
+    }
+}
+
+fn forget_absent_receivers(last: &mut Vec<LastGood>, present_paths: &[String]) {
+    last.retain(|entry| present_paths.iter().any(|path| path.eq_ignore_ascii_case(&entry.path)));
+}
+
+/// Receiver timeouts (status 0x04) cannot tell a sleeping mouse from a switched-off one. A mouse
+/// already seen live on this receiver stays visible, dimmed and asleep, with its last level.
+fn asleep_reading(last: &[LastGood], pid: u16, path: &str) -> Option<DeviceStatus> {
+    let entry = last.iter().find(|entry| entry.pid == pid && entry.path.eq_ignore_ascii_case(path))?;
+    if entry.status.percent < 0 {
+        return None;
+    }
+    let mut s = entry.status.clone();
+    s.asleep = true;
+    s.connected = true;
+    s.charging = false;
+    s.charging_estimated = false;
+    s.full = false;
+    s.awaiting_report = false;
+    s.dpi = None;
+    Some(s)
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    let present_paths = hid::interface_paths();
+    forget_absent_receivers(&mut LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()), &present_paths);
     let first = ctx.out.len();
     for (vid, pid) in ctx.products(0x1532) {
         for c in ctx.find(vid, pid, |c| c.feat_len() == 91) {
@@ -239,10 +286,23 @@ pub fn poll(ctx: &mut PollContext) {
                 name,
                 via: "Razer receiver".into(),
                 grace_sec: 120,
+                hw: Some((vid, pid)),
                 ..Default::default()
             };
             if res == Rz::Offline {
-                s.connected = false;
+                if s.kind == DeviceKind::Mouse {
+                    let last = LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(mut sleeping) = asleep_reading(&last, pid, &c.path) {
+                        sleeping.name = s.name;
+                        sleeping.kind = s.kind;
+                        sleeping.hw = s.hw;
+                        s = sleeping;
+                    } else {
+                        s.connected = false;
+                    }
+                } else {
+                    s.connected = false;
+                }
             } else {
                 s.percent = clamp100((args[1] as i32 * 100 + 127) / 255);
                 let (r, ch) = command(&d, tid, 0x07, 0x84, 0x02);
@@ -251,18 +311,24 @@ pub fn poll(ctx: &mut PollContext) {
                 }
                 // Mice keep their DPI stages on board; keyboards and headsets do not answer.
                 s.dpi = dpi_shown().then(|| dpi_read(&d, tid)).flatten();
+                remember_last_good(&mut LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()), pid, &c.path, &s);
             }
             // Cable + receiver can report the same device; keep a live reading over an offline one.
             if let Some(e) = ctx.out[first..].iter_mut().find(|o| o.name == s.name) {
-                if !e.connected && s.connected {
+                if s.connected && s.percent >= 0 && (e.percent < 0 || (e.asleep && !s.asleep)) {
                     e.connected = true;
                     e.percent = s.percent;
+                    e.asleep = s.asleep;
+                    e.measured_at = s.measured_at;
+                    e.charging = s.charging;
+                    e.full = s.full;
                     e.stamp_measurement();
+                } else {
+                    e.charging |= s.charging;
                 }
-                e.charging |= s.charging;
                 ctx.claim(vid, pid);
             } else {
-                ctx.add(DeviceStatus { hw: Some((vid, pid)), ..s }, vid, pid);
+                ctx.add(s, vid, pid);
             }
             break;
         }
@@ -271,7 +337,7 @@ pub fn poll(ctx: &mut PollContext) {
 
 #[cfg(test)]
 mod tests {
-    use super::kind;
+    use super::*;
     use crate::device::DeviceKind;
     use crate::hid::HidColl;
 
@@ -286,5 +352,39 @@ mod tests {
         // An id outside the table keeps the old order: the mouse collection decides.
         let mouse = HidColl { vid: 0x1532, pid: 0x00A4, usage_page: 0x01, usage_id: 0x02, ..Default::default() };
         assert_eq!(kind(&[mouse], 0x1532, 0x00A4, "Razer Mouse Dock Pro"), DeviceKind::Mouse);
+    }
+
+    #[test]
+    fn sleeping_mouse_keeps_last_reading_while_receiver_is_present() {
+        let path = r"\\?\hid#vid_1532&pid_009c&mi_00#7&b7708da&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let live = DeviceStatus {
+            key: "razer:009C".into(),
+            name: "Razer DeathAdder V2 X HyperSpeed".into(),
+            via: "Razer receiver".into(),
+            kind: DeviceKind::Mouse,
+            percent: 78,
+            measured_at: Some(1_797_514_323),
+            hw: Some((0x1532, 0x009C)),
+            dpi: Some(DpiState::default()),
+            ..Default::default()
+        };
+        let mut last = Vec::new();
+        remember_last_good(&mut last, 0x009C, path, &live);
+        let asleep = asleep_reading(&last, 0x009C, path).expect("previously seen mouse sleeps");
+        assert!(asleep.connected && asleep.asleep && !asleep.charging && !asleep.full);
+        assert_eq!(asleep.percent, 78);
+        assert_eq!(asleep.measured_at, Some(1_797_514_323));
+        assert!(asleep.dpi.is_none());
+        // Another receiver path has no last reading; a removed receiver is forgotten.
+        assert!(asleep_reading(&last, 0x009C, "other").is_none());
+        forget_absent_receivers(&mut last, &["other".into()]);
+        assert!(last.is_empty());
+        // A failed reading (percent -1) is never remembered.
+        remember_last_good(&mut last, 0x009C, path, &DeviceStatus { kind: DeviceKind::Mouse, ..Default::default() });
+        assert!(last.is_empty());
+        // Keyboards keep reporting disconnected on timeout as before.
+        let keyboard = DeviceStatus { kind: DeviceKind::Keyboard, percent: 50, ..Default::default() };
+        remember_last_good(&mut last, 0x0290, path, &keyboard);
+        assert!(last.is_empty());
     }
 }
