@@ -273,7 +273,46 @@ fn slow_read(c: &HidColl) -> Option<(i32, bool)> {
     None
 }
 
+/// IQUNIX F97 and the other keyboards on the "IQUNIX Receiver" 2.4 GHz receiver (320F:5048, #1318):
+/// the same Evision report 04 / command 1A request, but this firmware never echoes the sequence
+/// (bytes 1-2 are always 00 00) and never reports a charging state (byte 9 stays 1; ATK HUB's own
+/// parser treats only 2 as charging). Byte 8 is the percent, byte 7 the reply status (0x01).
+const IQUNIX: (u16, u16) = (0x320F, 0x5048);
+
+fn parse_iqunix(r: &[u8]) -> Option<Option<i32>> {
+    if r.len() < 10 || r[0] != REPORT || r[1] != 0 || r[2] != 0 || r[3] != CMD_BATTERY || r[4] != 0 || r[5] != 0 || r[6] != 0 || r[7] != 0x01 {
+        return None;
+    }
+    Some((r[8] <= 100).then_some(r[8] as i32))
+}
+
+fn poll_iqunix(ctx: &mut PollContext) {
+    let (vid, pid) = IQUNIX;
+    if ctx.is_claimed(vid, pid) {
+        return;
+    }
+    let colls = ctx.find(vid, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() == 64 && c.in_len() == 64);
+    let found = colls.iter().find_map(|c| {
+        let ask = request(0, false);
+        HidDev::open(c)?.ask(&ask, 1000, parse_iqunix).flatten()
+    });
+    let Some(percent) = found else { return };
+    let s = DeviceStatus {
+        key: "iqunix:320f:5048".into(),
+        name: "IQUNIX F97".into(),
+        kind: DeviceKind::Keyboard,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((vid, pid)),
+        grace_sec: 1800,
+        percent,
+        charging: false,
+        ..Default::default()
+    };
+    ctx.add(s, vid, pid);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_iqunix(ctx);
     poll_celeris(ctx);
     poll_others(ctx);
     for pid in [CABLE, RECEIVER] {
@@ -351,6 +390,28 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iqunix_reply() {
+        // 58 % on battery, the reply to 04 00 00 1A (320F:5048, #1318): the sequence is not echoed.
+        let mut r = [0u8; 64];
+        r[..10].copy_from_slice(&[0x04, 0x00, 0x00, 0x1A, 0x00, 0, 0, 0x01, 0x3A, 0x01]);
+        assert_eq!(parse_iqunix(&r), Some(Some(58)));
+        r[8] = 101;
+        assert_eq!(parse_iqunix(&r), Some(None));
+        let mut wrong = r;
+        wrong[8] = 58;
+        wrong[3] = 0x1B;
+        assert_eq!(parse_iqunix(&wrong), None);
+        let mut echoed = r;
+        echoed[8] = 58;
+        echoed[1] = 1;
+        assert_eq!(parse_iqunix(&echoed), None);
+        let mut no_status = r;
+        no_status[8] = 58;
+        no_status[7] = 0;
+        assert_eq!(parse_iqunix(&no_status), None);
+    }
 
     #[test]
     fn g3m_pro_frames() {
