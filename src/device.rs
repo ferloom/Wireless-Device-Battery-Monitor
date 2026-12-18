@@ -144,7 +144,8 @@ pub struct HidReceiver {
 }
 
 /// The DPI chips of a mouse: Razer's on-board stages (five); for Logitech a few preset values and the
-/// one in use (token 0). Razer's stages: and which one is in use. The stage's
+/// one in use (token 0); for the ATK X1 Ultimate 2.0 its on-board stages (token 0). Razer's stages:
+/// and which one is in use. The stage's
 /// token is what the mouse identifies the stage by, so a stage can be switched by writing the
 /// table back with another token active.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -208,7 +209,7 @@ pub struct DeviceStatus {
     pub receiver: Option<HidReceiver>,
     /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
     pub xinput_product: Option<(u16, u16)>,
-    /// DPI stages read from the device (Razer mice), when it reports them.
+    /// DPI stages read from the device (Razer, Logitech, ATK X1 Ultimate 2.0), when it reports them.
     pub dpi: Option<DpiState>,
 }
 

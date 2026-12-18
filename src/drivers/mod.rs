@@ -20,6 +20,7 @@ pub mod atk_hub;
 pub mod atk_mercury;
 pub mod atk_n9v2;
 pub mod atk_serial;
+pub mod atk_x1_ultimate;
 pub mod atk_zero;
 pub mod aula_x5;
 pub mod barracuda_pro;
