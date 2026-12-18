@@ -191,7 +191,12 @@ impl Editor {
             self.bad();
             return false;
         };
-        if !(100..=20000).contains(&v) {
+        let max = if crate::drivers::atk_x1_ultimate::has_dpi(self.vid, self.pid) {
+            crate::drivers::atk_x1_ultimate::MAX_DPI
+        } else {
+            20000
+        };
+        if !(100..=max).contains(&v) {
             self.bad();
             return false;
         }
@@ -201,7 +206,13 @@ impl Editor {
         }
         let (vid, pid, slot, key) = (self.vid, self.pid, self.slot, self.key.clone());
         crate::window_results::spawn(self.owner, self.msg, move || {
-            let dpi = if vid == 0x046D { crate::drivers::logitech::set_dpi(&key, v) } else { crate::drivers::razer::set_dpi_value(vid, pid, slot, v) };
+            let dpi = if vid == 0x046D {
+                crate::drivers::logitech::set_dpi(&key, v)
+            } else if crate::drivers::atk_x1_ultimate::has_dpi(vid, pid) {
+                crate::drivers::atk_x1_ultimate::set_dpi_value(vid, pid, slot, v)
+            } else {
+                crate::drivers::razer::set_dpi_value(vid, pid, slot, v)
+            };
             crate::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });

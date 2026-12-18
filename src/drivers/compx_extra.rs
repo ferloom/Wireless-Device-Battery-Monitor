@@ -33,14 +33,16 @@
 //!   cmd 03   reply [6] = 1 when the mouse is linked to the receiver, 0 when it is not
 //!   cmd 04   reply [6] = level 0..100, [7] = 1 on USB power (charging), [8..9] = mV (big endian)
 //!
-//! Only these two commands are sent (read-only; no pairing, DPI or firmware command). Our own request
-//! read back is not a reply. A receiver whose mouse is off, asleep or out of range is shown as
-//! disconnected.
+//! cmd 03 and 04 are all that is sent here. The DPI stages of the 8K dongle-L's mouse (ATK X1
+//! Ultimate 2.0, cid/mid 1,10) are read on the same frame when *Mouse DPI on the hover card* is
+//! on; see atk_x1_ultimate.rs. A mouse that is off, asleep or out of range answers neither and is
+//! shown as disconnected.
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::device::{DeviceKind, DeviceStatus, DpiState, PollContext};
+use crate::drivers::atk_x1_ultimate;
 use crate::drivers::compx::{CMD_POWER, CMD_STATUS, parse_power, parse_status, request};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
@@ -167,7 +169,7 @@ fn parse_atk_111a_power(r: &[u8]) -> Option<(i32, bool, i32)> {
     parse_power(checked_atk_111a_reply(r, 2)?)
 }
 
-fn read(c: &HidColl) -> Option<Reading> {
+fn read(c: &HidColl) -> Option<(Reading, Option<DpiState>)> {
     let d = HidDev::open(c)?;
     let atk_111a = (c.vid, c.pid) == ATK_111A;
     if atk_111a && !d.supports_io_report(0x08) {
@@ -175,9 +177,16 @@ fn read(c: &HidColl) -> Option<Reading> {
     }
     let linked = query(&d, CMD_STATUS, if atk_111a { parse_atk_111a_status } else { parse_status });
     if linked == Some(false) {
-        return Some(Reading::Away);
+        return Some((Reading::Away, None));
     }
-    combine(linked, query(&d, CMD_POWER, if atk_111a { parse_atk_111a_power } else { parse_power }))
+    let power = query(&d, CMD_POWER, if atk_111a { parse_atk_111a_power } else { parse_power });
+    // The DPI stages are only asked for when the battery came back and the DPI chips are on.
+    let dpi = if power.is_some() && atk_x1_ultimate::has_dpi(c.vid, c.pid) && crate::drivers::razer::dpi_shown() {
+        atk_x1_ultimate::read_dpi(&d)
+    } else {
+        None
+    };
+    combine(linked, power).map(|r| (r, dpi))
 }
 
 /// Recognises whether a receiver's product string names IO Aurora or Dark Project Novus SE.
@@ -238,15 +247,15 @@ pub fn poll(ctx: &mut PollContext) {
             ..Default::default()
         };
         match reading {
-            Some(Reading::Power(level, on_power, mv)) => {
+            Some((Reading::Power(level, on_power, mv), dpi)) => {
                 let charging = on_power || p.cable;
                 // Receiver and cable both present (charging): one entry.
                 if let Some(o) = ctx.out.iter_mut().find(|o| o.key == key) {
-                    *o = DeviceStatus { percent: level, charging, millivolts: mv, hw: o.hw, via: o.via.clone(), ..base };
+                    *o = DeviceStatus { percent: level, charging, millivolts: mv, hw: o.hw, via: o.via.clone(), dpi, ..base };
                     o.stamp_measurement();
                     ctx.claim(vid, pid);
                 } else {
-                    ctx.add(DeviceStatus { percent: level, charging, millivolts: mv, ..base }, vid, pid);
+                    ctx.add(DeviceStatus { percent: level, charging, millivolts: mv, dpi, ..base }, vid, pid);
                 }
             }
             _ if only_when_answering => {}

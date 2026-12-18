@@ -7084,7 +7084,13 @@ impl App {
         let key = content.key.clone();
         let main = self.main;
         batteryhub::window_results::spawn(main, WM_DPI_DONE, move || {
-            let dpi = if vid == 0x046D { batteryhub::drivers::logitech::set_dpi(&key, value) } else { batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot) };
+            let dpi = if vid == 0x046D {
+                batteryhub::drivers::logitech::set_dpi(&key, value)
+            } else if batteryhub::drivers::atk_x1_ultimate::has_dpi(vid, pid) {
+                batteryhub::drivers::atk_x1_ultimate::set_dpi_stage(vid, pid, slot)
+            } else {
+                batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot)
+            };
             batteryhub::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             (key, dpi)
         });
