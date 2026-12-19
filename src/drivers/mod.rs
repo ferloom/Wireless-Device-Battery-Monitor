@@ -25,6 +25,7 @@ pub mod aula_x5;
 pub mod barracuda_pro;
 pub mod attackshark;
 pub mod audeze;
+pub mod ausdom;
 pub mod aula;
 pub mod aula_hero;
 pub mod aula_hub;
