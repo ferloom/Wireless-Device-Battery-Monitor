@@ -667,6 +667,8 @@ struct App {
     charge_anim: bool,
     /// "Grey hover card" (#850).
     grey_card: bool,
+    /// Last readable background for each taskbar and theme, across transient capture failures.
+    card_tones: HashMap<(isize, bool), COLORREF>,
     charge_t0: ChargeClock,
     /// "Colour by level": levels and ring arcs green / yellow / red (settings::LevelBand).
     level_colors: bool,
@@ -4812,6 +4814,9 @@ impl App {
                     dbg_log("no TrayNotifyWnd");
                     return false;
                 }
+                if self.taskbar != taskbar {
+                    self.card_tones.clear();
+                }
                 self.taskbar = taskbar;
             }
             let mut bar = RECT::default();
@@ -6085,8 +6090,17 @@ impl App {
 
     /// Card colours: background, border. The background is the colour of `bar` as it is on screen
     /// (accent colour, transparency), when that suits the theme (#806).
-    fn card_colors(&self, bar: HWND) -> (COLORREF, COLORREF) {
-        match (!self.grey_card).then(|| taskbar_tone(&bar_pixels(bar), self.light)).flatten() {
+    fn card_colors(&mut self, bar: HWND, pixels: &[u32]) -> (COLORREF, COLORREF) {
+        let key = (bar.0 as isize, self.light);
+        let tone = if self.grey_card {
+            None
+        } else if let Some(bg) = taskbar_tone(pixels, self.light) {
+            self.card_tones.insert(key, bg);
+            Some(bg)
+        } else {
+            self.card_tones.get(&key).copied()
+        };
+        match tone {
             Some(bg) => (bg, mix_color(bg, if self.light { rgb(0, 0, 0) } else { rgb(255, 255, 255) }, 0.14)),
             None if self.light => (rgb(249, 249, 249), rgb(214, 214, 214)),
             None => (rgb(44, 44, 44), rgb(70, 70, 70)),
@@ -6757,7 +6771,10 @@ impl App {
         if self.card.0.is_null() {
             return;
         }
-        self.card_scrim = self.card_colors(self.bar_of(strip)).0;
+        let bar = self.bar_of(strip);
+        let pixels = if self.grey_card { Vec::new() } else { bar_pixels(bar) };
+        let (bg, border) = self.card_colors(bar, &pixels);
+        self.card_scrim = bg;
         let (content, next) = self.card_content(&d);
         let (w, h) = (content.w, content.h);
         unsafe {
@@ -6808,7 +6825,6 @@ impl App {
             let crossing = prev.is_some();
             let prev_y = if old.drawn.1 > 0 { old.drawn_y } else { old.y };
             let prev_h = if old.drawn_h > 0 { old.drawn_h } else { old.content.as_ref().map_or(h, |c| c.h) };
-            let (bg, border) = self.card_colors(self.bar_of(strip));
             let radius = (8.0 * self.scale()).round() as i32;
             let scale = self.scale();
             self.card_anim =
@@ -11274,10 +11290,17 @@ fn taskbar_tone(px: &[u32], light: bool) -> Option<COLORREF> {
         v[v.len() / 2]
     };
     let (r, g, b) = (median(16), median(8), median(0));
-    let luma = (299 * r as u32 + 587 * g as u32 + 114 * b as u32) / 1000;
-    let readable = if light { luma >= 160 } else { luma <= 110 };
     // Pure black is what a failed or covered read gives.
-    (readable && (r, g, b) != (0, 0, 0)).then(|| rgb(r, g, b))
+    let luma = 299 * r as u32 + 587 * g as u32 + 114 * b as u32;
+    if luma == 0 || (light && luma < 160_000) {
+        return None;
+    }
+    // Scale all channels together to keep the hue under white text.
+    if !light && luma / 1000 > 110 {
+        let dim = |c: u8| (c as u32 * 110_000 / luma) as u8;
+        return Some(rgb(dim(r), dim(g), dim(b)));
+    }
+    Some(rgb(r, g, b))
 }
 
 /// Progress of a glide that started at `t0`, eased out (0 to 1).
@@ -13809,6 +13832,31 @@ mod tests {
         assert_eq!(taskbar_tone(&px, true), None);
         assert_eq!(taskbar_tone(&[0; 4], false), None);
         assert_eq!(taskbar_tone(&[], true), None);
+    }
+
+    #[test]
+    fn card_tone_dims_bright_samples_and_recovers_per_taskbar() {
+        let mut app = App::default();
+        let bar = HWND(1usize as _);
+        let other = HWND(2usize as _);
+        let grey = rgb(44, 44, 44);
+        let purple = rgb(97, 74, 202);
+        assert_eq!(app.card_colors(bar, &[]).0, grey);
+        assert_eq!(app.card_colors(bar, &[0x614aca]).0, purple);
+        assert_eq!(app.card_colors(bar, &[0]).0, purple);
+        assert_eq!(app.card_colors(other, &[]).0, grey);
+        assert_eq!(app.card_colors(other, &[0xffffff]).0, rgb(110, 110, 110));
+        assert_eq!(app.card_colors(bar, &[]).0, purple);
+        let dimmed = app.card_colors(bar, &[0xc896fa]).0;
+        let (r, g, b) = split(dimmed);
+        assert!(b > r && r > g && b < 250);
+        assert!((109_000..=110_000).contains(&(299 * r as u32 + 587 * g as u32 + 114 * b as u32)));
+        assert_eq!(app.card_colors(bar, &[]).0, dimmed);
+        app.grey_card = true;
+        assert_eq!(app.card_colors(bar, &[0x614aca]).0, grey);
+        app.grey_card = false;
+        app.light = true;
+        assert_eq!(app.card_colors(bar, &[]).0, rgb(249, 249, 249));
     }
 
     #[test]
