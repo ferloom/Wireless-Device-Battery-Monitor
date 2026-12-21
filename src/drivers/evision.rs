@@ -68,6 +68,21 @@ pub fn model(product: &str) -> Option<(String, bool)> {
     Some((name.to_string(), vgn))
 }
 
+/// AJAZZ AK966 on the Evision receiver `320F:5088` (#451): the same request with VV = 00,
+/// confirmed on hardware by two owners (70 % and 92-93 % on battery). Its receiver calls itself
+/// `AJAZZ AK966 ` (trailing space, trimmed below). The cable `320F:5055` was not tried, so it is
+/// not asked.
+const AK966: &str = "AJAZZ AK966";
+
+/// (keyboard name, VGN request) for a product string: the known models above, plus the AK966
+/// on the receiver's 64-byte vendor collection only (#451, confirmed on hardware).
+fn matched(product: &str, cable: bool, in_len: u16, out_len: u16) -> Option<(String, bool)> {
+    if !cable && in_len == 64 && out_len == 64 && product.trim().eq_ignore_ascii_case(AK966) {
+        return Some((AK966.to_string(), false));
+    }
+    model(product)
+}
+
 pub fn request(seq: u16, vgn: bool) -> [u8; 32] {
     let mut r = [0u8; 32];
     r[0] = REPORT;
@@ -283,7 +298,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let cable = pid == CABLE;
         let colls = ctx.find(VID, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() >= 10 && c.in_len() >= 10);
-        let Some((c, (name, vgn))) = colls.iter().find_map(|c| model(&hid::product_string(c)).map(|m| (c, m))) else {
+        let Some((c, (name, vgn))) = colls.iter().find_map(|c| matched(&hid::product_string(c), cable, c.in_len(), c.out_len()).map(|m| (c, m))) else {
             continue;
         };
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,6 +385,17 @@ mod tests {
         assert_eq!(model("ATK V75X 2.4G Dongle"), Some(("ATK V75X".into(), false)));
         assert_eq!(model("Wireless Gaming Keyboard"), Some(("Wireless Gaming Keyboard".into(), false)));
         assert_eq!(model("Some Other Dongle"), None);
+    }
+
+    #[test]
+    fn ak966_receiver_only() {
+        assert_eq!(matched("AJAZZ AK966 ", false, 64, 64), Some(("AJAZZ AK966".into(), false)));
+        assert_eq!(matched("ajazz ak966", false, 64, 64), Some(("AJAZZ AK966".into(), false)));
+        // The cable was not tried, and other collections of the receiver are not asked.
+        assert_eq!(matched("AJAZZ AK966 ", true, 64, 64), None);
+        assert_eq!(matched("AJAZZ AK966 ", false, 33, 33), None);
+        // Not a known Evision model: the generic slow read is not used for it either.
+        assert_eq!(model("AJAZZ AK966 "), None);
     }
 
     #[test]
