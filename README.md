@@ -784,7 +784,7 @@ Devices that were requested but cannot be supported for now, and why. Most of th
 
 ## Building from source
 
-Requirements: Rust 1.99 or newer (stable, MSVC toolchain; the crates use the 2024 edition) and Visual Studio Build Tools with the Windows SDK (`rc.exe` embeds the icon). The ARM64 setup needs `rustup target add aarch64-pc-windows-msvc` and the Visual Studio component *MSVC ARM64/ARM64EC build tools* are needed too.
+Requirements: Rust 1.99 or newer (stable, MSVC toolchain; the crates use the 2024 edition) and Visual Studio Build Tools with the Windows SDK (`rc.exe` embeds the icon). The ARM64 setup needs `rustup target add aarch64-pc-windows-msvc` and the Visual Studio component *MSVC ARM64/ARM64EC build tools* too.
 
 ```powershell
 .\build-release.ps1
