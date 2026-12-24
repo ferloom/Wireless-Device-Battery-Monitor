@@ -39,7 +39,7 @@ fn model_info(vid: u16, pid: u16, product_name: &str) -> Option<(String, bool, u
         (VID_MCHOSE, 0x100B) => Some(("MCHOSE A7 V2 Ultra+".into(), true, 8000)),
         (VID_REALTEK, 0x0011 | 0x1011) => Some(("MCHOSE A7 Ultra".into(), false, 8000)),
         (VID_REALTEK, 0x00B1) => Some(("MCHOSE L7 Ultra".into(), false, 8000)),
-        (VID_REALTEK, 0x1020) => Some((product_name.trim().into(), true, 8000)),
+        (VID_REALTEK, 0x1020 | 0x1021) => Some((product_name.trim().into(), true, 8000)),
         (VID_MCHOSE, p) if p != 0x1012 => {
             let name = if product_name.is_empty() { format!("MCHOSE Mouse {p:04X}") } else { product_name.to_owned() };
             Some((name, p < 0x4000, 8000))
@@ -128,7 +128,7 @@ impl FamilyDriver for MchoseDriver {
     fn probe(&self, coll: &HidColl, io: &dyn HidIo, product_name: &str) -> Option<OpenMouseState> {
         if a7::shared(coll) {
             if a7::matches(coll, product_name) {
-                return a7::probe(io);
+                return a7::probe(io, coll.pid);
             }
             if !a7::l7(product_name) { return None; }
         }
@@ -160,7 +160,7 @@ impl FamilyDriver for MchoseDriver {
     fn change_dpi(&self, _coll: &HidColl, io: &dyn HidIo, change: StageChange) -> Option<DpiState> {
         if a7::shared(_coll) {
             let product = crate::hid::product_string(_coll);
-            if a7::matches(_coll, &product) { return a7::change(io, change); }
+            if a7::matches(_coll, &product) { return a7::change(io, _coll.pid, change); }
             if !a7::l7(&product) { return None; }
         }
         let cfg = exchange_long(io, CMD_READ_CFG, &[])?;
@@ -182,7 +182,7 @@ impl FamilyDriver for MchoseDriver {
     fn select_dpi_stage(&self, _coll: &HidColl, io: &dyn HidIo, slot: usize) -> Option<DpiState> {
         if a7::shared(_coll) {
             let product = crate::hid::product_string(_coll);
-            if a7::matches(_coll, &product) { return a7::change(io, StageChange::Select(slot)); }
+            if a7::matches(_coll, &product) { return a7::change(io, _coll.pid, StageChange::Select(slot)); }
             if !a7::l7(&product) { return None; }
         }
         let cfg = exchange_long(io, CMD_READ_CFG, &[])?;

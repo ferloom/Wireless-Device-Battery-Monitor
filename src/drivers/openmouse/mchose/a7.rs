@@ -1,12 +1,18 @@
 //! A7 Ultra (original), legacy Realtek configuration. The PID also ships with L7 receivers.
+//! A7 Pro on 5253:1021 keeps the same configuration, with the vertical DPI of each stage in bytes
+//! 51.. as well (lilinng-163, #1267: read and written on an A7 Pro, firmware 5.4.7.4).
 use super::*;
 
+const A7_PRO: u16 = 0x1021;
+
 pub(super) fn shared(c: &HidColl) -> bool {
-    (c.vid, c.pid) == (VID_REALTEK, 0x1020)
+    c.vid == VID_REALTEK && matches!(c.pid, 0x1020 | A7_PRO)
 }
 
 pub(super) fn matches(c: &HidColl, name: &str) -> bool {
-    shared(c)
+    c.pid == A7_PRO && shared(c) && (c.usage_page, c.usage_id, c.feat_len()) == (USAGE_PAGE, 1, 65) && name.to_ascii_lowercase().contains("a7 pro")
+        || c.pid != A7_PRO
+        && shared(c)
         && (c.iface, c.usage_page, c.usage_id, c.feat_len()) == (2, USAGE_PAGE, 1, 65)
         && matches!(name.trim().to_ascii_lowercase().as_str(), "mchose a7 ultra(re)" | "mchose a7 ultra (re)" | "mchose a7 ultra")
 }
@@ -69,17 +75,17 @@ pub(crate) fn attach_receiver(status: &mut crate::device::DeviceStatus, c: &HidC
     let Ok(_lock) = super::super::IO_LOCK.lock() else { return };
     let dev = super::super::open_for_family(&DRIVER, c);
     let io = dev.as_ref().map(super::super::RealHidIo);
-    let state = receiver_state(io.as_ref().map(|io| io as &dyn HidIo));
+    let state = receiver_state(io.as_ref().map(|io| io as &dyn HidIo), c.pid);
     status.mouse = Some(state.caps);
     status.dpi = state.dpi;
     super::super::remember_session(&status.key, FAMILY, c);
 }
 
-fn receiver_state(io: Option<&dyn HidIo>) -> OpenMouseState {
+fn receiver_state(io: Option<&dyn HidIo>, pid: u16) -> OpenMouseState {
     let dpi = io.and_then(read).and_then(|cfg| stages(&cfg));
     let caps = MouseCaps {
         family: FAMILY.into(),
-        model: "MCHOSE A7 Ultra".into(),
+        model: if pid == A7_PRO { "MCHOSE A7 Pro" } else { "MCHOSE A7 Ultra" }.into(),
         connection: "2.4 GHz receiver".into(),
         dpi: Some((50, 42000, 50)),
         dpi_writable: dpi.is_some(),
@@ -89,12 +95,12 @@ fn receiver_state(io: Option<&dyn HidIo>) -> OpenMouseState {
     OpenMouseState { caps, dpi, battery: None }
 }
 
-pub(super) fn probe(io: &dyn HidIo) -> Option<OpenMouseState> {
-    let state = receiver_state(Some(io));
+pub(super) fn probe(io: &dyn HidIo, pid: u16) -> Option<OpenMouseState> {
+    let state = receiver_state(Some(io), pid);
     state.dpi.is_some().then_some(state)
 }
 
-pub(super) fn change(io: &dyn HidIo, edit: StageChange) -> Option<DpiState> {
+pub(super) fn change(io: &dyn HidIo, pid: u16, edit: StageChange) -> Option<DpiState> {
     let mut cfg = read(io)?;
     let old = stages(&cfg)?;
     let mut active = old.active;
@@ -109,8 +115,13 @@ pub(super) fn change(io: &dyn HidIo, edit: StageChange) -> Option<DpiState> {
     }
     cfg[2] = (cfg[2] & 0xf0) | active as u8;
     cfg[16] = values.len() as u8;
-    for (dst, v) in cfg[4..16].chunks_exact_mut(2).zip(values) {
+    for (dst, v) in cfg[4..16].chunks_exact_mut(2).zip(&values) {
         dst.copy_from_slice(&v.to_le_bytes());
+    }
+    if pid == A7_PRO {
+        for (dst, v) in cfg[51..].chunks_exact_mut(2).zip(&values) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
     }
     let expected = stages(&cfg)?;
     if old == expected {
@@ -168,24 +179,51 @@ mod tests {
 
     #[test]
     fn startup_preserves_profile_on_config_timeout() {
-        let missing = receiver_state(Some(&MockHid::new()));
+        let missing = receiver_state(Some(&MockHid::new()), 0x1020);
         assert!(missing.dpi.is_none() && !missing.caps.dpi_writable);
         assert!(missing.caps.dpi.is_some());
-        let next = receiver_state(Some(&sim(true)));
+        let next = receiver_state(Some(&sim(true)), 0x1020);
         assert!(next.caps.dpi_writable && next.dpi.is_some());
     }
 
     #[test]
     fn six_stages_and_verified_changes() {
         let io = sim(true);
-        let p = probe(&io).unwrap();
+        let p = probe(&io, 0x1020).unwrap();
         assert_eq!(p.dpi.unwrap().stages.len(), 6);
-        assert_eq!(change(&io, StageChange::Select(5)).unwrap().active, 5);
-        assert_eq!(change(&io, StageChange::Set { slot: 5, dpi: 550 }).unwrap().stages[5].1, 550);
-        assert_eq!(change(&io, StageChange::Remove(0)).unwrap().active, 4);
-        assert_eq!(change(&io, StageChange::Add(42000)).unwrap().stages[5].1, 42000);
-        assert!(change(&io, StageChange::Add(600)).is_none());
-        assert!(change(&io, StageChange::Set { slot: 0, dpi: 501 }).is_none());
-        assert!(change(&sim(false), StageChange::Select(5)).is_none());
+        assert_eq!(change(&io, 0x1020, StageChange::Select(5)).unwrap().active, 5);
+        assert_eq!(change(&io, 0x1020, StageChange::Set { slot: 5, dpi: 550 }).unwrap().stages[5].1, 550);
+        assert_eq!(change(&io, 0x1020, StageChange::Remove(0)).unwrap().active, 4);
+        assert_eq!(change(&io, 0x1020, StageChange::Add(42000)).unwrap().stages[5].1, 42000);
+        assert!(change(&io, 0x1020, StageChange::Add(600)).is_none());
+        assert!(change(&io, 0x1020, StageChange::Set { slot: 0, dpi: 501 }).is_none());
+        assert!(change(&sim(false), 0x1020, StageChange::Select(5)).is_none());
+    }
+
+    #[test]
+    fn a7_pro_writes_both_axes() {
+        let mut c = coll(0x5253, A7_PRO, 0xff01, 1, 65, 65, 65);
+        assert!(matches(&c, "MCHOSE A7 Pro") && !matches(&c, "MCHOSE A7 Ultra"));
+        c.pid = 0x1020;
+        assert!(!matches(&c, "MCHOSE A7 Pro"));
+        // Six stages, 1600 in use, as read on the mouse.
+        let mut data = [0u8; 64];
+        data[..5].copy_from_slice(&[CMD_READ_CFG, 0, 0x22, 0x22, 2]);
+        for (i, v) in [400u16, 800, 1600, 3200, 6400, 26000].iter().enumerate() {
+            data[5 + 2 * i..7 + 2 * i].copy_from_slice(&v.to_le_bytes());
+            data[52 + 2 * i..54 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        data[17] = 6;
+        let io = MockHid::new().on_feature(move |req, queue| match !req[1] {
+            CMD_WRITE_CFG => {
+                for (dst, src) in data[1..].iter_mut().zip(&req[2..]) {
+                    *dst = !src;
+                }
+                assert_eq!(data[5..17], data[52..64]);
+            }
+            _ => queue.push_back(invert_frame(REPORT_LONG, 64, &data)),
+        });
+        assert_eq!(probe(&io, A7_PRO).unwrap().dpi.unwrap().active, 2);
+        assert_eq!(change(&io, A7_PRO, StageChange::Set { slot: 2, dpi: 1650 }).unwrap().stages[2].1, 1650);
     }
 }
