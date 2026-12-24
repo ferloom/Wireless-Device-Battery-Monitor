@@ -201,7 +201,7 @@ fn stinger(c: &HidColl, ps: bool) -> Option<Reading> {
     let ok = |r: &[u8]| r[0] == 0xFF && r[1] == 0x12 && r[2] == 0x05;
     let mut battery = exchange(&STINGER_BATTERY, &ok);
     for _ in 0..10 {
-        if ps || battery.as_deref() != Some(link.as_slice()) {
+        if ps || !battery.as_deref().is_some_and(|r| same_voltage(r, &link)) {
             break;
         }
         sleep_ms(20);
@@ -234,7 +234,12 @@ fn stinger_kept(last: &mut HashMap<String, Reading>, dongle: &str, found: Option
 /// The battery in `r`, unless the dongle handed the connection reply `link` back: read as a battery
 /// reply its "connected" byte is part of the voltage, which showed 5 % on a full headset (#922).
 fn stinger_fresh(r: &[u8], link: &[u8]) -> Option<Reading> {
-    if r == link { None } else { stinger_battery(r) }
+    if same_voltage(r, link) { None } else { stinger_battery(r) }
+}
+
+/// Only the two bytes read as the voltage are compared: the others can change in between.
+fn same_voltage(r: &[u8], link: &[u8]) -> bool {
+    r.get(11..13) == link.get(11..13)
 }
 
 // ---- Cloud Alpha Wireless ----------------------------------------------------------------------
@@ -438,6 +443,9 @@ mod tests {
         link[12] = 0x0E;
         assert_eq!(stinger_battery(&link).and_then(|r| r.percent), Some(5)); // what was shown
         assert_eq!(stinger_fresh(&link, &link), None);
+        let mut later = link;
+        later[4] ^= 0xFF;
+        assert_eq!(stinger_fresh(&later, &link), None);
         let mut real = link;
         real[11..13].copy_from_slice(&4121u16.to_le_bytes());
         assert_eq!(stinger_fresh(&real, &link).and_then(|r| r.percent), Some(100));
