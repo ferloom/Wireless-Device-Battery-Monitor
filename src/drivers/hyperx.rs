@@ -16,6 +16,13 @@
 //! The dongle also pushes events `0D 02 03 00 EE VV` (EE 0A = charging cable, VV 01 plugged /
 //! 00 unplugged; EE 0C = headset, 01 on / 00 off); one seen while waiting for the reply is used.
 //! Charging cannot be queried. No reply means the headset is off (the dongle stays enumerated).
+//!
+//! The cable's event comes once, whenever it is put in or out, so a small thread keeps a second,
+//! read-only handle open and records it (#1316). A cable put in before BatteryHub started is not known.
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4};
@@ -65,6 +72,79 @@ pub fn decode(r: &[u8]) -> Option<Frame> {
     None
 }
 
+/// The receiver's listener: which one it is, when the driver last asked for it, and what it heard.
+struct Heard {
+    generation: u32,
+    seen: Instant,
+    charging: bool,
+}
+
+static HEARD: Mutex<Option<HashMap<String, Heard>>> = Mutex::new(None);
+/// The thread ends when no read of the devices has seen the dongle for this long: longer than the
+/// slowest refresh, and than a pause while nobody is there.
+const STALE: Duration = Duration::from_secs(4 * 3600);
+
+fn heard() -> MutexGuard<'static, Option<HashMap<String, Heard>>> {
+    HEARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What an event says about charging: a headset that goes off is no longer known to charge.
+fn charging_said(f: &Frame) -> Option<bool> {
+    match f {
+        Frame::Charger(on) => Some(*on),
+        Frame::Headset(false) => Some(false),
+        _ => None,
+    }
+}
+
+fn listen(c: HidColl, generation: u32) {
+    const READ_MS: u32 = 30_000;
+    let mine = |all: &mut Option<HashMap<String, Heard>>, said: Option<bool>| {
+        let h = all.as_mut()?.get_mut(&c.path).filter(|h| h.generation == generation && h.seen.elapsed() < STALE)?;
+        h.charging = said.unwrap_or(h.charging);
+        Some(())
+    };
+    if let Some(d) = HidDev::open_read_only(&c) {
+        let mut fails = 0;
+        while fails < 10 {
+            let started = Instant::now();
+            let report = d.read(READ_MS);
+            // A timeout takes the whole READ_MS; a read that fails at once means a dead handle.
+            if report.is_none() && started.elapsed() < Duration::from_millis(u64::from(READ_MS) / 2) {
+                fails += 1;
+                std::thread::sleep(Duration::from_millis(500));
+            } else {
+                fails = 0;
+            }
+            if mine(&mut heard(), report.and_then(|r| decode(&r)).and_then(|f| charging_said(&f))).is_none() {
+                return;
+            }
+        }
+    }
+    let mut all = heard();
+    if mine(&mut all, None).is_some()
+        && let Some(all) = all.as_mut()
+    {
+        all.remove(&c.path);
+    }
+}
+
+/// Whether the cable was heard going in; starts the listener when there is none.
+fn charging_heard(c: &HidColl) -> bool {
+    let mut all = heard();
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some(h) = all.get_mut(&c.path).filter(|h| h.seen.elapsed() < STALE) {
+        h.seen = Instant::now();
+        return h.charging;
+    }
+    let generation = all.get(&c.path).map_or(0, |h| h.generation.wrapping_add(1));
+    let own = c.clone();
+    if std::thread::Builder::new().name("hyperx listener".into()).stack_size(64 * 1024).spawn(move || listen(own, generation)).is_ok() {
+        all.insert(c.path.clone(), Heard { generation, seen: Instant::now(), charging: false });
+    }
+    false
+}
+
 struct Reading {
     level: Option<i32>,
     mv: i32,
@@ -101,6 +181,7 @@ pub fn poll(ctx: &mut PollContext) {
         if colls.is_empty() {
             continue;
         }
+        let heard = colls.iter().any(charging_heard);
         let found = colls.iter().find_map(query);
         if pid == CLOUD_MIX_2 && !found.as_ref().is_some_and(|r| r.level.is_some()) {
             continue;
@@ -115,7 +196,7 @@ pub fn poll(ctx: &mut PollContext) {
             ..Default::default()
         };
         let s = match found {
-            Some(Reading { level: Some(level), mv, charging }) => DeviceStatus { percent: level, millivolts: mv, charging, ..base },
+            Some(Reading { level: Some(level), mv, charging }) => DeviceStatus { percent: level, millivolts: mv, charging: charging || heard, ..base },
             _ => DeviceStatus { connected: false, ..base },
         };
         ctx.add(s, vid, pid);
@@ -150,6 +231,14 @@ mod tests {
         assert_eq!(decode(&report(&[0x0D, 0x02, 0x03, 0x00, 0x0A, 0x01])), Some(Frame::Charger(true)));
         assert_eq!(decode(&report(&[0x0D, 0x02, 0x03, 0x00, 0x0C, 0x00])), Some(Frame::Headset(false)));
         assert_eq!(decode(&report(&[0x0D, 0x02, 0x03, 0x00, 0x03, 0x01])), None); // mic mute
+    }
+
+    #[test]
+    fn what_is_heard_of_the_cable() {
+        assert_eq!(charging_said(&Frame::Charger(true)), Some(true));
+        assert_eq!(charging_said(&Frame::Charger(false)), Some(false));
+        assert_eq!(charging_said(&Frame::Headset(false)), Some(false));
+        assert_eq!(charging_said(&Frame::Battery(Some(50), 0)), None);
     }
 
     #[test]
