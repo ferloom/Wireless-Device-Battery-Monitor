@@ -65,10 +65,11 @@ const GPU: &str = "gpu";
 const CPU_TEMP: &str = "cpu-temp";
 const GPU_TEMP: &str = "gpu-temp";
 const NET: &str = "net";
+const DISK: &str = "disk";
 
 fn wanted() -> Wanted {
     let on = |key| shared::flag(key, false);
-    Wanted { cpu: on("ShowCpu"), mem: on("ShowMem"), gpu: on("ShowGpu"), cpu_temp: on("ShowCpuTemp"), gpu_temp: on("ShowGpuTemp"), net: on("ShowNet") }
+    Wanted { cpu: on("ShowCpu"), mem: on("ShowMem"), gpu: on("ShowGpu"), cpu_temp: on("ShowCpuTemp"), gpu_temp: on("ShowGpuTemp"), net: on("ShowNet"), disk: on("ShowDisk") }
 }
 
 /// The last reading, and the five minutes before it.
@@ -80,6 +81,7 @@ struct Seen {
     gpu: VecDeque<i32>,
     cpu_temp: VecDeque<i32>,
     gpu_temp: VecDeque<i32>,
+    disk: VecDeque<i32>,
     net: net::History,
     /// When a hover card was drawn last: while one is open, every reading is said.
     looked: Option<Instant>,
@@ -113,6 +115,7 @@ impl Seen {
         log(&mut self.gpu, now.gpu.map(|g| g.0), want.gpu);
         log(&mut self.cpu_temp, now.cpu_temp, want.cpu_temp);
         log(&mut self.gpu_temp, now.gpu_temp, want.gpu_temp);
+        log(&mut self.disk, now.disk, want.disk);
         let at = Instant::now();
         match now.net {
             Some((took, bytes)) => {
@@ -141,17 +144,24 @@ fn hot(celsius: i32) -> bool {
     hot_from().is_some_and(|from| celsius >= from)
 }
 
-/// The readings as BatteryHub takes them (docs/ADDONS.md, "Readings").
-fn readings(s: &Sample) -> String {
+/// The readings as BatteryHub takes them (docs/ADDONS.md, "Readings"). `joined`: a load and its
+/// temperature are one widget, the load's (#1367).
+fn readings(s: &Sample, joined: bool) -> String {
     let mut all = Vec::new();
     let heat = |widget: &str, label: &str, c: i32| {
         format!(r#"{{"widget":"{widget}","text":"{}","label":"{label}","fill":{},"hot":{},"beside":{}}}"#, degrees(c.into()), c.clamp(0, 100), hot(c), true)
     };
-    all.extend(s.cpu.map(|p| format!(r#"{{"widget":"{CPU}","percent":{p}}}"#)));
-    all.extend(s.cpu_temp.map(|c| heat(CPU_TEMP, "CPU", c)));
+    let mut part = |load: &str, temp: &str, label: &str, percent: Option<i32>, celsius: Option<i32>| match (percent, celsius) {
+        (Some(p), Some(c)) if joined => all.push(format!(r#"{{"widget":"{load}","text":"{p}% {}","fill":{p},"hot":{},"beside":true}}"#, degrees(c.into()), hot(c))),
+        _ => {
+            all.extend(percent.map(|p| format!(r#"{{"widget":"{load}","percent":{p}}}"#)));
+            all.extend(celsius.map(|c| heat(temp, label, c)));
+        }
+    };
+    part(CPU, CPU_TEMP, "CPU", s.cpu, s.cpu_temp);
+    part(GPU, GPU_TEMP, "GPU", s.gpu.map(|g| g.0), s.gpu_temp);
     all.extend(s.mem.map(|m| format!(r#"{{"widget":"{MEM}","percent":{}}}"#, m.0)));
-    all.extend(s.gpu.map(|g| format!(r#"{{"widget":"{GPU}","percent":{}}}"#, g.0)));
-    all.extend(s.gpu_temp.map(|c| heat(GPU_TEMP, "GPU", c)));
+    all.extend(s.disk.map(|p| format!(r#"{{"widget":"{DISK}","percent":{p}}}"#)));
     if let Some((took, (down, up))) = s.net.filter(|n| !n.0.is_zero()) {
         let speed = |bytes: u64| net::speed_text((bytes as f64 / took.as_secs_f64()).round() as u64);
         // Room for the widest speed, so the widget never moves with it.
@@ -215,6 +225,9 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
     let mut want = Wanted::default();
     let mut due = Instant::now();
     let (mut said, mut offered) = (String::new(), String::new());
+    // How the readings are said, when they were said last, and whether the next one waits for nothing.
+    let look = || (shared::flag("Joined", false), shared::number("UpdateEvery", 2), shared::number("TemperatureUnit", 0), shared::number("HotTemperature", HOT));
+    let (mut looks, mut told, mut fresh) = (look(), Instant::now(), true);
     loop {
         let now = wanted();
         let changed = now != want;
@@ -227,6 +240,7 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
             reader.choose(want);
             // The loads are counted between two reads: the first one comes early, the widgets wait for it.
             due = Instant::now() + Duration::from_millis(350);
+            fresh = true;
         }
         let ms = if want.any() { due.saturating_duration_since(Instant::now()).as_millis() as u32 + 1 } else if changed { 0 } else { 60_000 };
         match host.wait(ms) {
@@ -234,16 +248,28 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
             Got::Command(c) => command(&c),
             Got::Nothing => {}
         }
+        let mut read = false;
         if due <= Instant::now() || !want.any() {
             let sample = if want.any() { reader.read() } else { Sample::default() };
             helper::want(want.cpu_temp, sample.cpu_temp.is_some());
             due = Instant::now() + EVERY;
+            read = true;
             if let Some(s) = seen().as_mut() {
                 s.take(sample, want);
             }
         }
-        let (line, open) = seen().as_ref().map_or_else(Default::default, |s| (readings(&s.now), s.looked.is_some_and(|t| t.elapsed() < EVERY * 3)));
+        if look() != looks {
+            (looks, fresh) = (look(), true);
+        }
+        let (line, open) = seen().as_ref().map_or_else(Default::default, |s| (readings(&s.now, looks.0), s.looked.is_some_and(|t| t.elapsed() < EVERY * 3)));
         // A card that is open shows more than the reading: it is drawn again with every one.
+        // Said less often when the user wants it calmer (#1095); half a reading of slack.
+        let calm = !fresh && !open && told.elapsed() + EVERY / 2 < Duration::from_secs(looks.1.into());
+        if calm {
+            continue;
+        }
+        fresh &= !read;
+        told = Instant::now();
         if (line != said || (open && due > Instant::now() + EVERY / 2) || MEASURED.swap(false, Ordering::Relaxed)) && !host.say(&line) {
             break;
         }
@@ -378,6 +404,7 @@ fn icon_of(widget: &str, labelled: bool) -> Icon {
         CPU | CPU_TEMP => Icon::Cpu,
         GPU | GPU_TEMP => Icon::Gpu,
         MEM => Icon::Memory,
+        DISK => Icon::Disk,
         _ => Icon::Network,
     }
 }
@@ -410,6 +437,7 @@ fn hover(widget: &str, name: &str, look: &card::Look) -> Option<card::Card> {
             let vram = (total > 0).then_some((used, total));
             card(card::Reading { big: percent(p), memory: vram, vram: vram.is_some(), log: s.gpu.make_contiguous(), top: top(What::Gpu), ..plain })
         }
+        DISK => card(card::Reading { big: percent(s.now.disk?), log: s.disk.make_contiguous(), ..plain }),
         _ => {
             let (c, log) = if widget == CPU_TEMP { (s.now.cpu_temp?, &mut s.cpu_temp) } else { (s.now.gpu_temp?, &mut s.gpu_temp) };
             card(card::Reading { big: degrees(c.into()), hot: hot(c), heat: Some((degrees, hot_from())), log: log.make_contiguous(), ..plain })
@@ -429,7 +457,9 @@ pub unsafe extern "C" fn bh_addon_manifest(buf: *mut u8, cap: usize) -> usize {
  "settings":[
   {"kind":"toggle","key":"CardTopApps","glyph":"E9D5","name":"Hover card shows the programs using the most","default":0},
   {"kind":"cycle","key":"TemperatureUnit","glyph":"E9CA","name":"Temperature unit","values":[0,1],"names":["°C","°F"],"default":0},
-  {"kind":"cycle","key":"HotTemperature","glyph":"E7BA","name":"Turn red from","values":[0,60,65,70,75,80,85,90],"names":["Never"],"suffix":" °C","default":80}],
+  {"kind":"cycle","key":"HotTemperature","glyph":"E7BA","name":"Turn red from","values":[0,60,65,70,75,80,85,90],"names":["Never"],"suffix":" °C","default":80},
+  {"kind":"toggle","key":"Joined","glyph":"E71B","name":"Load and temperature in one widget","default":0},
+  {"kind":"cycle","key":"UpdateEvery","glyph":"E916","name":"New values every","values":[2,5,10,30],"suffix":" s","default":2}],
  "note":"These widgets read the sensors of this PC: processor, graphics card, memory and network. Switch each one on here or in My taskbar.",
  "widgets":[
  {"key":"cpu","name":"CPU","glyph":"E950","section":"Components","card":"sys:cpu","setting":"ShowCpu"},
@@ -437,7 +467,8 @@ pub unsafe extern "C" fn bh_addon_manifest(buf: *mut u8, cap: usize) -> usize {
  {"key":"mem","name":"RAM","glyph":"E964","section":"Components","card":"sys:ram","setting":"ShowMem"},
  {"key":"gpu","name":"GPU","glyph":"E7F4","section":"Components","card":"sys:gpu","setting":"ShowGpu"},
  {"key":"gpu-temp","name":"GPU temperature","glyph":"E9CA","section":"Components","card":"sys:gpu-temp","setting":"ShowGpuTemp"},
- {"key":"net","name":"Network","glyph":"E968","section":"Components","card":"sys:net","setting":"ShowNet"}]}"#;
+ {"key":"net","name":"Network","glyph":"E968","section":"Components","card":"sys:net","setting":"ShowNet"},
+ {"key":"disk","name":"Disk","glyph":"EDA2","section":"Components","card":"sys:disk","setting":"ShowDisk"}]}"#;
     let n = TEXT.len().min(cap);
     unsafe { std::ptr::copy_nonoverlapping(TEXT.as_ptr(), buf, n) };
     n
@@ -451,13 +482,21 @@ mod tests {
     fn a_reading_is_said_in_batteryhubs_protocol() {
         let s = Sample { cpu: Some(12), cpu_temp: Some(85), net: Some((Duration::from_secs(2), (4096, 0))), ..Default::default() };
         assert_eq!(
-            readings(&s),
+            readings(&s, false),
             concat!(
                 r#"{"readings":[{"widget":"cpu","percent":12},{"widget":"cpu-temp","text":"85 °C","label":"CPU","fill":85,"hot":true,"beside":true},"#,
                 r#"{"widget":"net","text":"↑ 0B/s\n↓ 2.0K/s","room":["888M/s","88.8M/s","88,8M/s"]}]}"#
             )
         );
-        assert_eq!(readings(&Sample::default()), r#"{"readings":[]}"#);
+        assert_eq!(readings(&Sample::default(), true), r#"{"readings":[]}"#);
+        let s = Sample { gpu: Some((2, 1, 4)), gpu_temp: Some(42), cpu: Some(6), disk: Some(37), ..Default::default() };
+        assert_eq!(
+            readings(&s, true),
+            concat!(
+                r#"{"readings":[{"widget":"cpu","percent":6},{"widget":"gpu","text":"2% 42 °C","fill":2,"hot":false,"beside":true},"#,
+                r#"{"widget":"disk","percent":37}]}"#
+            )
+        );
     }
 
     #[test]
@@ -477,8 +516,8 @@ mod tests {
         assert_eq!(icon_of(CPU_TEMP, true), Icon::Thermometer);
         assert_eq!(icon_of(CPU_TEMP, false), Icon::Cpu);
         let look = card::Look::new(&[0x202020, 0xffffff, 0x808080, 0x303030, 0x00ff00, 0xff0000, 0x0000ff, 0x404040], false, 1.0).unwrap();
-        *seen() = Some(Seen { now: Sample { cpu: Some(4), mem: Some((5, 1 << 30, 8 << 30)), gpu: Some((6, 0, 0)), cpu_temp: Some(50), gpu_temp: Some(51), net: None }, ..Default::default() });
-        for w in [CPU, MEM, GPU, CPU_TEMP, GPU_TEMP, NET] {
+        *seen() = Some(Seen { now: Sample { cpu: Some(4), mem: Some((5, 1 << 30, 8 << 30)), gpu: Some((6, 0, 0)), cpu_temp: Some(50), gpu_temp: Some(51), net: None, disk: Some(7) }, ..Default::default() });
+        for w in [CPU, MEM, GPU, CPU_TEMP, GPU_TEMP, NET, DISK] {
             assert!(hover(w, "name", &look).is_some_and(|c| c.w > 300 && c.h > 80), "{w}");
         }
         assert!(hover("other", "name", &look).is_some());

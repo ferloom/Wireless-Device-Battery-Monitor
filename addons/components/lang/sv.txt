@@ -28,3 +28,6 @@ Never = Aldrig
 Components = Komponenter
 Windows does not report the processor temperature on this PC. = Windows rapporterar ingen processortemperatur på den här datorn.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, temperaturer och nätverkshastighet i aktivitetsfältet
+Disk = Disk
+Load and temperature in one widget = Belastning och temperatur i en widget
+New values every = Nya värden var

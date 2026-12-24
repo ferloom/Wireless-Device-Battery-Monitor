@@ -28,3 +28,6 @@ Never = Niciodată
 Components = Componente
 Windows does not report the processor temperature on this PC. = Windows nu raportează temperatura procesorului pe acest PC.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, temperaturi și viteza rețelei pe bara de activități
+Disk = Disc
+Load and temperature in one widget = Încărcarea și temperatura într-un singur widget
+New values every = Valori noi la fiecare

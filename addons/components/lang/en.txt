@@ -28,3 +28,6 @@ Never = Never
 Components = Components
 Windows does not report the processor temperature on this PC. = Windows does not report the processor temperature on this PC.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, temperatures and network speed on the taskbar
+Disk = Disk
+Load and temperature in one widget = Load and temperature in one widget
+New values every = New values every

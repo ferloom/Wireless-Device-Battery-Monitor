@@ -28,3 +28,6 @@ Never = ไม่เลย
 Components = ส่วนประกอบ
 Windows does not report the processor temperature on this PC. = Windows ไม่รายงานอุณหภูมิโปรเซสเซอร์บนพีซีเครื่องนี้
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, อุณหภูมิ และความเร็วเครือข่ายบนแถบงาน
+Disk = ดิสก์
+Load and temperature in one widget = โหลดและอุณหภูมิในวิดเจ็ตเดียว
+New values every = ค่าใหม่ทุก

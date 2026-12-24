@@ -28,3 +28,6 @@ Never = 从不
 Components = 组件
 Windows does not report the processor temperature on this PC. = Windows 在这台电脑上不提供处理器温度。
 CPU, GPU, RAM, temperatures and network speed on the taskbar = 任务栏上的 CPU、GPU、内存、温度和网速
+Disk = 磁盘
+Load and temperature in one widget = 占用率和温度合并为一个小组件
+New values every = 数值更新间隔

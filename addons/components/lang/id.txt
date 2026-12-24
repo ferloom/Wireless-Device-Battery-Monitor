@@ -28,3 +28,6 @@ Never = Tidak pernah
 Components = Komponen
 Windows does not report the processor temperature on this PC. = Windows tidak melaporkan suhu prosesor di PC ini.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, suhu, dan kecepatan jaringan di bilah tugas
+Disk = Disk
+Load and temperature in one widget = Beban dan suhu dalam satu widget
+New values every = Nilai baru setiap

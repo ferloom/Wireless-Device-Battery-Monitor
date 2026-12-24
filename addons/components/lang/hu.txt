@@ -28,3 +28,6 @@ Never = Soha
 Components = Összetevők
 Windows does not report the processor temperature on this PC. = A Windows ezen a gépen nem adja meg a processzor hőmérsékletét.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, hőmérsékletek és hálózati sebesség a tálcán
+Disk = Lemez
+Load and temperature in one widget = Terhelés és hőmérséklet egy widgetben
+New values every = Új értékek ennyi időnként

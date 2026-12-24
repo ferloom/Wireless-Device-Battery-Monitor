@@ -28,3 +28,6 @@ Never = Nooit
 Components = Onderdelen
 Windows does not report the processor temperature on this PC. = Windows meldt op deze pc geen processortemperatuur.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, temperaturen en netwerksnelheid op de taakbalk
+Disk = Schijf
+Load and temperature in one widget = Belasting en temperatuur in één widget
+New values every = Nieuwe waarden elke

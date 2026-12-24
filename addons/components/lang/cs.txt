@@ -28,3 +28,6 @@ Never = Nikdy
 Components = Součásti
 Windows does not report the processor temperature on this PC. = Windows na tomto počítači neudává teplotu procesoru.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, teploty a rychlost sítě na hlavním panelu
+Disk = Disk
+Load and temperature in one widget = Zatížení a teplota v jednom widgetu
+New values every = Nové hodnoty každých

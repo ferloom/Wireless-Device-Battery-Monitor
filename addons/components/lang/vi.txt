@@ -28,3 +28,6 @@ Never = Không bao giờ
 Components = Linh kiện
 Windows does not report the processor temperature on this PC. = Windows không báo nhiệt độ bộ xử lý trên máy này.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, nhiệt độ và tốc độ mạng trên thanh tác vụ
+Disk = Ổ đĩa
+Load and temperature in one widget = Mức tải và nhiệt độ trong một widget
+New values every = Giá trị mới mỗi

@@ -28,3 +28,6 @@ Never = Asla
 Components = Bileşenler
 Windows does not report the processor temperature on this PC. = Windows bu bilgisayarda işlemci sıcaklığını bildirmiyor.
 CPU, GPU, RAM, temperatures and network speed on the taskbar = Görev çubuğunda CPU, GPU, RAM, sıcaklıklar ve ağ hızı
+Disk = Disk
+Load and temperature in one widget = Yük ve sıcaklık tek widget'ta
+New values every = Yeni değer aralığı

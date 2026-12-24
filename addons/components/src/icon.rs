@@ -8,6 +8,7 @@ pub enum Icon {
     Memory,
     Network,
     Thermometer,
+    Disk,
 }
 
 /// Whether the point (0..1, 0..1) is ink in the icon.
@@ -44,6 +45,11 @@ fn ink(kind: Icon, x: f32, y: f32, line: f32) -> bool {
         Icon::Gpu => {
             let d = ((x - 0.6).powi(2) + (y - 0.48).powi(2)).sqrt();
             inside(0.02, 0.16, 0.02 + line, 0.9) || frame(0.02, 0.24, 0.98, 0.74) || (d < 0.18 && d > 0.18 - line) || inside(0.2, 0.74, 0.54, 0.86)
+        }
+        Icon::Disk => {
+            // A drive: its case, the platter with its hub, and a light.
+            let d = ((x - 0.5).powi(2) + (y - 0.42).powi(2)).sqrt();
+            frame(0.14, 0.04, 0.86, 0.96) || (d < 0.26 && d > 0.26 - line) || d < 0.07 || inside(0.6, 0.78, 0.74, 0.86)
         }
         _ => {
             let chip = [0.16f32, 0.42, 0.68].iter().any(|&a| inside(a, 0.38, a + 0.16, 0.58));
@@ -114,7 +120,7 @@ mod tests {
 
     #[test]
     fn every_component_has_its_own_icon() {
-        let icons = [Icon::Cpu, Icon::Gpu, Icon::Memory, Icon::Thermometer].map(|k| icon(k, 16));
+        let icons = [Icon::Cpu, Icon::Gpu, Icon::Memory, Icon::Thermometer, Icon::Disk].map(|k| icon(k, 16));
         for (n, i) in icons.iter().enumerate() {
             assert_eq!(i.len(), 256);
             let inked = i.iter().filter(|&&a| a > 100).count();

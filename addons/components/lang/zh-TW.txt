@@ -28,3 +28,6 @@ Never = 永不
 Components = 元件
 Windows does not report the processor temperature on this PC. = Windows 在這台電腦上不提供處理器溫度。
 CPU, GPU, RAM, temperatures and network speed on the taskbar = 工作列上的 CPU、GPU、記憶體、溫度與網速
+Disk = 磁碟
+Load and temperature in one widget = 使用率和溫度合併為一個小工具
+New values every = 數值更新間隔

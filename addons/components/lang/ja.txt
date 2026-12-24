@@ -28,3 +28,6 @@ Never = 赤くしない
 Components = コンポーネント
 Windows does not report the processor temperature on this PC. = この PC では Windows がプロセッサの温度を報告していません。
 CPU, GPU, RAM, temperatures and network speed on the taskbar = タスクバーに CPU、GPU、RAM、温度、ネットワーク速度
+Disk = ディスク
+Load and temperature in one widget = 使用率と温度を 1 つのウィジェットに
+New values every = 値の更新間隔
