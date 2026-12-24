@@ -31,11 +31,25 @@ pub struct Opts {
     pub notify: bool,
     pub purge: bool,
     pub versions: bool,
+    /// /DIR=...: where a new installation goes.
+    pub dir: Option<PathBuf>,
+}
+
+/// The folder BatteryHub gets inside the one that was picked: its own, whatever else is there.
+pub fn own_folder(picked: &Path) -> Option<PathBuf> {
+    let own = picked.file_name().is_some_and(|n| n.eq_ignore_ascii_case(inst::PRODUCT));
+    picked.is_absolute().then(|| if own { picked.to_path_buf() } else { picked.join(inst::PRODUCT) })
 }
 
 pub fn parse_opts(args: impl Iterator<Item = String>) -> Opts {
     let mut o = Opts { launch: true, notify: true, ..Default::default() };
     for a in args {
+        if let Some((name, dir)) = a.split_once('=')
+            && name.eq_ignore_ascii_case("/dir")
+        {
+            o.dir = own_folder(Path::new(dir.trim_matches('"')));
+            continue;
+        }
         match a.to_lowercase().as_str() {
             "/install" | "--install" => o.action = Some(Action::Install),
             "/update" | "--update" => o.action = Some(Action::Update),
@@ -71,6 +85,15 @@ pub struct State {
     pub running: bool,
     /// The original C++ BatteryHub (reported, never touched).
     pub original: Option<PathBuf>,
+    /// Where a new installation goes when not to the default folder.
+    pub target: Option<PathBuf>,
+}
+
+impl State {
+    /// Where installing puts the program: an existing installation stays where it is.
+    pub fn install_dir(&self, ed: &Edition) -> PathBuf {
+        if self.installed { self.dir.clone() } else { self.target.clone().unwrap_or_else(|| ed.default_dir()) }
+    }
 }
 
 pub fn read_state(ed: &Edition) -> State {
@@ -90,7 +113,7 @@ pub fn read_state(ed: &Edition) -> State {
     ]
     .into_iter()
     .find(|p| p.exists());
-    State { dir, exe, installed, version, desktop: ed.desktop_shortcut().exists(), start_menu: ed.start_menu_shortcut().exists(), autostart, running, original }
+    State { dir, exe, installed, version, desktop: ed.desktop_shortcut().exists(), start_menu: ed.start_menu_shortcut().exists(), autostart, running, original, target: None }
 }
 
 /// What installing this setup's version means for what is installed now.
@@ -319,7 +342,7 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     };
     log.step(format!("{what}: {} v{}", ed.name, inst::VERSION));
     progress(0.02, &tr("Closing BatteryHub if it is running"));
-    let dir = if st.installed { st.dir.clone() } else { ed.default_dir() };
+    let dir = st.install_dir(ed);
     let exe = dir.join(ed.exe);
     let was_running = inst::stop_running(ed, &exe, log);
 
@@ -337,7 +360,9 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     inst::install_file(&exe, payload, log, &|f| progress(0.15 + 0.5 * f, &tr("Installing the program file")))?;
     created.push(format!("program   {}", exe.display()));
     // Test versions of 3.0 put an add-on here; they are downloads now.
-    let _ = std::fs::remove_dir_all(dir.join("addons"));
+    if dir == ed.default_dir() {
+        let _ = std::fs::remove_dir_all(dir.join("addons"));
+    }
 
     progress(0.68, &tr("Registering BatteryHub in Windows Settings"));
     save_info(ed, log, &dir, &mut created);
@@ -416,13 +441,15 @@ fn release_args(c: &Choices) -> Vec<String> {
 /// Downloads and verifies the chosen release. A standalone picker waits for a silent install
 /// and removes the download. The installed picker hands control to the selected setup, which
 /// displays its own result and runs from TEMP like an ordinary in-app update.
-pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, installed_setup: &Path, progress: Progress) -> Result<ReleaseInstall, String> {
+pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, installed_setup: &Path, target: Option<&Path>, progress: Progress) -> Result<ReleaseInstall, String> {
     log.step(format!("Installing v{} from GitHub", r.version));
     progress(0.05, &trf("Downloading {version}", &[("version", &format!("v{}", r.version))]));
     let setup = batteryhub::update::download(r)?;
     log.ok(format!("Downloaded and verified {}", setup.path().display()));
     progress(0.45, &trf("Running the setup of {version}", &[("version", &format!("v{}", r.version))]));
-    let args = release_args(c);
+    let mut args = release_args(c);
+    // Versions before 3.1 do not know this switch and use the default folder.
+    args.extend(target.map(|dir| format!("/DIR={}", dir.display())));
     log.info(format!("{} {}", setup.path().display(), args.join(" ")));
     let path = setup.path().to_path_buf();
     let mut cmd = std::process::Command::new(&path);
@@ -641,7 +668,9 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
     if let Err(e) = remove_file(log, &st.exe, &mut removed, "program  ") {
         errors.push(e);
     }
-    let _ = std::fs::remove_dir_all(st.dir.join("addons"));
+    if st.dir == ed.default_dir() {
+        let _ = std::fs::remove_dir_all(st.dir.join("addons"));
+    }
     unregister_app(ed, log, &st.dir, &mut removed);
     remove_dir_if_empty(log, &st.dir, &mut removed);
     remove_dir_if_empty(log, &Edition::root_dir(), &mut removed);
@@ -698,7 +727,7 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
 /// /S: no window; the exit code says whether it worked (details in the log file).
 pub fn run_silent(ed: &Edition, payload: &[u8], o: &Opts) -> i32 {
     let log = Log::new(&format!("{} {} - Setup (silent)", ed.name, inst::version_label()), None);
-    let st = read_state(ed);
+    let st = State { target: o.dir.clone(), ..read_state(ed) };
     let c = default_choices(&st, o);
     let none = |_: f32, _: &str| {};
     let r = match o.action {
@@ -724,6 +753,15 @@ pub fn run_silent(ed: &Edition, payload: &[u8], o: &Opts) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_folder_gets_a_folder_of_its_own() {
+        let dir = |a: &str| parse_opts([a.to_string()].into_iter()).dir;
+        assert_eq!(dir(r"/DIR=D:\Apps"), Some(PathBuf::from(r"D:\Apps\BatteryHub")));
+        assert_eq!(dir(r"/dir=D:\Apps\batteryhub"), Some(PathBuf::from(r"D:\Apps\batteryhub")));
+        assert_eq!(dir(r"/DIR=D:\"), Some(PathBuf::from(r"D:\BatteryHub")));
+        assert_eq!((dir("/DIR=Apps"), dir("/DIR=")), (None, None));
+    }
 
     // Redirect known test data and the setup's fixed log path before any worker starts.
     fn in_test_profile(name: &str) -> bool {
@@ -962,7 +1000,7 @@ mod tests {
             start_menu: false,
             autostart: false,
             running: false,
-            original: None,
+            target: None, original: None,
         };
         let c = default_choices(&fresh, &o);
         assert!(!c.autostart && !c.desktop && !c.launch && c.start_menu);
@@ -1088,5 +1126,17 @@ mod tests {
         assert!(inst::open(HKCU, ed.settings_key, false).is_none());
         assert!(!data.exists());
         assert!(!ed.default_dir().exists());
+        // A folder of the user's choice, with something of theirs already in it.
+        let own = own_folder(&Edition::root_dir().with_file_name("Elsewhere")).unwrap();
+        let theirs = own.join("addons").join("mine.txt");
+        batteryhub::history::write_atomic(&theirs, b"mine").unwrap();
+        install(&ed, &payload_a, &log, &State { target: Some(own.clone()), ..read_state(&ed) }, &c, &none).unwrap();
+        let st = read_state(&ed);
+        assert!(st.installed && st.dir == own && !ed.default_dir().exists());
+        // An update stays there, whatever folder is asked for.
+        assert_eq!(State { target: Some(PathBuf::from(r"C:\other")), ..st.clone() }.install_dir(&ed), own);
+        uninstall(&ed, &log, &st, true, &none).unwrap();
+        assert!(!st.exe.exists() && theirs.exists());
+        std::fs::remove_dir_all(own.parent().unwrap()).unwrap();
     }
 }
