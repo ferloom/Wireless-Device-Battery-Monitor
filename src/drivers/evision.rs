@@ -33,9 +33,11 @@ const RECEIVER_EVERY: Duration = Duration::from_secs(10 * 60);
 const SILENT_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// Product strings (receiver and cable) and whether VGN HUB's variant of the request is used.
+/// AJAZZ AK966: read by two owners over the receiver and, charging, over the cable (#451).
+const AK966: &str = "AJAZZ AK966";
+
 const MODELS: [(&str, bool); 20] = [
-    // Read by two owners over the receiver and, charging, over the cable (#451).
-    ("AJAZZ AK966", false),
+    (AK966, false),
     ("ATK V75X 2.4G Dongle", false),
     ("ATK V75X", false),
     // The same keyboard under the VXE name, as its owner's receiver calls itself.
@@ -98,9 +100,19 @@ struct State {
     next_ask: Option<Instant>,
     last: Option<((i32, bool), u64)>,
     answered_once: bool,
+    /// `CABLE` or `RECEIVER`, whichever the last read was made over.
+    link: Option<u16>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { seq: 0, next_ask: None, last: None, answered_once: false });
+impl State {
+    /// Asked now: always on the cable, at once after changing links (the cable's "charging" says
+    /// nothing about the receiver), else at most every RECEIVER_EVERY.
+    fn due(&self, pid: u16, every_poll: bool, now: Instant) -> bool {
+        pid == CABLE || every_poll || self.link != Some(pid) || self.next_ask.is_none_or(|t| now >= t)
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State { seq: 0, next_ask: None, last: None, answered_once: false, link: None });
 
 fn read(c: &HidColl, seq: u16, vgn: bool) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
@@ -342,9 +354,10 @@ pub fn poll(ctx: &mut PollContext) {
         };
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if cable || st.next_ask.is_none_or(|t| now >= t) {
+        if st.due(pid, name == AK966, now) {
             st.seq = st.seq % 0xFFFF + 1;
             let got = read(c, st.seq, vgn);
+            st.link = Some(pid);
             // A keyboard that was charging is asked again sooner, so unplugging the cable shows.
             st.next_ask = Some(now + if got.is_some_and(|(_, charging)| !charging) || cable { RECEIVER_EVERY } else { SILENT_EVERY });
             if got.is_some() {
@@ -437,6 +450,16 @@ mod tests {
         assert_eq!(g3m_state(77, 1, true), (77, true));
         assert_eq!(g3m_state(100, 1, true), (100, false));
         assert_eq!(g3m_state(40, 2, false), (40, true));
+    }
+
+    #[test]
+    fn a_keyboard_off_its_cable_is_asked_again_at_once() {
+        let now = Instant::now();
+        let mut st = State { seq: 1, next_ask: Some(now + RECEIVER_EVERY), last: Some(((62, true), 0)), answered_once: true, link: Some(CABLE) };
+        assert!(st.due(RECEIVER, false, now));
+        st.link = Some(RECEIVER);
+        assert!(!st.due(RECEIVER, false, now) && st.due(RECEIVER, false, now + RECEIVER_EVERY));
+        assert!(st.due(RECEIVER, true, now) && st.due(CABLE, false, now));
     }
 
     #[test]
