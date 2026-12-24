@@ -117,7 +117,7 @@ fn lookup_model(vid: u16, pid: u16, product_name: &str) -> Option<(String, bool,
         0x373B if !matches!(pid, 0x1154 | 0x1155) => {
             let name = if product_name.is_empty() { format!("ATK Mouse {pid:04X}") } else { product_name.to_owned() };
             let wireless = !name.to_lowercase().contains("wired");
-            Some((name, wireless, 36_000, 8000, false, true))
+            Some((name, wireless, if ultra(vid, pid) { ULTRA_DPI_MAX } else { 36_000 }, 8000, false, true))
         }
         0x3710 if !matches!(pid, 0x3404 | 0x3409 | 0x3410 | 0x5402 | 0x5403 | 0x5405 | 0x5406 | 0x7401) => {
             let name = if product_name.is_empty() { format!("Pulsar Mouse {pid:04X}") } else { product_name.to_owned() };
@@ -193,6 +193,41 @@ pub fn encode_dpi_stage(dpi: u16) -> Option<[u8; 4]> {
     Some([lo, lo, hi, crc])
 }
 
+/// The ATK X1 Ultimate 2.0 on its 8K receiver and its cable: its PAW3950 Ultra keeps DPI in steps of
+/// 10 with switches for the higher ranges, not in the steps of 50 above. Layout as ATK HUB writes it,
+/// frames measured by the mouse's owner (gjhwssg, #1323). Other mice on that receiver use it too.
+fn ultra(vid: u16, pid: u16) -> bool {
+    vid == 0x373B && matches!(pid, 0x11D9 | 0x11B6)
+}
+
+const ULTRA_DPI_MIN: u16 = 100;
+const ULTRA_DPI_MAX: u16 = 42_000;
+
+fn decode_ultra_stage(b: &[u8]) -> Option<u16> {
+    let &[x, y, ex, crc] = b.first_chunk::<4>()?;
+    if CSUM_TARGET.wrapping_sub(x.wrapping_add(y).wrapping_add(ex)) != crc {
+        return None;
+    }
+    let raw = u32::from(x) | u32::from(ex >> 2 & 0x03) << 8;
+    let v = if ex & 0x02 != 0 { raw * 50 + 10_050 } else { (raw + 1) * 10 };
+    let v = if ex & 0x01 != 0 { v * 2 } else { v };
+    u16::try_from(v).ok().filter(|v| (ULTRA_DPI_MIN..=60_000).contains(v))
+}
+
+/// None for a value the mouse cannot hold: steps of 10 up to 10,000, of 50 up to 30,000, then 100.
+fn encode_ultra_stage(dpi: u16) -> Option<[u8; 4]> {
+    let (raw, range) = match dpi {
+        ULTRA_DPI_MIN..=10_000 => (dpi / 10 - 1, 0),
+        10_050..=30_000 => ((dpi - 10_050) / 50, 0x22),
+        30_001..=60_000 => ((dpi / 2 - 10_050) / 50, 0x33),
+        _ => return None,
+    };
+    let (lo, hi) = (raw as u8, (raw >> 8) as u8 & 0x03);
+    let ex = hi << 2 | hi << 6 | range;
+    let stage = [lo, lo, ex, CSUM_TARGET.wrapping_sub(lo.wrapping_add(lo).wrapping_add(ex))];
+    (decode_ultra_stage(&stage) == Some(dpi)).then_some(stage)
+}
+
 pub fn decode_polling_rate(encoded: u8) -> Option<u16> {
     match encoded {
         1 => Some(1000),
@@ -248,14 +283,14 @@ fn write_flash(io: &dyn HidIo, addr: u16, data: &[u8]) -> bool {
     exchange(io, &pkt).is_some_and(|r| r[1] == 0)
 }
 
-fn read_dpi_state(io: &dyn HidIo) -> Option<DpiState> {
+fn read_dpi_state(io: &dyn HidIo, ultra: bool) -> Option<DpiState> {
     let hdr = read_flash(io, 0x00, 10)?;
     let count = usize::from(unpack_scalar(hdr[2], hdr[3])?).clamp(1, 5);
     let active = usize::from(unpack_scalar(hdr[4], hdr[5])?);
     let mut vals = Vec::with_capacity(count);
     for i in 0..count {
         let raw = read_flash(io, ADDR_DPI_STAGES + (i as u16) * 4, 4)?;
-        vals.push(decode_dpi_stage(&raw)?);
+        vals.push(if ultra { decode_ultra_stage(&raw) } else { decode_dpi_stage(&raw) }?);
     }
     make_dpi_state(&vals, active)
 }
@@ -280,7 +315,8 @@ impl FamilyDriver for CompXFlashDriver {
             let hs = build_packet(CMD_HANDSHAKE, 0, &HANDSHAKE_KEY);
             let _ = exchange(io, &hs);
         }
-        let dpi = read_dpi_state(io)?;
+        let ultra = ultra(coll.vid, coll.pid);
+        let dpi = read_dpi_state(io, ultra)?;
         let battery = exchange(io, &build_packet(CMD_BATTERY, 0, &[])).and_then(|r| {
             if r[1] == 0 && r[5] <= 100 { Some((i32::from(r[5]), r[6] != 0)) } else { None }
         });
@@ -289,7 +325,7 @@ impl FamilyDriver for CompXFlashDriver {
             family: FAMILY.into(),
             model,
             connection: if wireless { "2.4 GHz receiver" } else { "USB cable" }.into(),
-            dpi: Some((50, dpi_max, 50)),
+            dpi: Some((if ultra { ULTRA_DPI_MIN } else { 50 }, dpi_max, 50)),
             dpi_writable: true,
             polling_rates: rates,
             polling_writable: true,
@@ -304,36 +340,39 @@ impl FamilyDriver for CompXFlashDriver {
 
     fn change_dpi(&self, coll: &HidColl, io: &dyn HidIo, change: StageChange) -> Option<DpiState> {
         let (_, _, dpi_max, _, _, _) = lookup_model(coll.vid, coll.pid, &crate::hid::product_string(coll))?;
-        let cur = read_dpi_state(io)?;
+        let ultra = ultra(coll.vid, coll.pid);
+        let cur = read_dpi_state(io, ultra)?;
         let mut vals: Vec<u16> = cur.stages.iter().map(|s| s.1).collect();
         let mut active = cur.active;
-        if !apply_stage_change(&mut vals, &mut active, change, 50, dpi_max, 50, 5) {
+        if !apply_stage_change(&mut vals, &mut active, change, if ultra { ULTRA_DPI_MIN } else { 50 }, dpi_max, 50, 5) {
             return None;
         }
+        // All of them before the first write: a value the mouse cannot hold changes nothing.
+        let stages = vals.iter().map(|&dpi| if ultra { encode_ultra_stage(dpi) } else { encode_dpi_stage(dpi) }).collect::<Option<Vec<_>>>()?;
         // Only what changes: a mouse with more stages than the five shown here keeps its count.
         if (vals.len() != cur.stages.len() && !write_flash(io, ADDR_STAGE_COUNT, &scalar_pair(vals.len() as u8)))
             || (active != cur.active && !write_flash(io, ADDR_ACTIVE_STAGE, &scalar_pair(active as u8)))
         {
             return None;
         }
-        for (i, &dpi) in vals.iter().enumerate() {
-            let enc = encode_dpi_stage(dpi)?;
-            if !write_flash(io, ADDR_DPI_STAGES + (i as u16) * 4, &enc) {
+        for (i, enc) in stages.iter().enumerate() {
+            if !write_flash(io, ADDR_DPI_STAGES + (i as u16) * 4, enc) {
                 return None;
             }
         }
-        read_dpi_state(io).filter(|s| s.stages.len() == vals.len())
+        read_dpi_state(io, ultra).filter(|s| s.stages.len() == vals.len())
     }
 
-    fn select_dpi_stage(&self, _coll: &HidColl, io: &dyn HidIo, slot: usize) -> Option<DpiState> {
-        let cur = read_dpi_state(io)?;
+    fn select_dpi_stage(&self, coll: &HidColl, io: &dyn HidIo, slot: usize) -> Option<DpiState> {
+        let ultra = ultra(coll.vid, coll.pid);
+        let cur = read_dpi_state(io, ultra)?;
         if slot >= cur.stages.len() {
             return None;
         }
         if !write_flash(io, ADDR_ACTIVE_STAGE, &scalar_pair(slot as u8)) {
             return None;
         }
-        read_dpi_state(io).filter(|s| s.active == slot)
+        read_dpi_state(io, ultra).filter(|s| s.active == slot)
     }
 
     fn polling_rate(&self, coll: &HidColl, io: &dyn HidIo, requested: Option<u16>) -> Option<u16> {
@@ -394,6 +433,22 @@ mod tests {
 
     use super::*;
     use crate::drivers::openmouse::mock::{MockHid, coll};
+
+    #[test]
+    fn x1_ultimate_stages_as_measured() {
+        for (stage, dpi) in [([0x4F, 0x4F, 0x00, 0xB7], 800), ([0x9F, 0x9F, 0x00, 0x17], 1600), ([0x2B, 0x2B, 0x44, 0xBB], 3000), ([0x27, 0x27, 0x00, 0x07], 400), ([0x3F, 0x3F, 0x44, 0x93], 3200), ([0x77, 0x77, 0x22, 0x45], 16_000)] {
+            assert_eq!(decode_ultra_stage(&stage), Some(dpi));
+            assert_eq!(encode_ultra_stage(dpi), Some(stage));
+        }
+        for dpi in [100, 850, 10_000, 10_050, 16_000, 30_000, 30_100, 42_000] {
+            assert_eq!(encode_ultra_stage(dpi).and_then(|s| decode_ultra_stage(&s)), Some(dpi));
+        }
+        for dpi in [0, 90, 805, 10_010, 30_050] {
+            assert_eq!(encode_ultra_stage(dpi), None, "{dpi}");
+        }
+        assert_eq!(decode_ultra_stage(&[0x4F, 0x4F, 0x00, 0xB6]), None);
+        assert!(ultra(0x373B, 0x11D9) && ultra(0x373B, 0x11B6) && !ultra(0x373B, 0x111A) && !ultra(0x3554, 0x11D9));
+    }
 
     #[test]
     fn compx_fallback_only_for_devices_that_name_themselves_mice() {
