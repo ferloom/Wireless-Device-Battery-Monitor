@@ -609,6 +609,21 @@ pub fn colls_of(vid: u16, pid: u16) -> Vec<HidColl> {
     hid::enum_hid().into_iter().filter(|c| c.vid == vid && c.pid == pid).collect()
 }
 
+/// Puts a product on the user's ignore list or takes it off (#1151). It counts from the next read.
+pub fn set_ignored(vid: u16, pid: u16, on: bool) -> bool {
+    let (key, value) = ("Software\\WirelessBattery", "IgnoreDevices");
+    let mut list = ignored_devices();
+    list.retain(|id| *id != (vid, pid));
+    if on {
+        list.push((vid, pid));
+    }
+    if list.is_empty() {
+        crate::util::reg_delete_value(key, value);
+        return !is_ignored(vid, pid);
+    }
+    crate::util::reg_set_string(key, value, &list.iter().map(|(v, p)| format!("{v:04X}:{p:04X}")).collect::<Vec<_>>().join(","))
+}
+
 /// Whether the user's ignore list contains this (vid, pid).
 pub fn is_ignored(vid: u16, pid: u16) -> bool {
     ignored_devices().contains(&(vid, pid))
