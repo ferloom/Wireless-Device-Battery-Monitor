@@ -32,21 +32,26 @@ const CHARGING: u8 = 0x03;
 const FULL: u8 = 0x04;
 const REPLY_MS: u64 = 1500;
 /// The V9 Turbo+'s dongle takes no request for minutes while the headset plays (#1305), so its silence
-/// is not "off" until this long after the last level. A headset that is off says so (state 1A).
+/// is never "off": a headset that is off says so (state 1A), and the dongle goes with its receiver.
 const SILENT_PID: u16 = 0x600A;
-const SILENT_SEC: u64 = 600;
 const OFF: u8 = 0x1A;
-static LAST: Mutex<Option<((i32, bool, bool), u64)>> = Mutex::new(None);
+/// What the V9 Turbo+ said last (None = off), and when; None before its first answer.
+static LAST: Mutex<Said> = Mutex::new(None);
+type Said = Option<Option<((i32, bool, bool), u64)>>;
+
+/// A connected status without a level from this device means "no answer yet": the saved level is shown.
+pub fn shows_saved_level(vid: u16, pid: u16) -> bool {
+    (vid, pid) == (VID, SILENT_PID)
+}
 
 fn parse_off(r: &[u8]) -> bool {
     r.len() >= 4 && r[..2] == REQUEST[..2] && r[3] == OFF
 }
 
-/// What to show for `answer` (None = silence, Some(None) = off), and since when it is known.
-fn settle(last: &mut Option<((i32, bool, bool), u64)>, answer: Option<Option<(i32, bool, bool)>>, now: u64) -> Option<((i32, bool, bool), u64)> {
-    match answer {
-        Some(level) => *last = level.map(|l| (l, now)),
-        None => *last = last.filter(|(_, at)| now.saturating_sub(*at) < SILENT_SEC),
+/// What is known after `answer` (None = silence, Some(None) = off).
+fn settle(last: &mut Said, answer: Option<Option<(i32, bool, bool)>>, now: u64) -> Said {
+    if let Some(level) = answer {
+        *last = Some(level.map(|l| (l, now)));
     }
     *last
 }
@@ -84,8 +89,9 @@ fn poll_model(ctx: &mut PollContext, pid: u16, key: &str, name: &str) {
         let answer = colls.iter().find_map(|c| HidDev::open(c)?.ask(&REQUEST, REPLY_MS, |r| if parse_off(r) { Some(None) } else { parse(r).map(Some) }));
         let shown = settle(&mut LAST.lock().unwrap_or_else(|e| e.into_inner()), answer, crate::history::now_secs());
         let s = match shown {
-            Some(((percent, charging, full), at)) => DeviceStatus { percent, charging, full, measured_at: Some(at), ..base },
-            None => DeviceStatus { connected: false, ..base },
+            Some(Some(((percent, charging, full), at))) => DeviceStatus { percent, charging, full, measured_at: Some(at), ..base },
+            Some(None) => DeviceStatus { connected: false, ..base },
+            None => base,
         };
         ctx.add(s, VID, pid);
         return;
@@ -106,12 +112,11 @@ mod tests {
         let level = (80, false, false);
         let mut last = None;
         assert_eq!(settle(&mut last, None, 5), None);
-        assert_eq!(settle(&mut last, Some(Some(level)), 10), Some((level, 10)));
-        assert_eq!(settle(&mut last, None, 10 + SILENT_SEC - 1), Some((level, 10)));
-        assert_eq!(settle(&mut last, None, 10 + SILENT_SEC), None);
-        settle(&mut last, Some(Some(level)), 700);
+        assert_eq!(settle(&mut last, Some(Some(level)), 10), Some(Some((level, 10))));
+        assert_eq!(settle(&mut last, None, 100_000), Some(Some((level, 10))));
         assert!(parse_off(&[0x55, 0x65, 0x00, 0x1A]) && !parse_off(&[0x55, 0x65, 0x64, 0x02]));
-        assert_eq!(settle(&mut last, Some(None), 701), None);
+        assert_eq!(settle(&mut last, Some(None), 100_001), Some(None));
+        assert_eq!(settle(&mut last, None, 100_002), Some(None));
     }
 
     #[test]

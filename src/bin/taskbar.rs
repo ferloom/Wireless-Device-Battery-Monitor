@@ -47,6 +47,7 @@ use batteryhub::dashboard::{MouseSetting, MouseSettingReading, MouseSettingReque
 use batteryhub::i18n::{n_, tr, trf};
 use batteryhub::settings;
 use batteryhub::stats::fmt_hours;
+use batteryhub::tray_probe::{slid_away, taskbar_autohides};
 use batteryhub::ui::{self, rgb, split};
 use batteryhub::{DeviceKind, DeviceStatus};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -8276,7 +8277,7 @@ impl App {
     /// receiver is remembered for quick checks.
     fn merge(&mut self, mut fresh: Vec<DeviceStatus>) {
         for s in &mut fresh {
-            if s.connected && s.percent < 0 && s.hw.is_some_and(|(v, p)| batteryhub::drivers::rapoo::is_live_listener(v, p)) {
+            if s.connected && s.percent < 0 && s.hw.is_some_and(|(v, p)| batteryhub::drivers::rapoo::is_live_listener(v, p) || batteryhub::drivers::mchose_x9::shows_saved_level(v, p)) {
                 if let Some(prev) = self.devices.get(&s.key).map(|t| &t.status).filter(|prev| prev.percent >= 0) {
                     s.percent = prev.percent;
                     s.charging = prev.charging;
@@ -10197,26 +10198,6 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
-/// `r` reaches outside `screen`.
-fn off_screen(r: RECT, screen: RECT) -> bool {
-    r.left < screen.left || r.top < screen.top || r.right > screen.right || r.bottom > screen.bottom
-}
-
-/// A taskbar that hides itself is hidden or on its way: partly off its monitor. What looks wrong
-/// about it then (its buttons, its region, its room) says nothing about where the widgets belong,
-/// and its child widgets move with it by themselves. Acting on it took the copies on other monitors
-/// away, so they came back after the taskbar had slid up (#901).
-fn slid_away(bar: HWND) -> bool {
-    if !taskbar_autohides() {
-        return false;
-    }
-    unsafe {
-        let mut r = RECT::default();
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetWindowRect(bar, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && off_screen(r, mi.rcMonitor)
-    }
-}
-
 /// `strip` is still a widget of ours on `bar`, of the wanted kind: a child of it, or a popup it owns.
 fn strip_on(bar: HWND, strip: HWND, child: bool) -> bool {
     // GetParent gives a child's parent and a popup's owner.
@@ -10665,16 +10646,6 @@ fn dbg_log(msg: &str) {
 }
 
 /// The right-click menu (strip and fallback icons): per-device warning levels, refresh options, exit.
-/// The taskbar is set to hide automatically.
-fn taskbar_autohides() -> bool {
-    use windows::Win32::UI::Shell::{ABM_GETSTATE, APPBARDATA, SHAppBarMessage};
-    thread_local!(static SEEN: LastSeen = const { Cell::new(None) });
-    recently(&SEEN, || {
-        let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
-        unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) & 0x1 != 0 } // ABS_AUTOHIDE
-    })
-}
-
 /// Window that owns the context menu. A right-click on the widget inside a taskbar gives the menu to
 /// that widget (a child of the taskbar): the taskbar then is the active window and stays shown while
 /// the menu is open, also when it hides itself automatically (it hid and took the menu along when our
@@ -15048,6 +15019,7 @@ mod tests {
     fn a_hidden_taskbar_reaches_outside_its_monitor() {
         let r = |left, top, right, bottom| RECT { left, top, right, bottom };
         let screen = r(-1080, -441, 0, 1479);
+        use batteryhub::tray_probe::off_screen;
         assert!(!off_screen(r(-1080, 1431, 0, 1479), screen)); // shown
         assert!(off_screen(r(-1080, 1450, 0, 1498), screen)); // sliding
         assert!(off_screen(r(-1080, 1477, 0, 1525), screen)); // hidden, 2 px left

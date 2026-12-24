@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::core::{BOOL, w};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{
@@ -112,7 +113,7 @@ fn best_tray_edge(rects: &[(RECT, bool)], bar: RECT, vertical: bool) -> Option<i
 /// What is known after a check found `from_right`: one that failed (Explorer was busy) keeps the edge
 /// known before, or the widgets of that taskbar would jump to an estimate or find no room.
 fn answered(old: Option<&Entry>, bar: (i32, i32, i32, i32), from_right: Option<i32>) -> Entry {
-    let before = old.filter(|e| e.bar == bar).and_then(|e| e.from_right);
+    let before = old.filter(|e| same_bar(e.bar, bar)).and_then(|e| e.from_right);
     Entry { bar, from_right: from_right.or(before), at: Instant::now(), dirty: false, failed: from_right.is_none() }
 }
 
@@ -165,7 +166,7 @@ pub fn tray_left(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32) -> TrayEdge 
         let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let c = g.get_or_insert_with(Cache::default);
         match c.known.get(&key) {
-            Some(e) => (e.from_right.map_or(TrayEdge::Unknown, |d| TrayEdge::Known(hi - d)), e.dirty || e.bar != r || e.at.elapsed() >= if e.failed { RETRY } else { REFRESH }),
+            Some(e) => (e.from_right.map_or(TrayEdge::Unknown, |d| TrayEdge::Known(hi - d)), (e.dirty || !same_bar(e.bar, r) || e.at.elapsed() >= if e.failed { RETRY } else { REFRESH }) && !(e.from_right.is_some() && same_bar(e.bar, r) && slid_away(bar))),
             None => {
                 let since = *c.asked.entry(key).or_insert_with(Instant::now);
                 (if since.elapsed() < FIRST_WAIT { TrayEdge::Pending } else { TrayEdge::Unknown }, true)
@@ -312,6 +313,8 @@ struct LeftEntry {
     at: Instant,
     /// LEFT_GEN when it was checked.
     generation: u32,
+    /// The taskbar was hidden then: asked again once it is up.
+    hidden: bool,
 }
 
 static LEFT: Mutex<Option<HashMap<isize, LeftEntry>>> = Mutex::new(None);
@@ -466,7 +469,9 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
         let mut g = LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
         match m.get(&key) {
-            Some(e) if same_bar(e.bar, r) => (Some(e.items.clone()), e.at.elapsed() >= max_age || e.generation != generation),
+            // Hidden, or on its way: what it says of its buttons then is wrong, and the widgets slid to
+            // other places and back each time it came up (#1365). Asked once it is up.
+            Some(e) if same_bar(e.bar, r) => (Some(e.items.clone()), (e.hidden || e.at.elapsed() >= max_age || e.generation != generation) && !slid_away(bar)),
             _ => (None, true),
         }
     };
@@ -481,6 +486,7 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
                 (labelled, tray, widgets)
             };
             let spans = |l: &[(i32, i32, _)]| l.iter().map(|&(l, r, _)| (l, r)).collect::<Vec<_>>();
+            let was_away = slid_away(HWND(key as *mut _));
             let (mut labelled, mut tray, mut widgets) = probe();
             // The icons slide (and overshoot) when one comes or goes: a widget that followed an
             // answer from the middle of that bounced. Something moved: look until it stands still.
@@ -496,22 +502,25 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
                     }
                 }
             }
+            // It went away while it was asked: the answer known before stays, and it is asked again.
+            let hidden = was_away || slid_away(HWND(key as *mut _));
             let blind = labelled.is_empty() && tray.is_empty();
             let changed = {
                 let mut g = LEFT.lock().unwrap_or_else(|e| e.into_inner());
                 let m = g.get_or_insert_with(HashMap::new);
                 let old = m.get(&key).filter(|o| same_bar(o.bar, r)).map(|o| (o.items.clone(), o.widgets.clone()));
-                let items = settled(old.as_ref().map(|o| o.0.as_slice()), labelled.iter().map(|&(l, r, _)| (l, r)).collect(), &tray);
+                let blind = blind || hidden && old.is_some();
+                let items = settled(old.as_ref().map(|o| o.0.as_slice()), hidden, labelled.iter().map(|&(l, r, _)| (l, r)).collect(), &tray);
                 // An answer that saw nothing keeps the Widgets button known before, like the items.
                 let widgets = if blind { old.map(|o| o.1).unwrap_or_default() } else { widgets };
-                let old = m.insert(key, LeftEntry { bar: r, items: items.clone(), widgets, at: Instant::now(), generation });
+                let old = m.insert(key, LeftEntry { bar: r, items: items.clone(), widgets, at: Instant::now(), generation, hidden });
                 m.retain(|_, e| e.at.elapsed() < Duration::from_secs(600));
                 old.is_none_or(|o| o.items != items || !same_bar(o.bar, r))
             };
             // A microphone / location / camera icon can appear without any task button changing.
             // Every cached tray edge is then out of date, including the other monitors'. An answer
             // that saw nothing (see `settled`) tells nothing about them either.
-            let tray_changed = !blind && {
+            let tray_changed = !blind && !hidden && {
                 let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 let c = g.get_or_insert_with(Cache::default);
                 let old = c.tray.insert(key, tray.clone());
@@ -540,12 +549,43 @@ fn same_bar(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 == b.0 && a.2 == b.2 && a.3 - a.1 == b.3 - b.1
 }
 
+/// `r` reaches outside `screen`.
+pub fn off_screen(r: RECT, screen: RECT) -> bool {
+    r.left < screen.left || r.top < screen.top || r.right > screen.right || r.bottom > screen.bottom
+}
+
+/// The taskbar is set to hide automatically. Asked often, looked at once in a placement tick.
+pub fn taskbar_autohides() -> bool {
+    use windows::Win32::UI::Shell::{ABM_GETSTATE, APPBARDATA, SHAppBarMessage};
+    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, value)) = seen.filter(|s| s.0.elapsed() < Duration::from_millis(900)) {
+        return value;
+    }
+    let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    let value = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) & 0x1 != 0 }; // ABS_AUTOHIDE
+    *seen = Some((Instant::now(), value));
+    value
+}
+
+/// A taskbar that hides itself is hidden or on its way: partly off its monitor. What looks wrong
+/// about it then (its buttons, its region, its room) says nothing about where the widgets belong,
+/// and its child widgets move with it by themselves. Acting on it took the copies on other monitors
+/// away, so they came back after the taskbar had slid up (#901).
+pub fn slid_away(bar: HWND) -> bool {
+    unsafe {
+        let mut r = RECT::default();
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetWindowRect(bar, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && off_screen(r, mi.rcMonitor) && taskbar_autohides()
+    }
+}
+
 /// The taskbar's items after an answer: a taskbar always has its Start button, so an answer
 /// with no items and no notification-area icons is UI Automation not seeing it (hidden, or
 /// being laid out again), and the items known before (`old`) stay.
-fn settled(old: Option<&[(i32, i32)]>, items: Vec<(i32, i32)>, tray: &[(i32, i32)]) -> Vec<(i32, i32)> {
+fn settled(old: Option<&[(i32, i32)]>, hidden: bool, items: Vec<(i32, i32)>, tray: &[(i32, i32)]) -> Vec<(i32, i32)> {
     match old {
-        Some(old) if items.is_empty() && tray.is_empty() => old.to_vec(),
+        Some(old) if hidden || items.is_empty() && tray.is_empty() => old.to_vec(),
         _ => items,
     }
 }
@@ -622,7 +662,7 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>, 
                     tray.push((b.left, b.right));
                     continue;
                 }
-                if class.starts_with("BatteryHub") || matches!(class.as_str(), "TrayNotifyWnd" | "ReBarWindow32" | "MSTaskSwWClass" | "MSTaskListWClass") {
+                if class.starts_with("BatteryHub") || is_container(&class) {
                     continue;
                 }
                 // Class / automation id / name: what covered the widget, in the log (BH_DEBUG).
@@ -651,6 +691,12 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>, 
     }
 }
 
+/// Windows of a Windows 10 taskbar that only hold its buttons (each is an element of its own). A
+/// toolbar with nothing in it, put there to centre the icons, kept the widget off the left side.
+fn is_container(class: &str) -> bool {
+    matches!(class, "TrayNotifyWnd" | "ReBarWindow32" | "MSTaskSwWClass" | "MSTaskListWClass" | "ToolbarWindow32" | "SysPager")
+}
+
 /// Removes the items lying inside a notification-area element: a third-party tray icon holds an
 /// `Image` with no id of its own, which would count as something in the widget's way whenever the
 /// notification area changes width (#822).
@@ -661,6 +707,12 @@ fn drop_inside_tray(items: &mut Vec<(i32, i32, String)>, tray: &[(i32, i32)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_toolbar_is_no_item() {
+        assert!(is_container("ToolbarWindow32") && is_container("SysPager"));
+        assert!(!is_container("") && !is_container("Start") && !is_container("Taskbar.TaskListButtonAutomationPeer"));
+    }
 
     #[test]
     fn a_failed_check_keeps_the_known_tray_edge() {
@@ -777,12 +829,14 @@ mod tests {
     fn an_empty_answer_keeps_the_items_known_before() {
         let known = vec![(0, 55), (55, 99), (1434, 1586)];
         // UI Automation saw nothing (taskbar hidden, or being laid out again): not an answer.
-        assert_eq!(settled(Some(&known), vec![], &[]), known);
+        assert_eq!(settled(Some(&known), false, vec![], &[]), known);
+        // Hidden: some of its buttons are missing from the answer (#1365).
+        assert_eq!(settled(Some(&known), true, vec![(0, 55)], &[]), known);
         // A real answer replaces them, also one with only notification-area icons.
-        assert_eq!(settled(Some(&known), vec![(0, 55)], &[]), vec![(0, 55)]);
-        assert_eq!(settled(Some(&known), vec![], &[(1598, 1630)]), Vec::<(i32, i32)>::new());
+        assert_eq!(settled(Some(&known), false, vec![(0, 55)], &[]), vec![(0, 55)]);
+        assert_eq!(settled(Some(&known), false, vec![], &[(1598, 1630)]), Vec::<(i32, i32)>::new());
         // Nothing known yet: the empty answer is all there is.
-        assert_eq!(settled(None, vec![], &[]), Vec::<(i32, i32)>::new());
+        assert_eq!(settled(None, false, vec![], &[]), Vec::<(i32, i32)>::new());
     }
 
     #[test]
