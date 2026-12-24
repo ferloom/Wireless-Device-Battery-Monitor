@@ -178,24 +178,33 @@ fn usage(pid: u32) -> Option<(u64, u64)> {
     }
 }
 
-/// A Windows performance counter with one value per instance, over `wait`.
-pub fn counter(path: windows::core::PCWSTR, wait: Duration) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
-    unsafe {
-        let mut query = PDH_HQUERY::default();
-        if PdhOpenQueryW(None, 0, &mut query) != 0 {
-            return out;
+/// A Windows performance counter with one value per instance, kept open between two reads.
+pub struct Counter(PDH_HQUERY, PDH_HCOUNTER);
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.0) };
+    }
+}
+
+impl Counter {
+    pub fn open(path: windows::core::PCWSTR) -> Option<Self> {
+        let mut c = Self(PDH_HQUERY::default(), PDH_HCOUNTER::default());
+        unsafe {
+            (PdhOpenQueryW(None, 0, &mut c.0) == 0 && PdhAddEnglishCounterW(c.0, path, 0, &mut c.1) == 0 && PdhCollectQueryData(c.0) == 0).then_some(c)
         }
-        let mut c = PDH_HCOUNTER::default();
-        if PdhAddEnglishCounterW(query, path, 0, &mut c) == 0 {
-            PdhCollectQueryData(query);
-            std::thread::sleep(wait);
-            PdhCollectQueryData(query);
+    }
+
+    /// The values since the previous read (or `open`).
+    pub fn read(&self) -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        unsafe {
+            PdhCollectQueryData(self.0);
             let (mut bytes, mut count) = (0u32, 0u32);
-            PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
+            PdhGetFormattedCounterArrayW(self.1, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
             let mut buf = vec![0u64; bytes as usize / 8 + 1];
             let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if bytes > 0 && PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items)) == 0 {
+            if bytes > 0 && PdhGetFormattedCounterArrayW(self.1, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items)) == 0 {
                 for item in std::slice::from_raw_parts(items, count as usize) {
                     if let Ok(name) = item.szName.to_string() {
                         out.push((name, item.FmtValue.Anonymous.doubleValue));
@@ -203,9 +212,15 @@ pub fn counter(path: windows::core::PCWSTR, wait: Duration) -> Vec<(String, f64)
                 }
             }
         }
-        PdhCloseQuery(query);
+        out
     }
-    out
+}
+
+/// The same over `wait`.
+pub fn counter(path: windows::core::PCWSTR, wait: Duration) -> Vec<(String, f64)> {
+    let Some(c) = Counter::open(path) else { return Vec::new() };
+    std::thread::sleep(wait);
+    c.read()
 }
 
 fn pid_of(instance: &str) -> Option<u32> {

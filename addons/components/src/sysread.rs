@@ -14,8 +14,10 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::Power::{CM_POWER_DATA, PowerDeviceD0};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::core::w;
 
 use crate::sdi::DevSet;
+use crate::top::Counter;
 
 /// What the user has switched on.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -53,6 +55,8 @@ pub struct Sample {
 pub struct Reader {
     want: Wanted,
     cpu_prev: Option<(u64, u64)>,
+    /// Task Manager's own figure for the processor; None inside: this Windows has none.
+    cpu_utility: Option<Option<Counter>>,
     gpu: Gpu,
     card_temp: GpuTemperature,
     net_prev: Option<(NetworkCounters, Instant)>,
@@ -64,6 +68,7 @@ impl Reader {
         // The loads are counted between two reads: primed, so the first answer has them.
         if want.cpu && self.cpu_prev.is_none() {
             cpu_load(&mut self.cpu_prev);
+            self.cpu_utility = Some(Counter::open(w!(r"\Processor Information(_Total)\% Processor Utility")));
         }
         if want.gpu && self.gpu.last.is_none() {
             self.gpu.sample(false);
@@ -95,9 +100,11 @@ impl Reader {
             self.gpu = Gpu::default();
         }
         if want.cpu {
-            out.cpu = cpu_load(&mut self.cpu_prev);
+            let busy = cpu_load(&mut self.cpu_prev);
+            out.cpu = self.cpu_utility.iter().flatten().find_map(|c| utility(&c.read())).or(busy);
         } else {
             self.cpu_prev = None;
+            self.cpu_utility = None;
         }
         out.mem = want.mem.then(memory_load).flatten();
         out.cpu_temp = want.cpu_temp.then(crate::cputemp::read).flatten();
@@ -134,6 +141,12 @@ fn cpu_load(prev: &mut Option<(u64, u64)>) -> Option<i32> {
     *prev = Some((busy, total));
     let (db, dt) = (busy.saturating_sub(prev_busy) as f64, total.saturating_sub(prev_total) as f64);
     (dt > 0.0).then(|| (db / dt * 100.0).round().clamp(0.0, 100.0) as i32)
+}
+
+/// Percent from the counter that weighs the clock speed in, as Task Manager does (#1362). Above the
+/// base clock it goes past 100.
+fn utility(values: &[(String, f64)]) -> Option<i32> {
+    values.first().filter(|v| v.1.is_finite()).map(|v| (v.1.round() as i32).clamp(0, 100))
 }
 
 fn filetime(t: &FILETIME) -> u64 {
@@ -208,6 +221,8 @@ const ASK_ALL_EVERY: u32 = 15;
 struct Gpu {
     last: Option<(Instant, EngineTimes)>,
     reads: u32,
+    /// Windows' own counter, only on a computer whose 3D engine has no running time (#1362).
+    counter: Option<Counter>,
 }
 
 impl Gpu {
@@ -219,7 +234,7 @@ impl Gpu {
         let now = Instant::now();
         let (times, cards) = engine_times(before);
         let mut active = Vec::new();
-        let load = self.last.as_ref().and_then(|(at, before)| {
+        let mut load = self.last.as_ref().and_then(|(at, before)| {
             busiest(before, &times, now.duration_since(*at), |adapter| {
                 if track_activity
                     && let Some((_, pci)) = cards.iter().find(|(id, _)| *id == adapter)
@@ -229,9 +244,32 @@ impl Gpu {
                 }
             })
         });
+        if all && self.counter.is_none() && blind_3d(&times) {
+            self.counter = Counter::open(w!(r"\GPU Engine(*)\Utilization Percentage"));
+        } else if let Some(c) = &self.counter {
+            load = load.max(engine_load(&c.read()));
+        }
         self.last = Some((now, times));
         (load, active)
     }
+}
+
+/// Some card's first engine, the 3D one, has never run although others of it have: with hardware
+/// scheduling some NVIDIA drivers give no running time for it.
+fn blind_3d(times: &EngineTimes) -> bool {
+    times.iter().any(|&(card, engine, time)| engine == 0 && time == 0 && times.iter().any(|t| t.0 == card && t.2 > 0))
+}
+
+/// The busiest engine of the counter's instances, "pid_4_luid_0x0_0xF384_phys_0_eng_0_engtype_3D": one
+/// for each program on it.
+fn engine_load(values: &[(String, f64)]) -> Option<i32> {
+    let mut engines: BTreeMap<&str, f64> = BTreeMap::new();
+    for (name, percent) in values {
+        if let Some(at) = name.find("luid_") {
+            *engines.entry(&name[at..]).or_default() += percent;
+        }
+    }
+    engines.into_values().max_by(f64::total_cmp).map(|p| (p.round() as i32).clamp(0, 100))
 }
 
 /// The share of `elapsed` the busiest engine ran, in percent.
@@ -449,6 +487,22 @@ fn deci_celsius(value: u32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_3d_engine_without_running_time_is_read_from_the_counter() {
+        // The RTX 5070 of #1362: only its video and copy engines have a time.
+        assert!(blind_3d(&vec![(1, 0, 0), (1, 1, 50), (1, 9, 700)]));
+        // A card that sleeps, beside one that works.
+        assert!(!blind_3d(&vec![(1, 0, 0), (1, 1, 0), (2, 0, 900), (2, 1, 0)]));
+        let v = |name: &str, p| (name.to_string(), p);
+        let load = engine_load(&[
+            v("pid_4_luid_0x00000000_0x0000F384_phys_0_eng_0_engtype_3D", 30.2),
+            v("pid_812_luid_0x00000000_0x0000F384_phys_0_eng_0_engtype_3D", 19.8),
+            v("pid_812_luid_0x00000000_0x0000F384_phys_0_eng_9_engtype_Copy", 1.0),
+        ]);
+        assert_eq!((load, engine_load(&[])), (Some(50), None));
+        assert_eq!((utility(&[v("_Total", 102.7)]), utility(&[])), (Some(100), None));
+    }
 
     #[test]
     fn busiest_engine() {
