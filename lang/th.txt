@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = การใช้งานต่างกันมาก: ระหว่าง {short} ถึง {long} เฉลี่ย {rate}
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = ระดับที่กระโดดอย่างกะทันหัน (มากกว่า 10% ในครั้งเดียวบนอุปกรณ์ที่ปกติเปลี่ยนทีละน้อย) ไม่นับเป็นการใช้งาน เมื่อมีตั้งแต่สามช่วงขึ้นไป ช่วงที่ใช้แบตเตอรี่เร็วหรือช้ากว่าปกติเกินสามเท่าจะถูกตัดออก หากที่เหลือยังต่างกันมาก เวลาที่เหลือจะแสดงพร้อมช่วง
 Translate the add-on: a file for each language = แปลส่วนเสริม: หนึ่งไฟล์ต่อหนึ่งภาษา
+Ping = ปิง
+Ping of your servers, with a bar for every answer = ปิงของเซิร์ฟเวอร์ของคุณ พร้อมแถบสำหรับทุกการตอบกลับ

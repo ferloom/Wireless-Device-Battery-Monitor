@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = A használat nagyon eltérő: {short} és {long} között, átlagosan {rate}.
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = A szint hirtelen ugrása (egyszerre több mint 10% olyan eszköznél, amely általában kis lépésekben változik) nem számít használatnak. Legalább három munkamenetnél kimarad az, amely a szokásosnál több mint háromszor gyorsabban vagy lassabban merít. Ha a többi még mindig nagyon eltér, a hátralévő idő a tartományával együtt jelenik meg.
 Translate the add-on: a file for each language = A bővítmény fordítása: egy fájl minden nyelvhez
+Ping = Ping
+Ping of your servers, with a bar for every answer = A szerverei pingje, minden válaszhoz egy sávval

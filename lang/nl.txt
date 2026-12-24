@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = Het gebruik wisselt sterk: tussen {short} en {long}, gemiddeld {rate}.
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = Een plotselinge sprong van het niveau (meer dan 10% ineens bij een apparaat dat meestal in kleine stappen verandert) telt niet als gebruik. Vanaf drie sessies wordt een sessie die ruim drie keer sneller of langzamer leegloopt dan normaal weggelaten. Verschilt de rest nog sterk, dan wordt de resterende tijd met het bereik gegeven.
 Translate the add-on: a file for each language = De add-on vertalen: een bestand per taal
+Ping = Ping
+Ping of your servers, with a bar for every answer = De ping van je servers, met een balkje voor elk antwoord

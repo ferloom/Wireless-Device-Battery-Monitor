@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = 사용량 차이가 큽니다: {short}~{long}, 평균 {rate}.
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = 잔량이 갑자기 뛰는 경우(평소 조금씩 변하는 기기에서 한 번에 10% 초과)는 사용량으로 치지 않습니다. 세션이 세 개 이상이면 평소보다 세 배 넘게 빠르거나 느리게 닳은 세션은 제외합니다. 나머지도 차이가 크면 남은 시간을 범위와 함께 표시합니다.
 Translate the add-on: a file for each language = 추가 기능 번역: 언어마다 파일 하나
+Ping = 핑
+Ping of your servers, with a bar for every answer = 서버의 핑을 응답마다 막대로 표시

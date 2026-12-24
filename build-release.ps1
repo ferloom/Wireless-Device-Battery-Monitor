@@ -35,7 +35,7 @@ $setups = @{}
 # The official add-ons (addons\) are built first: BatteryHub is built knowing their checksums, so an
 # add-on installed from a file can be checked to be the real one.
 $arch = @{ 'x86_64-pc-windows-msvc' = 'x64'; 'aarch64-pc-windows-msvc' = 'aarch64' }
-$addons = @{ music = 'Music'; microphone = 'Microphone'; components = 'Components' }
+$addons = @{ music = 'Music'; microphone = 'Microphone'; components = 'Components'; ping = 'Ping' }
 # The add-ons of the earlier versions: this BatteryHub still takes them, with a warning.
 $now = 'v' + ((Get-Content VERSION -Raw).Trim() -replace '\.0$', '')
 $env:BH_ADDON_OLDER = (Get-ChildItem addons\dist -Directory -ErrorAction SilentlyContinue | Where-Object Name -ne $now | Sort-Object { [version]$_.Name.TrimStart('v') } | ForEach-Object {

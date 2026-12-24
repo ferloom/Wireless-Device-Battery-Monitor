@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = 使用量の差が大きいです: {short} から {long}、平均 {rate}。
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = 残量の急な変化 (普段は少しずつ変わるデバイスで一度に 10% を超えるもの) は使用量に数えません。セッションが 3 つ以上あるとき、普段より 3 倍を超えて速い、または遅いものは除きます。残りの差がまだ大きい場合は、残り時間を範囲つきで示します。
 Translate the add-on: a file for each language = アドオンを翻訳: 言語ごとに 1 ファイル
+Ping = Ping
+Ping of your servers, with a bar for every answer = サーバーの Ping を応答ごとのバーで表示

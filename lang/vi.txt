@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = Mức dùng thay đổi nhiều: từ {short} đến {long}, trung bình {rate}.
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = Mức pin nhảy đột ngột (hơn 10% một lúc trên thiết bị thường thay đổi từng bước nhỏ) không được tính là sử dụng. Khi có từ ba phiên trở lên, phiên hao pin nhanh hơn hoặc chậm hơn bình thường quá ba lần sẽ bị bỏ qua. Nếu phần còn lại vẫn khác nhau nhiều, thời gian còn lại được đưa ra kèm khoảng.
 Translate the add-on: a file for each language = Dịch tiện ích: một tệp cho mỗi ngôn ngữ
+Ping = Ping
+Ping of your servers, with a bar for every answer = Ping của các máy chủ, mỗi phản hồi một vạch

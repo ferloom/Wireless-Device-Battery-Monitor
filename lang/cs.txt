@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = Spotřeba se hodně liší: od {short} do {long}, průměrně {rate}.
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = Náhlý skok úrovně (více než 10 % najednou u zařízení, které se obvykle mění po malých krocích) se nepočítá jako spotřeba. Od tří relací se vynechá ta, která vybíjí více než třikrát rychleji nebo pomaleji než obvykle. Pokud se zbytek stále hodně liší, zbývající čas se uvádí s rozsahem.
 Translate the add-on: a file for each language = Přeložit doplněk: soubor pro každý jazyk
+Ping = Ping
+Ping of your servers, with a bar for every answer = Ping vašich serverů s proužkem pro každou odpověď

@@ -671,7 +671,7 @@ The official add-ons say and read the same lines, but are DLLs that BatteryHub d
 code, settings, texts and pictures are in them: a test keeps BatteryHub's own code free of them. They
 export
 
-- `bh_addon_manifest`: the manifest, with its `name`, `description` and `icon`. BatteryHub's own list of the three is
+- `bh_addon_manifest`: the manifest, with its `name`, `description` and `icon`. BatteryHub's own list of the four is
   only for showing those that are not installed yet;
 - `bh_addon_run`: the add-on, on a thread of its own, with one function to wait for a line and one
   to say a line;

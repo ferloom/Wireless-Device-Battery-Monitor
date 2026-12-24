@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = 用量差异很大：{short} 到 {long}，平均 {rate}。
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = 电量突然跳变（平时小幅变化的设备一次变化超过 10%）不计为使用。有三段或更多记录时，耗电速度比平时快或慢三倍以上的一段会被排除。如果其余记录差异仍然很大，剩余时间会附上范围。
 Translate the add-on: a file for each language = 翻译加载项：每种语言一个文件
+Ping = Ping
+Ping of your servers, with a bar for every answer = 显示服务器的 Ping，每次响应对应一个竖条

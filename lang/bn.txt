@@ -948,3 +948,5 @@ Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nC
 Use varies a lot: between {short} and {long}, at {rate} on average. = ব্যবহার অনেক আলাদা: {short} থেকে {long}, গড়ে {rate}।
 A sudden jump of the level (more than 10% at once on a device that usually moves in small steps) is not counted as use. With three sessions or more, one that drains over three times faster or slower than usual is left out. When the rest still differs a lot, the time left is given with its range. = স্তরের হঠাৎ লাফ (যে ডিভাইস সাধারণত ছোট ধাপে বদলায় তাতে একবারে 10%-এর বেশি) ব্যবহার হিসেবে গোনা হয় না। তিন বা তার বেশি সেশন থাকলে, যেটি স্বাভাবিকের চেয়ে তিন গুণের বেশি দ্রুত বা ধীরে খরচ করে সেটি বাদ যায়। বাকিগুলো তবুও অনেক আলাদা হলে বাকি সময় তার পরিসরসহ দেখানো হয়।
 Translate the add-on: a file for each language = অ্যাড-অন অনুবাদ করুন: প্রতিটি ভাষার জন্য একটি ফাইল
+Ping = পিং
+Ping of your servers, with a bar for every answer = আপনার সার্ভারগুলোর পিং, প্রতিটি উত্তরের জন্য একটি বার
