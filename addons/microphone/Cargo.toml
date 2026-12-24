@@ -2,7 +2,7 @@
 # Its version is BatteryHub's.
 [package]
 name = "batteryhub-addon-microphone"
-version = "3.0.1"
+version = "3.1.0"
 edition = "2024"
 
 [workspace]

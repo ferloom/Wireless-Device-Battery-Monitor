@@ -1,4 +1,4 @@
-# BatteryHub v3.0.1 (Rust)
+# BatteryHub v3.1 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,15 +6,15 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v3.0.1.exe` | Setup for normal PCs (Intel / AMD, x64) |
-| `BatteryHub-Setup-v3.0.1-arm64.exe` | Setup for Windows on ARM |
+| `BatteryHub-Taskbar-Setup-v3.1.exe` | Setup for normal PCs (Intel / AMD, x64) |
+| `BatteryHub-Setup-v3.1-arm64.exe` | Setup for Windows on ARM |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
 
-## New in v3.0.1
+## New in v3.1
 
-Fixes for what you reported after 3.0. Thank you for all the reports!
+Fixes for what you reported after 3.0, new devices and what you asked for. Thank you for all the reports!
 
 ### Fixed
 
@@ -29,12 +29,17 @@ Fixes for what you reported after 3.0. Thank you for all the reports!
 - **AJAZZ AK966** and other keyboards on the same receiver stayed "charging" after the cable was unplugged, by [Stormeni](https://github.com/Stormeni) (#451).
 - **HyperX Cloud Stinger Core Wireless** jumped between its level and 5 %.
 - **Logitech G435** (dongle `046D:0ADF`) is asked a second time when the first question gets no answer (#1368). Not confirmed yet.
-
 - **HyperX Cloud III S Wireless** and its relatives show that they are charging when you put the cable in (#1316). Not confirmed yet.
 - **Hide the % sign** no longer leaves a gap where the sign was, so the number stands centred (#1255).
+- **ATK X1 Ultimate 2.0:** its DPI was shown five times too high and would have been written wrong, with *Try to read unknown devices* on. Measured by [gjhwssg](https://github.com/gjhwssg) (#1323).
 
 ### Added
 
+- **A year of battery history** instead of 30 days, with a *1 year* chart. Statistics and the time left still come from the last 30 days.
+- **A dashed line in the charts** across the time when nothing was measured.
+- **Choose the install folder:** *Change folder...* in the setup, or `/DIR=D:\Apps` on the command line (#1291). An installed BatteryHub stays where it is when it updates.
+- **Don't read this device:** a button in *Help* → *Request support for a device...* that makes BatteryHub leave a device alone, e.g. a keyboard that wakes up or drops keys each time it is asked (#1151). The same button brings it back.
+- **MCHOSE A7 Pro:** DPI levels on the card and in *Mouse*, from the measurements of [lilinng-163](https://github.com/lilinng-163) (#1267).
 - **Disk** in the *Components* add-on: how busy the busiest disk is, off until you switch it on (#1307).
 - **Load and temperature in one widget:** `6% 44 °C` behind one icon, for the CPU and the GPU (*Components* settings, #1367).
 - **New values every** 2, 5, 10 or 30 seconds for a calmer taskbar (*Components* settings, #1095).
@@ -602,8 +607,8 @@ Many were not tried on hardware here. The full list with ids and notes is in the
 
 | Your PC | File |
 |---|---|
-| **Windows 10 / 11 on Intel or AMD** (almost every PC and laptop) | `BatteryHub-Taskbar-Setup-v3.0.1.exe` |
-| **Windows on ARM** (Snapdragon laptops such as Copilot+ PCs with Snapdragon X, Surface Pro X) | `BatteryHub-Setup-v3.0.1-arm64.exe` |
+| **Windows 10 / 11 on Intel or AMD** (almost every PC and laptop) | `BatteryHub-Taskbar-Setup-v3.1.exe` |
+| **Windows on ARM** (Snapdragon laptops such as Copilot+ PCs with Snapdragon X, Surface Pro X) | `BatteryHub-Setup-v3.1-arm64.exe` |
 
 Not sure? *Settings -> System -> About -> System type*: "x64-based processor" is the first file, "ARM-based processor" the second. There is no version for macOS or Linux.
 

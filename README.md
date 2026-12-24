@@ -1,6 +1,6 @@
 <p align="center"><img src="res/batteryhub.png" width="112" alt="BatteryHub icon"></p>
 
-<h1 align="center">BatteryHub v3.0.1</h1>
+<h1 align="center">BatteryHub v3.1</h1>
 
 <p align="center">
 <b>An ultra-lightweight Rust implementation of BatteryHub for Windows.</b><br>
@@ -76,10 +76,10 @@ in <b>about 1.5 MB of RAM</b> without add-ons.
 
 ## Download
 
-Get **`BatteryHub-Taskbar-Setup-v3.0.1.exe`** (or the ARM64 one, see below) from the [**latest release**](../../releases/latest), run it and click **Install**.
+Get **`BatteryHub-Taskbar-Setup-v3.1.exe`** (or the ARM64 one, see below) from the [**latest release**](../../releases/latest), run it and click **Install**.
 
 - No administrator rights needed (per-user install).
-- **Which file?** Normal PCs (Intel / AMD, x64): `BatteryHub-Taskbar-Setup-v3.0.1.exe`. Windows on ARM (Snapdragon and the like; *Settings → System → About → System type* says "ARM-based"): `BatteryHub-Setup-v3.0.1-arm64.exe`. Updates and *Install another version...* fetch the file of the same kind. The ARM64 build is made from the same source but has **not been tested on ARM hardware yet**; the CPU temperature there is the hottest thermal zone Windows reports (the whole chip's, not a core's), without a driver, and only where the PC has such zones.
+- **Which file?** Normal PCs (Intel / AMD, x64): `BatteryHub-Taskbar-Setup-v3.1.exe`. Windows on ARM (Snapdragon and the like; *Settings → System → About → System type* says "ARM-based"): `BatteryHub-Setup-v3.1-arm64.exe`. Updates and *Install another version...* fetch the file of the same kind. The ARM64 build is made from the same source but has **not been tested on ARM hardware yet**; the CPU temperature there is the hottest thermal zone Windows reports (the whole chip's, not a core's), without a driver, and only where the PC has such zones.
 - Already installed? Use *Check for updates...* in the right-click menu, or run the new setup and click **Update**.
 - It does not interfere with the original C++ BatteryHub if you have that installed too.
 - **Signed:** the program, the setup and the official add-ons are code-signed (see the [code signing policy](#code-signing-policy)). The certificate is new, so SmartScreen may still ask at first: *More info* → *Run anyway*.
@@ -125,8 +125,8 @@ Your warning levels, device names, options and battery history are kept either w
 - **Evening charging reminder** (off by default: *Settings* → *System* → *Evening charging reminder*): from the hour you choose (16:00–23:00) until 4 in the morning it tells you once which device is at or below your level (20–70%) and not charging. *Not while playing* and *Not while watching a video* (both **on**) hold it back until the game or the video is over, and it waits until you are at the computer; a voice call does not hold it back.
 - **Each device as its own widget**: the mouse, the headset and every other device get a widget of their own, to drag anywhere on its own. A widget you put somewhere by hand makes way for the taskbar's icons and comes back when they leave.
 - **Move several at once** (*Settings* → *Taskbar* → *Move several at once*): tick the widgets, then pick where they go (right, next to the icons, left, before the icons) or *Where I click*, which makes them follow the mouse side by side until you click. *Reset widget positions* in the same menu puts every widget back next to the clock.
-- **Device dashboard** (right-click a device → *Dashboard...*): a bar of all devices at the top to switch between them, level and state, a 24 h / 3-day / 7-day / 30-day chart with charging marked, the charge and discharge sessions, and statistics (typical battery life, time left, charge and discharge rates per hour). Where there is too little data it says so instead of guessing.
-- **30-day battery history:** one point per change (at least every 10 minutes), kept 30 days, in `%LOCALAPPDATA%\BatteryHub\Taskbar\History.bin`. Times when BatteryHub was not running stay empty: nothing is filled in. Times are stored in UTC and shown in the time zone Windows is set to, so moving to another country or a daylight-saving switch does not shift the history.
+- **Device dashboard** (right-click a device → *Dashboard...*): a bar of all devices at the top to switch between them, level and state, a 24 h / 3-day / 7-day / 30-day / 1-year chart with charging marked, the charge and discharge sessions, and statistics (typical battery life, time left, charge and discharge rates per hour). Where there is too little data it says so instead of guessing.
+- **A year of battery history:** one point per change (in the last 30 days at least every 10 minutes), kept for a year, in `%LOCALAPPDATA%\BatteryHub\Taskbar\History.bin`. Times when BatteryHub was not running are crossed by a dashed line: nothing is filled in. Statistics and the time left come from the last 30 days. Times are stored in UTC and shown in the time zone Windows is set to, so moving to another country or a daylight-saving switch does not shift the history.
 - **Rename a device** (shown everywhere in BatteryHub only; the device itself is not changed).
 - **Battery alerts** let you choose a Windows notification threshold per device (5% by default) independently of the icon colour, or turn the notification off. XInput controllers can also use a configurable vibration alert with a test button.
 - **Charging at a glance:** green ⚡ while charging, blue ⚡ at 100%, red percentage at or below the device's warning level (earbuds: each bud on its own).
@@ -354,7 +354,7 @@ If the slots are hidden, separated, or too narrow for the strip, BatteryHub uses
 
 Search it by name, brand or VID:PID. It also lists the devices that can't be supported for now, and why.
 
-Device not shown? Use *Request support for a device...* in the right-click menu (see above). More brands from the original project can be added as one file each in `src/drivers/`; pull requests are welcome (the ROCCAT, FNATIC BOLT and HyperX Cloud Flight drivers came from them). Devices can be excluded with `HKCU\Software\WirelessBattery\IgnoreDevices` (`VID:PID` list, the same setting as the original).
+Device not shown? Use *Request support for a device...* in the right-click menu (see above). More brands from the original project can be added as one file each in `src/drivers/`; pull requests are welcome (the ROCCAT, FNATIC BOLT and HyperX Cloud Flight drivers came from them). Devices can be excluded with *Don't read this device* in the same window, or with `HKCU\Software\WirelessBattery\IgnoreDevices` (`VID:PID` list, the same setting as the original).
 
 ## Testing
 
@@ -371,7 +371,7 @@ Requirements: Rust 1.99 or newer (stable, MSVC toolchain; the crates use the 202
 .\build-release.ps1
 ```
 
-This builds the official add-ons, the program, which knows the add-ons' checksums, and a setup with that program embedded (`installer/`, `BH_PAYLOAD_DIR`), for x64 and for ARM64 (native `aarch64-pc-windows-msvc`). It writes `release\BatteryHub-Taskbar-Setup-v3.0.1.exe`, `BatteryHub-Setup-v3.0.1-arm64.exe` and `SHA256SUMS.txt`, and the add-ons to `addons\dist\v3.0`. With `-Sign <thumbprint>` everything is signed with that certificate from your Windows certificate store. The version comes from the `VERSION` file (up to four parts, e.g. `1.0.1.1`).
+This builds the official add-ons, the program, which knows the add-ons' checksums, and a setup with that program embedded (`installer/`, `BH_PAYLOAD_DIR`), for x64 and for ARM64 (native `aarch64-pc-windows-msvc`). It writes `release\BatteryHub-Taskbar-Setup-v3.1.exe`, `BatteryHub-Setup-v3.1-arm64.exe` and `SHA256SUMS.txt`, and the add-ons to `addons\dist\v3.1`. With `-Sign <thumbprint>` everything is signed with that certificate from your Windows certificate store. The version comes from the `VERSION` file (up to four parts, e.g. `1.0.1.1`).
 
 | Path | Contents |
 |---|---|
@@ -421,6 +421,10 @@ It sends nothing about you or your devices, only its own version number. These a
 
 BatteryHub is not made by one person alone. Thank you to everyone who helped!
 
+- **[@gjhwssg](https://github.com/gjhwssg)**: the DPI format of the ATK X1 Ultimate 2.0, measured on hardware (#1323).
+- **[@lilinng-163](https://github.com/lilinng-163)**: the DPI levels of the MCHOSE A7 Pro, measured on hardware (#1267).
+- **[@LinineTy](https://github.com/LinineTy)**: mice on the HS6209 receiver (#1364).
+- **[@Stormeni](https://github.com/Stormeni)**: AJAZZ AK966 charging after the cable is unplugged (#451).
 - **[@Zhaoyi-ya](https://github.com/Zhaoyi-ya)**: OPPO / OnePlus / realme earbuds (#1280).
 - **[@josete734](https://github.com/josete734)**: Lenovo Legion Go controllers (#1274).
 - **[@Srenko](https://github.com/Srenko)**: IO Graphite 2 Pro Wireless, checked on hardware (#1266).
