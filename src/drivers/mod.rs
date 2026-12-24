@@ -189,6 +189,7 @@ pub mod headsets_55;
 pub mod hecate;
 pub mod ml903_nearlink;
 pub mod hid_battery;
+pub mod hs6209;
 pub mod hitscan;
 pub mod inzone;
 pub mod wlmouse;
