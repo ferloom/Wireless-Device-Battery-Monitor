@@ -3324,9 +3324,14 @@ impl App {
         f
     }
 
+    /// A level as it is written on the taskbar: without its % when that is hidden.
+    fn signed(&self, text: &str) -> String {
+        if self.hide_sign { text.replace('%', "") } else { text.into() }
+    }
+
     /// The mask of the level `text` (of the value `value`), its changed digits sliding in.
     fn level_mask(&mut self, id: &str, text: &str, value: i32, font: HFONT, light: bool) -> Mask {
-        let text = if self.hide_sign { text.replace('%', "") } else { text.to_string() };
+        let text = self.signed(text);
         let text = text.as_str();
         let now = Instant::now();
         let c = self.digits.entry(id.to_string()).or_insert_with(|| Change { from: text.into(), to: text.into(), up: false, at: now });
@@ -3608,7 +3613,7 @@ impl App {
                     pieces.push(piece);
                     continue;
                 }
-                let value = sensor_mask(self.level_mask(&d.key, &r.text, r.fill.unwrap_or(0), text, light), &r.text, text, light);
+                let value = sensor_mask(self.level_mask(&d.key, &r.text, r.fill.unwrap_or(0), text, light), &self.signed(&r.text), text, light);
                 let Some(fill) = r.fill.filter(|_| self.ring) else {
                     let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), own, alpha, px(5.0)) {
                         Some(p) => p,
@@ -3787,7 +3792,7 @@ impl App {
                     None => {
                         let t = d.level();
                         let c = band_tint(settings::level_band(d, threshold), low);
-                        let m = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &t, text, light) };
+                        let m = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &self.signed(&t), text, light) };
                         (m, c)
                     }
                 };
@@ -3825,7 +3830,7 @@ impl App {
                         let color = band_tint(settings::level_band(d, threshold), low);
                         let t = d.level();
                         // The same width for a level of one digit as of two: no jump at 9 %, 10 %.
-                        let level = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &t, text, light) };
+                        let level = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &self.signed(&t), text, light) };
                         Piece::new(Some(i), level, color, alpha, gap)
                     }
                 };
