@@ -63,6 +63,12 @@ const CHARGING: u8 = 0x03;
 const TENS_MODEL: u8 = 0x10;
 /// ARDOR GAMING Fury V2: its frames carry model byte 00.
 const FURY_MODEL: u8 = 0x00;
+/// The Fury V2 itself on its USB cable: it sends nothing there and its receiver falls silent (the
+/// owner's capture, #1302), so being there is what says it charges. The second id is what #1302 gave.
+const FURY_CABLES: [(u16, u16); 2] = [(VID, 0xFA61), FURY_CABLE];
+const FURY_CABLE: (u16, u16) = (0x1EA7, 0xFA17);
+/// The Fury V2's last level over its receiver.
+static FURY_LEVEL: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
 /// No frame heard, so no model byte.
 const NO_MODEL: u8 = 0xFF;
 /// Frames come about every 2 s; two matching ones are needed.
@@ -217,8 +223,29 @@ fn status_for(pid: u16, product: &str, found: Option<((i32, u8), u8)>) -> Option
     }
 }
 
+/// The Fury V2 charging on `cable`, with its last level. FA61 is other mice's too: only once a Fury was heard.
+fn fury_on_cable(cable: (u16, u16), last: Option<i32>) -> Option<DeviceStatus> {
+    (last.is_some() || cable == FURY_CABLE).then(|| DeviceStatus {
+        percent: last.unwrap_or(-1),
+        level_text: if last.is_none() { "Charging".into() } else { String::new() },
+        charging: true,
+        detail: "charging".into(),
+        via: "USB cable".into(),
+        ..base(RECEIVER, Some(FURY_MODEL), "")
+    })
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    let level = *FURY_LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cable, mut s)) = FURY_CABLES.into_iter().filter(|c| ctx.products(c.0).contains(c)).find_map(|c| fury_on_cable(c, level).map(|s| (c, s))) {
+        s.hw = Some(cable);
+        ctx.add(s, cable.0, cable.1);
+        ctx.claim(VID, RECEIVER);
+    }
     for (vid, pid) in ctx.products(VID) {
+        if ctx.is_claimed(vid, pid) {
+            continue;
+        }
         if pid != RECEIVER && pid != RECEIVER_8K && !is_cable(pid) && pid != 0xFA61 {
             continue;
         }
@@ -237,6 +264,9 @@ pub fn poll(ctx: &mut PollContext) {
                 product = crate::hid::product_string(c);
                 break;
             }
+        }
+        if let Some((_, FURY_MODEL)) = found && pid == RECEIVER {
+            *FURY_LEVEL.lock().unwrap_or_else(|e| e.into_inner()) = found.map(|f| f.0.0);
         }
         let Some(s) = status_for(pid, &product, found) else { continue };
         ctx.add(s, vid, pid);
@@ -268,6 +298,15 @@ mod tests {
         assert_eq!(model_name(RECEIVER_8K, 0x73), "Inphic IN10R MAX");
         assert_eq!(model_name(RECEIVER_8K, 0x99), "Wireless mouse");
         assert_eq!(model_name(RECEIVER, 0x3D), "Attack Shark mouse");
+    }
+
+    #[test]
+    fn a_fury_v2_on_its_cable_charges() {
+        let s = fury_on_cable((VID, 0xFA61), Some(75)).unwrap();
+        assert_eq!((s.percent, s.charging, s.key.as_str()), (75, true, "attackshark:FA60"));
+        // Another mouse may have this id: nothing is said until a Fury was heard.
+        assert!(fury_on_cable((VID, 0xFA61), None).is_none());
+        assert_eq!(fury_on_cable(FURY_CABLE, None).map(|s| s.percent), Some(-1));
     }
 
     #[test]
