@@ -1,4 +1,4 @@
-# BatteryHub v3.0 (Rust)
+# BatteryHub v3.0.1 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,11 +6,39 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v3.0.exe` | Setup for normal PCs (Intel / AMD, x64) |
-| `BatteryHub-Setup-v3.0-arm64.exe` | Setup for Windows on ARM |
+| `BatteryHub-Taskbar-Setup-v3.0.1.exe` | Setup for normal PCs (Intel / AMD, x64) |
+| `BatteryHub-Setup-v3.0.1-arm64.exe` | Setup for Windows on ARM |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
+
+## New in v3.0.1
+
+Fixes for what you reported after 3.0. Thank you for all the reports!
+
+### Fixed
+
+- **Windows 10: a widget can stand on the left again**, beside Start and search, also when the icons are centred with an empty toolbar.
+- **A taskbar that hides automatically:** the widgets no longer slide sideways or pile up when it comes up (#1365).
+- **GPU load** was far too low on some NVIDIA cards, e.g. RTX 50, as the 3D work was missing (#1362, #1192).
+- **CPU load** now matches Task Manager, which counts the boost clock too (#1362).
+- **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
+- **Add-on settings** with several values open a list instead of jumping to the next value.
+- **MCHOSE V9 Turbo+** no longer disappears or shows "asleep" while its dongle is silent, also after a restart (#1305).
+- **ROG Strix Scope RX TKL Wireless Deluxe** was never shown (#1275).
+- **AJAZZ AK966** and other keyboards on the same receiver stayed "charging" after the cable was unplugged, by [Stormeni](https://github.com/Stormeni) (#451).
+- **HyperX Cloud Stinger Core Wireless** jumped between its level and 5 %.
+- **Logitech G435** (dongle `046D:0ADF`) is asked a second time when the first question gets no answer (#1368). Not confirmed yet.
+
+### New devices
+
+- **Mice on the HS6209 receiver** `32C2:0018`, by [LinineTy](https://github.com/LinineTy) (#1364).
+- **VK M5 EVO** (#1361).
+- **ARDOR GAMING Fury V2** shows that it is charging on its cable (#1302).
+
+### Changed
+
+- **Animations** are always on; their switch in *Appearance* is gone.
 
 ## New in v3.0
 
@@ -558,8 +586,8 @@ Many were not tried on hardware here. The full list with ids and notes is in the
 
 | Your PC | File |
 |---|---|
-| **Windows 10 / 11 on Intel or AMD** (almost every PC and laptop) | `BatteryHub-Taskbar-Setup-v3.0.exe` |
-| **Windows on ARM** (Snapdragon laptops such as Copilot+ PCs with Snapdragon X, Surface Pro X) | `BatteryHub-Setup-v3.0-arm64.exe` |
+| **Windows 10 / 11 on Intel or AMD** (almost every PC and laptop) | `BatteryHub-Taskbar-Setup-v3.0.1.exe` |
+| **Windows on ARM** (Snapdragon laptops such as Copilot+ PCs with Snapdragon X, Surface Pro X) | `BatteryHub-Setup-v3.0.1-arm64.exe` |
 
 Not sure? *Settings -> System -> About -> System type*: "x64-based processor" is the first file, "ARM-based processor" the second. There is no version for macOS or Linux.
 
