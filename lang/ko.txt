@@ -932,6 +932,7 @@ Bottom right = 오른쪽 아래
 About BatteryHub = BatteryHub 정보
 Version {version} = 버전 {version}
 build {number} = 빌드 {number}
+Website = 웹사이트
 Go to the BatteryHub website = BatteryHub 웹사이트로 이동
 See the list of devices = 기기 목록 보기
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = 다른 버전의 BatteryHub(C++)가 실행 중입니다. 한 번에 하나만 실행할 수 있습니다.\n\n그 버전을 닫고 이 버전을 사용할까요?

@@ -932,6 +932,7 @@ Bottom right = Nere till höger
 About BatteryHub = Om BatteryHub
 Version {version} = Version {version}
 build {number} = build {number}
+Website = Webbplats
 Go to the BatteryHub website = Gå till BatteryHubs webbplats
 See the list of devices = Visa listan över enheter
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = En annan version av BatteryHub (C++) körs. Bara en kan köras åt gången.\n\nStänga den och använda den här?

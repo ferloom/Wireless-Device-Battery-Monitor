@@ -932,6 +932,7 @@ Bottom right = 右下
 About BatteryHub = 關於 BatteryHub
 Version {version} = 版本 {version}
 build {number} = 組建 {number}
+Website = 網站
 Go to the BatteryHub website = 前往 BatteryHub 網站
 See the list of devices = 查看裝置清單
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = 另一個版本的 BatteryHub (C++) 正在執行。一次只能執行一個。\n\n要關閉它並使用此版本嗎？

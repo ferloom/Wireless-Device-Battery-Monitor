@@ -932,6 +932,7 @@ Bottom right = Prawy dolny róg
 About BatteryHub = BatteryHub: informacje
 Version {version} = Wersja {version}
 build {number} = kompilacja {number}
+Website = Strona internetowa
 Go to the BatteryHub website = Otwórz stronę BatteryHub
 See the list of devices = Zobacz listę urządzeń
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = Działa inna wersja BatteryHub (C++). Naraz może działać tylko jedna.\n\nZamknąć ją i używać tej?

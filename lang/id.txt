@@ -932,6 +932,7 @@ Bottom right = Kanan bawah
 About BatteryHub = Tentang BatteryHub
 Version {version} = Versi {version}
 build {number} = build {number}
+Website = Situs web
 Go to the BatteryHub website = Buka situs web BatteryHub
 See the list of devices = Lihat daftar perangkat
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = Versi lain BatteryHub (C++) sedang berjalan. Hanya satu yang bisa berjalan pada satu waktu.\n\nTutup versi itu dan gunakan yang ini?

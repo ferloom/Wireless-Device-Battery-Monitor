@@ -932,6 +932,7 @@ Bottom right = Праворуч унизу
 About BatteryHub = Про BatteryHub
 Version {version} = Версія {version}
 build {number} = збірка {number}
+Website = Сайт
 Go to the BatteryHub website = Перейти на сайт BatteryHub
 See the list of devices = Переглянути список пристроїв
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = Запущено іншу версію BatteryHub (C++). Одночасно може працювати лише одна.\n\nЗакрити її та використовувати цю?

@@ -932,6 +932,7 @@ Bottom right = Jobb alul
 About BatteryHub = A BatteryHub névjegye
 Version {version} = {version} verzió
 build {number} = {number}. build
+Website = Weboldal
 Go to the BatteryHub website = A BatteryHub weboldalának megnyitása
 See the list of devices = Az eszközök listájának megtekintése
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = A BatteryHub egy másik verziója (C++) fut. Egyszerre csak egy futhat.\n\nBezárja azt, és ezt használja?

@@ -932,6 +932,7 @@ Bottom right = Dưới bên phải
 About BatteryHub = Giới thiệu về BatteryHub
 Version {version} = Phiên bản {version}
 build {number} = bản dựng {number}
+Website = Trang web
 Go to the BatteryHub website = Mở trang web BatteryHub
 See the list of devices = Xem danh sách thiết bị
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = Một phiên bản khác của BatteryHub (C++) đang chạy. Mỗi lúc chỉ chạy được một phiên bản.\n\nĐóng phiên bản đó và dùng phiên bản này?

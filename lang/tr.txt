@@ -932,6 +932,7 @@ Bottom right = Sağ alt
 About BatteryHub = BatteryHub hakkında
 Version {version} = Sürüm {version}
 build {number} = derleme {number}
+Website = Web sitesi
 Go to the BatteryHub website = BatteryHub web sitesine git
 See the list of devices = Cihaz listesine bak
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = BatteryHub'ın başka bir sürümü (C++) çalışıyor. Aynı anda yalnızca biri çalışabilir.\n\nO kapatılıp bu kullanılsın mı?

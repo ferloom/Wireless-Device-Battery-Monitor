@@ -932,6 +932,7 @@ Bottom right = নিচে ডানে
 About BatteryHub = BatteryHub সম্পর্কে
 Version {version} = সংস্করণ {version}
 build {number} = বিল্ড {number}
+Website = ওয়েবসাইট
 Go to the BatteryHub website = BatteryHub ওয়েবসাইটে যান
 See the list of devices = ডিভাইসের তালিকা দেখুন
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = BatteryHub-এর আরেকটি সংস্করণ (C++) চলছে। একবারে শুধু একটি চলতে পারে।\n\nসেটি বন্ধ করে এটি ব্যবহার করবেন?

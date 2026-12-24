@@ -932,6 +932,7 @@ Bottom right = Vpravo dole
 About BatteryHub = O aplikaci BatteryHub
 Version {version} = Verze {version}
 build {number} = sestavení {number}
+Website = Web
 Go to the BatteryHub website = Přejít na web BatteryHub
 See the list of devices = Zobrazit seznam zařízení
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = Běží jiná verze BatteryHub (C++). Najednou může běžet jen jedna.\n\nZavřít ji a používat tuto?

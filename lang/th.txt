@@ -932,6 +932,7 @@ Bottom right = ล่างขวา
 About BatteryHub = เกี่ยวกับ BatteryHub
 Version {version} = เวอร์ชัน {version}
 build {number} = บิลด์ {number}
+Website = เว็บไซต์
 Go to the BatteryHub website = ไปที่เว็บไซต์ BatteryHub
 See the list of devices = ดูรายชื่ออุปกรณ์
 Another version of BatteryHub (C++) is running. Only one can run at a time.\n\nClose it and use this one? = BatteryHub อีกเวอร์ชันหนึ่ง (C++) กำลังทำงานอยู่ ทำงานได้ครั้งละหนึ่งเวอร์ชันเท่านั้น\n\nปิดเวอร์ชันนั้นแล้วใช้เวอร์ชันนี้หรือไม่

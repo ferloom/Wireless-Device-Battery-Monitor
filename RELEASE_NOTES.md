@@ -38,6 +38,7 @@ Fixes for what you reported after 3.0. Thank you for all the reports!
 
 ### Changed
 
+- **The website** has a button in the settings, under Discord.
 - **Animations** are always on; their switch in *Appearance* is gone.
 
 ## New in v3.0
