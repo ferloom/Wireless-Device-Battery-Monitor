@@ -50,7 +50,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 111] = [
+const PRODUCTS: [Product; 114] = [
     // Dark Project Novus, as listed by Joule (github.com/DillanCidral/Joule); not tried on hardware here.
     p(0x3554, 0xFB0A, "Dark Project Novus", "darkproject-novus", false),
     // A receiver MCHOSE's web hub lists for its first A5 mice, also used by other brands (a Kysona
@@ -224,6 +224,11 @@ const PRODUCTS: [Product; 111] = [
     p(0x3554, 0xF511, "AUSDOM mouse", "ausdom-f511", true),
     p(0x3554, 0xF515, "AUSDOM G03 V2", "ausdom-g03-v2-usb", true),
     p(0x3554, 0xF515, "AUSDOM G06 GT", "ausdom-g06-gt-usb", true),
+    p(0x3554, 0xF515, "EWEADN Z7", "eweadn-z7-usb", true), // the same cable id, by its product string (#548)
+    // Its owner read this receiver with commands 03 and 04 (30 %, 3.76 V, Discord).
+    p(0x3554, 0xF5A9, "MpandaMouse", "f5a9", false),
+    // The same collections in its owner's report (#1079), and listed by the original.
+    p(0x35BB, 0xD3FB, "HECATE G3M Pro", "hecate-d3fb", false),
 ];
 
 pub fn checksum(b: &[u8]) -> u8 {

@@ -22,12 +22,13 @@ const REQUEST: [u8; 3] = [0x55, 0x65, 0x01];
 /// 02 on battery, 03 charging, 04 full and 1A with the headset away. The FIFINE HT6 is verified by
 /// HeadsetControl (GPL-3.0, lib/devices); the others have the same collection and are listed only once
 /// they answer (myfinder-device-battery, AGPL, facts only). The DaiLing's reports are unnumbered (#1355).
-const STATED: [(u16, u16, u16, u16, &str); 5] = [
+const STATED: [(u16, u16, u16, u16, &str); 6] = [
     (0x3142, 0x00C3, 0xFF90, 0x0001, "FIFINE AmpliGame HT6"),
     (0x0D8C, 0x033B, 0xFF90, 0x0001, "Lunacy Louder"),
     (0x0D8C, 0x0334, 0xFF02, 0x0002, "iKF-V11 Max"),
     (0x0D8C, 0x035A, 0xFF02, 0x0002, "picun G2 Pro"),
     (0x3654, 0x4255, 0xFF02, 0x0002, "DaiLing G3 / G4"),
+    (0x0D8C, 0x035B, 0xFF02, 0x0002, "TAIDU THS326"),
 ];
 
 /// `(level, charging, full)`; None for the request read back and for a headset that is away.

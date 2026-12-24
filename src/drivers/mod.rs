@@ -197,4 +197,5 @@ pub mod xbox_headset;
 pub mod xiaomi_mouse;
 pub mod xiberia;
 pub mod xinput;
+pub mod zhuaudio;
 pub mod zowie;

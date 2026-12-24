@@ -5,7 +5,7 @@
 //! is sent, a device is listed only once it gives a valid level, and none was tried on hardware by
 //! BatteryHub.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::drivers::{audeze, aula_mouse, darmoshark_m3pro, evision, mojhon, semico};
+use crate::drivers::{audeze, aula_mouse, darmoshark_m3pro, evision, headsets_55, mojhon, semico};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{hex4, sleep_ms};
 
@@ -29,7 +29,7 @@ const fn model(id: (u16, u16), name: &'static str, kind: DeviceKind, via: &'stat
 }
 
 /// The cable of a device stands before its receiver: they share a key by name, and the first answer stands.
-const MODELS: [Model; 29] = [
+const MODELS: [Model; 37] = [
     // AULA's start / battery / end transaction on the same collection (the earlier C++ BatteryHub, aula_mouse_protocol.h).
     model((0x388D, 0x0025), "Lofree HYZEN67", DeviceKind::Keyboard, RECEIVER, |c| shape(c, 0xFF1C, 0x0092, 64, 64), aula_mouse::level),
     model((0x046A, 0x01E8), "CHERRY PIXIU98", DeviceKind::Keyboard, RECEIVER, |c| shape(c, 0xFF1C, 0x0092, 64, 64), pixiu98),
@@ -38,6 +38,7 @@ const MODELS: [Model; 29] = [
     model((0x2717, 0x50FC), "Xiaomi Mi Mouse 4 Pro", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFF03, 0x0000, 33, 33), xiaomi),
     model((0x19F5, 0x8F17), "EVO75s", DeviceKind::Keyboard, RECEIVER, |c| shape(c, 0x0001, 0x0000, 65, 65), evo75s),
     model((0x391D, 0x1A2E), "VGN Dragonfly F1 V2 SE+", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFF04, 0x0001, 21, 21), mouse_uni),
+    model((0x391D, 0x1A37), "VGN Dragonfly F1 V2 Pro+", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFF04, 0x0001, 64, 64), mouse_uni),
     model((0x372E, 0x10F8), "IPI WU", DeviceKind::Mouse, CABLE, |c| shape(c, 0xFF04, 0x0001, 64, 64), mouse_uni),
     model((0x372E, 0x10F9), "IPI WU", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFF04, 0x0001, 64, 64), mouse_uni),
     model((0x258A, 0x0138), "Wireless gaming mouse", DeviceKind::Mouse, RECEIVER, |c| c.page() == 0xFF02 && c.usage() == 0x0002 && c.feat_len() == 520, feature09),
@@ -62,6 +63,14 @@ const MODELS: [Model; 29] = [
     model((0x1915, 0x0805), "Darmoshark M3 Ultra", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFF0A, 0x0001, 65, 65), darmoshark_v2),
     model((0x248A, 0xFFE2), "Machenike L8 Pro", DeviceKind::Mouse, RECEIVER, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.feat_len() >= 21, telink),
     model((0x248A, 0xFF43), "ARDOR GAMING Fury Plus", DeviceKind::Mouse, RECEIVER, |c| c.page() == 0x008C && c.usage() == 0x0001 && c.feat_len() >= 21, telink),
+    model((0x391D, 0x0003), "VGN Siren V2", DeviceKind::Headset, RECEIVER, siren_channel, siren),
+    model((0x391D, 0x0010), "VGN Siren V2", DeviceKind::Headset, RECEIVER, siren_channel, siren),
+    model((0x38B1, 0x3411), "iKF-V11 Pro", DeviceKind::Headset, RECEIVER, ikf_channel, ikf),
+    model((0x38B1, 0x3412), "iKF-King G", DeviceKind::Headset, RECEIVER, ikf_channel, ikf),
+    model((0x38B1, 0x3419), "iKF-V11 Pro 2.0", DeviceKind::Headset, RECEIVER, ikf_channel, ikf),
+    model((0x38B1, 0x341A), "iKF-V11 Turbo", DeviceKind::Headset, RECEIVER, ikf_channel, ikf),
+    // The K03S on an Actions-chip dongle: Bloody's MR710 has the same id and does not answer, so the name decides.
+    model((0x10D6, 0x4801), "XIBERIA K03S", DeviceKind::Headset, RECEIVER, |c| shape(c, 0xFF90, 0x0001, 64, 64) && hid::product_string(c).trim() == "XIBERIA K03S", k03s),
 ];
 
 fn shape(c: &HidColl, page: u16, usage: u16, input: u16, output: u16) -> bool {
@@ -349,6 +358,48 @@ fn telink(c: &HidColl) -> Option<Level> {
     })
 }
 
+fn siren_channel(c: &HidColl) -> bool {
+    c.page() == 0x008C && c.usage() == 0x0001 && c.in_len() == 13 && c.out_len() == 65
+}
+
+/// `02 0B 01` -> `02 0B 01 .. LL`: LL is 0..9 for 10..100 %, FF below that. No charging flag is known
+/// (myfinder-device-battery, AGPL, facts only, from Octans and Volti; #1366).
+fn siren_level(r: &[u8]) -> Option<Level> {
+    if r.len() < 5 || r[..3] != [0x02, 0x0B, 0x01] {
+        return None;
+    }
+    match r[4] {
+        0xFF => Some((10, false)),
+        step @ 0..=9 => Some(((i32::from(step) + 1) * 10, false)),
+        _ => None,
+    }
+}
+
+fn siren(c: &HidColl) -> Option<Level> {
+    HidDev::open(c)?.ask(&[0x02, 0x0B, 0x01], 1000, siren_level)
+}
+
+fn ikf_channel(c: &HidColl) -> bool {
+    shape(c, 0xFF00, 0x0001, 64, 64)
+}
+
+/// iKF Hub's battery question, as the original C++ BatteryHub reads it (GPL-3.0, src/drivers/ikf.cpp,
+/// checked there on a V11 Pro 3411): key 0C, the level behind it. No charging flag.
+fn ikf_level(r: &[u8]) -> Option<Level> {
+    let len = usize::from(*r.get(8)?);
+    let ok = r[..2] == [0x03, 0x55] && r[2] & 0x80 != 0 && r[6] == 0xFF && len >= 2 && r.get(9 + len) == Some(&0xAA) && r[9] == 0x0C;
+    ok.then_some((level(r[10])?, false))
+}
+
+fn ikf(c: &HidColl) -> Option<Level> {
+    HidDev::open(c)?.ask(&[0x02, 0x55, 0x80, 0x00, 0x06, 0x00, 0xFF, 0x01, 0x02, 0xFA, 0x0C, 0xAA], 1000, ikf_level)
+}
+
+/// `55 65 01` -> level and state, as on the K03S's other dongle (xiberia.rs); its owner read 56 % (#1292).
+fn k03s(c: &HidColl) -> Option<Level> {
+    HidDev::open(c)?.ask(&[0x55, 0x65, 0x01], 1000, headsets_55::stated_parse).map(|(percent, charging, _)| (percent, charging))
+}
+
 /// The id is shared by several models: the product string names the one plugged in.
 fn shown_name(m: &Model, c: &HidColl) -> String {
     let product = hid::product_string(c);
@@ -367,6 +418,7 @@ pub fn poll(ctx: &mut PollContext) {
         let Some((c, (percent, charging))) = colls.iter().find_map(|c| (m.read)(c).map(|v| (c, v))) else { continue };
         let key = match m.id {
             (0x372E, _) => "requested:ipi-wu".into(),
+            (0x391D, 0x0003 | 0x0010) => "requested:siren-v2".into(),
             _ => format!("requested:{}:{}", hex4(vid), hex4(pid)),
         };
         if ctx.out.iter().any(|o| o.key == key) {
@@ -433,6 +485,20 @@ mod tests {
         assert_eq!(icefall_level(&frame(64, &[0x06, 0x1F, 0, 0, 2, 0x21])), None);
         assert_eq!(telink_level(&frame(21, &[0x51, 0x06])), None);
         assert_eq!(darmoshark_v2_level(&darmoshark_m3pro::request(0x01)[1..]), None);
+    }
+
+    #[test]
+    fn headset_replies() {
+        assert_eq!(siren_level(&[0x02, 0x0B, 0x01, 0, 7]), Some((80, false)));
+        assert_eq!(siren_level(&[0x02, 0x0B, 0x01, 0, 0xFF]), Some((10, false)));
+        assert_eq!(siren_level(&[0x02, 0x0B, 0x01, 0, 10]), None);
+        let mut r = frame(64, &[0x03, 0x55, 0x80, 0, 8, 0, 0xFF, 1, 4, 0x0C, 73, 0, 0, 0xAA]);
+        assert_eq!(ikf_level(&r), Some((73, false)));
+        r[9] = 0x0D;
+        assert_eq!(ikf_level(&r), None);
+        r[8] = 0xFF; // a length past the report
+        assert_eq!(ikf_level(&r), None);
+        assert_eq!(ikf_level(&[]), None);
     }
 
     #[test]

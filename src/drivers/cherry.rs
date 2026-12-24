@@ -24,6 +24,8 @@ const MX30S_POKEMON: u16 = 0x01CF;
 const MX82_XAGA: u16 = 0x01C3;
 /// The same collection and query in myfinder-device-battery (AGPL, facts only), not confirmed.
 const MX30S_PRO: u16 = 0x0305;
+/// The original lists it with the same query; its owner's report (#1271) has the same collection.
+const MX20S: u16 = 0x01AC;
 
 pub fn request() -> [u8; 64] {
     let mut r = [0u8; 64];
@@ -98,6 +100,7 @@ pub fn poll(ctx: &mut PollContext) {
         (MX82_XAGA, "cherry:mx82-xaga", "CHERRY MX 8.2 Xaga"),
         (MX30S_POKEMON, "cherry:mx30s-pokemon", "CHERRY MX 3.0S Wireless"),
         (MX30S_PRO, "cherry:mx30s-pro", "CHERRY MX 3.0S Pro Wireless"),
+        (MX20S, "cherry:mx20s", "CHERRY MX 2.0S Wireless"),
     ] {
         if !ctx.is_claimed(VID, pid)
             && let Some(Some((percent, charging))) = read(ctx, pid)

@@ -44,7 +44,7 @@ use crate::util::{Deadline, hex4};
 /// documented dongles; the others are the list of the original C++ BatteryHub 1.1.1 (GPL-3.0,
 /// src/drivers/sonix.cpp), most of them marked there as untested on hardware. 342D:E411 is not here:
 /// gsky.rs reads it.
-const DONGLES: [(u16, u16, i32); 40] = [
+const DONGLES: [(u16, u16, i32); 41] = [
     (0x05AC, 0x024F, 3),
     (0x0C45, 0xFEFE, 3),
     (0x0C45, 0xFDFD, 3),
@@ -85,6 +85,7 @@ const DONGLES: [(u16, u16, i32); 40] = [
     (0x342D, 0xEA80, -1), // IO Custom 68 (#658)
     (0x36B0, 0x2003, -1), // wireless 2.4G dongle
     (0x362D, 0xD107, -1), // JZM5
+    (0x342D, 0xE494, -1), // ILOVBEE B98 (#1205)
 ];
 const LEN: usize = 32;
 const REPLY_MS: u64 = 800;
