@@ -22,7 +22,7 @@ impl Dash {
 
     fn sessions_of(&self, charging: bool, span: u64) -> Vec<stats::Session> {
         let from = history::now_secs().saturating_sub(span);
-        let all = if charging { &self.stats.charges } else { &self.stats.discharges };
+        let all = &self.sessions_kept[usize::from(charging)];
         let changed = |s: &&stats::Session| if charging { s.to > s.from || s.completed } else { s.from > s.to };
         all.iter().rev().filter(changed).filter(|s| s.end > from).copied().collect()
     }
@@ -99,14 +99,14 @@ impl Dash {
         }
     }
 
-    /// The four periods, at the right end of the title's line; returns where they start.
+    /// The periods, at the right end of the title's line; returns where they start.
     fn periods(&mut self, b: &mut Buffer, pad: i32, w: i32) -> i32 {
         let t = self.theme;
         let s = self.s;
         let f = self.fonts.get(self.px(12.0), 600, Face::Text);
         let (edge, height) = (self.px(3.0), self.px(29.0));
         let widths = RANGES.map(|(name, _)| b.measure(&tr(name), f).cx + self.px(24.0));
-        let total = widths.iter().sum::<i32>() + 5 * edge;
+        let total = widths.iter().sum::<i32>() + (RANGES.len() as i32 + 1) * edge;
         let (left, top) = (w - pad - total, self.px(22.0));
         b.rrect(left as f32, top as f32, total as f32, (height + 2 * edge) as f32, 10.0 * s, t.deep, 1.0);
         let mut x = left + edge;
@@ -133,18 +133,9 @@ impl Dash {
     fn period_chart(&mut self, b: &mut Buffer, plot: RECT, which: u8, name: Option<&'static str>) {
         let to = history::now_secs();
         let span = RANGES[self.range].1;
-        let long = span > history::KEEP_SECS;
+        let long = span > history::RECENT_SECS;
         let look = charts::Look { which, from: to - span, to, levels: which != 2, power: true, line: if long { 1.45 } else { 2.0 }, fill: 0.33, ends: !long, name, spotlight: self.spotlight() };
         self.draw_chart(b, plot, &look);
-        // A period longer than what is kept: the empty part says so instead of looking like a fault.
-        let kept = plot.right - ((plot.right - plot.left) as f64 * history::KEEP_SECS as f64 / span as f64) as i32;
-        let f = self.fonts.get(self.px(12.0), 400, Face::Text);
-        let note = tr("Readings are kept for 30 days.");
-        if long && !self.series_of(which).is_empty() && b.measure(&note, f).cx + self.px(16.0) <= kept - plot.left {
-            let middle = (plot.top * 3 + plot.bottom) / 4;
-            let area = RECT { right: kept, top: middle - self.px(9.0), bottom: middle + self.px(9.0), ..plot };
-            b.text(&note, f, self.theme.faint, area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
     }
 
     /// "Charging history" and "Discharge history" with the number of sessions: each opens its list.
@@ -432,15 +423,15 @@ mod tests {
             let (_, from, to, _) = d.charts[0];
             assert_eq!(to - from, *span);
         }
-        assert_eq!(RANGES.map(|(_, span)| span / 86_400), [1, 3, 7, 30]);
+        assert_eq!(RANGES.map(|(_, span)| span / 86_400), [1, 3, 7, 30, 365]);
         // Battery always shows the last 24 hours; coming back finds the period that was chosen.
         d.set_tab(BATTERY_TAB);
         paint(&mut d);
         assert_eq!(d.charts[0].2 - d.charts[0].1, 86_400);
         d.set_tab(HISTORY_TAB);
         paint(&mut d);
-        assert_eq!(d.range, 3);
-        assert_eq!(d.charts[0].2 - d.charts[0].1, 30 * 86_400);
+        assert_eq!(d.range, RANGES.len() - 1);
+        assert_eq!(d.charts[0].2 - d.charts[0].1, 365 * 86_400);
     }
 
     #[test]

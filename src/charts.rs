@@ -1,5 +1,5 @@
 //! The dashboard's charts of a device's level over time: 0 to 100 %, the measured stretches as
-//! lines with a fading area below them, and nothing where nothing was measured. Pointing at a
+//! lines with a fading area below them, joined by a faint dashed line where nothing was measured. Pointing at a
 //! chart shows the nearest reading that was really taken.
 use super::*;
 
@@ -190,6 +190,19 @@ impl Dash {
         let drawn_to = plot.left as f32 + w as f32 * gui::ease_out(self.reveal.value());
         let width = (look.line * s).max(1.2);
         let aside = if look.spotlight.is_some() { 0.27 } else { 1.0 };
+        for gap in stretches.windows(2) {
+            let (Some(a), Some(b2)) = (gap[0].last(), gap[1].first()) else { continue };
+            let (from, to) = ((x(a.t), y(a.level)), (x(b2.t), y(b2.level)));
+            let (dash, length) = (4.0 * s, (to.0 - from.0).hypot(to.1 - from.1));
+            let at = |d: f32| (from.0 + (to.0 - from.0) * d / length, from.1 + (to.1 - from.1) * d / length);
+            for i in 0..(length / (2.0 * dash)) as i32 {
+                // In the middle of its share, so that neither end touches a measured line.
+                let (start, end) = (at((2 * i) as f32 * dash + dash / 2.0), at((2 * i) as f32 * dash + dash * 1.5));
+                if end.0 <= drawn_to {
+                    b.polyline(&[start, end], 1.2 * s, t.dim, 0.55 * aside);
+                }
+            }
+        }
         for stretch in &stretches {
             let parts = if look.power { runs(stretch) } else { vec![(false, stretch.clone())] };
             for (charging, part) in parts {
