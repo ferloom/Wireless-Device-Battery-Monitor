@@ -29,7 +29,7 @@ const fn model(id: (u16, u16), name: &'static str, kind: DeviceKind, via: &'stat
 }
 
 /// The cable of a device stands before its receiver: they share a key by name, and the first answer stands.
-const MODELS: [Model; 37] = [
+const MODELS: [Model; 38] = [
     // AULA's start / battery / end transaction on the same collection (the earlier C++ BatteryHub, aula_mouse_protocol.h).
     model((0x388D, 0x0025), "Lofree HYZEN67", DeviceKind::Keyboard, RECEIVER, |c| shape(c, 0xFF1C, 0x0092, 64, 64), aula_mouse::level),
     model((0x046A, 0x01E8), "CHERRY PIXIU98", DeviceKind::Keyboard, RECEIVER, |c| shape(c, 0xFF1C, 0x0092, 64, 64), pixiu98),
@@ -52,6 +52,8 @@ const MODELS: [Model; 37] = [
     model((0x6993, 0xB204), "Yealink headset", DeviceKind::Headset, "Yealink BT51 dongle", |c| shape(c, 0xFF00, 0x0000, 64, 64), yealink),
     model((0x1D57, 0xA001), "EWEADN G2", DeviceKind::Mouse, RECEIVER, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.in_len() == 5, eweadn_g2),
     model((0x0BDA, 0xFFE0), "Darmoshark / Motospeed mouse", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFFC1, 0x0001, 64, 64), realtek_8k),
+    // The original C++ BatteryHub reads this id with Motospeed's request alone.
+    model((0x0BDA, 0xFFE5), "ZONE 51 Sage Pro", DeviceKind::Mouse, RECEIVER, |c| shape(c, 0xFFC1, 0x0001, 64, 64), motospeed),
     model((0x088D, 0x052F), "LINGBAO M1 Pro", DeviceKind::Mouse, RECEIVER, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.feat_len() == 33, lingbao),
     model((0x10F5, 0x5004), "Turtle Beach Burst II Air", DeviceKind::Mouse, RECEIVER, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.feat_len() == 64, burst_air),
     // The Airoha chip's own battery request (audeze.rs). battery-hub (MIT) reads the Stealth 500 with it, level confirmed there.
@@ -275,6 +277,10 @@ fn realtek_8k(c: &HidColl) -> Option<Level> {
     [[0xB3, 0x05], [0xB3, 0x06], [0xB5, 0x05]].iter().find_map(|request| d.ask(request, 500, realtek_level))
 }
 
+fn motospeed(c: &HidColl) -> Option<Level> {
+    HidDev::open(c)?.ask(&[0xB5, 0x06], 1500, realtek_level)
+}
+
 /// Feature report 0F, only read: "M536" and "LX" name the mouse, byte 18 is the level and byte 19 is 0
 /// (1 on the cable, where 18 is a fixed 100). An owner's frames in myfinder-device-battery (65 %).
 fn lingbao_level(r: &[u8]) -> Option<Level> {
@@ -457,6 +463,11 @@ mod tests {
         assert_eq!(eweadn_level(&[0x11, 0x10, 0x48, 0x01, 0x63]), Some((99, false)));
         let m3v2 = [0xB6, 5, 0, 0x22, 0x22, 2, 0x20, 3, 0x20, 3, 0x20, 3, 0x20, 3, 0x20, 3, 0x15, 5, 4, 0x0A, 0x50];
         assert_eq!(realtek_level(&m3v2), Some((80, false)));
+        // The answer to B5 06, on the cable at 47 %.
+        let mut charging = [0u8; 64];
+        charging[..2].copy_from_slice(&[0xB4, 0x06]);
+        charging[20] = 0x80 | 47;
+        assert_eq!(realtek_level(&charging), Some((47, true)));
         let lingbao = [0x0F, 0, 0x30, 2, 0xEC, 1, 0x10, 0x4D, 0x35, 0x33, 0x36, 1, 6, 0x4C, 0x58, 0x11, 0x11, 1, 0x41, 0, 0xFF];
         assert_eq!(lingbao_level(&lingbao), Some((65, false)));
         assert_eq!(xiaomi_level(&[0x16, 0x02, 0x01, 0x4C]), Some((76, false)));
