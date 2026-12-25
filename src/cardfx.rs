@@ -28,6 +28,33 @@ pub struct CardContent {
     pub half: std::cell::OnceCell<Half>,
     /// DPI chips on the card (empty for devices without DPI).
     pub dpi_hits: Vec<DpiHit>,
+    /// The chart whose hours the mouse can pick (x0, top, x1, bottom in card pixels): drawing and
+    /// the mouse use the same edges. None without such a chart.
+    pub chart: Option<[i32; 4]>,
+    /// The noise control on the card of Sony headphones (None on every other card).
+    pub noise: Option<NoiseHits>,
+}
+
+impl CardContent {
+    /// The picture part of the way (`e`, 0 to 1) from this one to `to`.
+    pub fn towards(&self, to: &Self, e: f32) -> Self {
+        let f = (e.clamp(0.0, 1.0) * 256.0) as u64;
+        let (w, h) = (self.w.max(to.w), self.h.max(to.h));
+        let at = |c: &Self, x: i32, y: i32| if x < c.w && y < c.h { widen(c.px[(y * c.w + x) as usize]) } else { 0 };
+        let mix = |x, y| narrow(((at(self, x, y) * (256 - f) + at(to, x, y) * f) >> 8) & LANES);
+        let px = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| mix(x, y)).collect();
+        Self { sig: 0, key: to.key.clone(), w, h, px, half: Default::default(), dpi_hits: Vec::new(), chart: None, noise: None }
+    }
+}
+
+/// Where the noise control's parts are on the card (card pixels, [x0, y0, x1, y1]): the three
+/// segments (off, ambient sound, noise cancelling), and while an error shows, its text and the
+/// refresh button. Kept apart from the DPI chips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoiseHits {
+    pub segments: [[i32; 4]; 3],
+    pub message: Option<[i32; 4]>,
+    pub refresh: Option<[i32; 4]>,
 }
 
 /// Pixels at half the width and height, 16 bits per channel (b, g, r, a) in one u64, so the blur
@@ -147,20 +174,18 @@ pub fn premul(c: COLORREF, a: u32) -> u32 {
     a << 24 | (r as u32 * a / 255) << 16 | (g as u32 * a / 255) << 8 | (b as u32 * a / 255)
 }
 
-/// Columns left out at each end of row `y` of a rounded rectangle of height `h` and radius `r`.
-pub fn corner_inset(y: i32, h: i32, r: i32) -> i32 {
-    let dy = if y < r {
-        r - y
-    } else if y >= h - r {
-        y - (h - r - 1)
-    } else {
-        0
-    };
-    if dy == 0 {
-        return 0;
+/// Pixel coverage (0..=256) across a one-pixel transition at the circle's edge.
+pub fn circle_coverage(dx: f32, dy: f32, radius: f32) -> u32 {
+    let distance = (dx * dx + dy * dy).sqrt();
+    ((radius + 0.5 - distance).clamp(0.0, 1.0) * 256.0).round() as u32
+}
+
+/// Coverage at a pixel measured inward from the nearest horizontal and vertical edges.
+pub fn rounded_corner_coverage(x: i32, y: i32, radius: i32) -> u32 {
+    if x >= radius || y >= radius {
+        return 256;
     }
-    let dx = ((r * r - dy * dy).max(0) as f32).sqrt() as i32;
-    r - dx
+    circle_coverage((radius - x) as f32 - 0.5, (radius - y) as f32 - 0.5, radius as f32)
 }
 
 /// One content layer of a frame: the content, its opacity (0..1) and its blur radius in px.
@@ -177,7 +202,8 @@ fn over_lanes(dst: u64, src: u64, f: u64) -> u64 {
     p + (((dst * (256 - pa.min(256))) >> 8) & LANES)
 }
 
-/// One frame of the card into `dst` (row stride `stride`, size w x h): the rounded background,
+/// One frame of the card into `dst` (row stride `stride`, size w x h): the opaque rounded background
+/// (only its anti-aliased edge is partly transparent; the window's own alpha fades the whole card),
 /// then each content layer (content, opacity, blur radius in px) drawn from the background's left
 /// edge and clipped to it.
 ///
@@ -186,21 +212,34 @@ fn over_lanes(dst: u64, src: u64, f: u64) -> u64 {
 /// that scales it back up smoothly runs once per frame, and only over the part of each row that
 /// has content. Sharp layers are blended at full resolution.
 pub fn compose_card(dst: &mut [u32], stride: usize, w: i32, h: i32, bg: &CardBg, layers: &[Layer], s: &mut BlurScratch) {
-    let (border, fill) = (premul(bg.border, 255), premul(bg.bg, 250));
+    let (border, fill) = (premul(bg.border, 255), premul(bg.bg, 255));
     let r = bg.radius.max(1).min(bg.bw / 2).min(bg.h / 2);
     for y in 0..h.min(bg.h) {
         let row = &mut dst[y as usize * stride..y as usize * stride + w as usize];
         row.fill(0);
-        let outer = corner_inset(y, bg.h, r);
-        let (x0, x1) = ((bg.bx + outer).max(0), (bg.bx + bg.bw - outer).min(w));
+        let (x0, x1) = (bg.bx.max(0), (bg.bx + bg.bw).min(w));
         if x0 < x1 {
             row[x0 as usize..x1 as usize].fill(border);
         }
-        if y > 0 && y < bg.h - 1 {
-            let inner = corner_inset(y - 1, bg.h - 2, r - 1);
-            let (i0, i1) = ((bg.bx + 1 + inner).max(0), (bg.bx + bg.bw - 1 - inner).min(w));
+        let edge_y = y.min(bg.h - 1 - y);
+        if edge_y > 0 {
+            let (i0, i1) = ((bg.bx + 1).max(0), (bg.bx + bg.bw - 1).min(w));
             if i0 < i1 {
                 row[i0 as usize..i1 as usize].fill(fill);
+            }
+        }
+        if edge_y < r {
+            // The border occupies the covered area outside the fill. Mix the two
+            // premultiplied colours by their coverage so the corner stays translucent.
+            for x in 0..r {
+                let outer = u64::from(rounded_corner_coverage(x, edge_y, r));
+                let inner = if x > 0 && edge_y > 0 { u64::from(rounded_corner_coverage(x - 1, edge_y - 1, r - 1)) } else { 0 };
+                let pixel = narrow(((widen(border) * (outer - inner) + widen(fill) * inner) >> 8) & LANES);
+                for column in [bg.bx + x, bg.bx + bg.bw - 1 - x] {
+                    if (0..w).contains(&column) {
+                        row[column as usize] = pixel;
+                    }
+                }
             }
         }
     }
@@ -335,6 +374,15 @@ mod tests {
     }
 
     #[test]
+    fn between_two_pictures_only_what_differs_changes() {
+        let card = |px: &[u32]| CardContent { sig: 0, key: "k".into(), w: px.len() as i32, h: 1, px: px.to_vec(), half: Default::default(), dpi_hits: Vec::new(), chart: None, noise: None };
+        let (old, new) = (card(&[0xFFFF_FFFF, 0xFF00_0000]), card(&[0xFFFF_FFFF, 0, 0xFF80_8080]));
+        assert_eq!(old.towards(&new, 0.0).px, [0xFFFF_FFFF, 0xFF00_0000, 0]);
+        assert_eq!(old.towards(&new, 0.5).px, [0xFFFF_FFFF, 0x7F00_0000, 0x7F40_4040]);
+        assert_eq!(old.towards(&new, 1.0).px, new.px);
+    }
+
+    #[test]
     fn half_size_averages_and_lane_helpers() {
         let px = vec![0xFF00_0000u32, 0x0000_0000, 0xFF00_0000, 0x0000_0000];
         let h = half_of(&px, 2, 2);
@@ -346,7 +394,7 @@ mod tests {
 
     #[test]
     fn card_frame_composes_background_and_content() {
-        let content = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 10, px: vec![0xFFFF_FFFF; 200], half: std::cell::OnceCell::new(), dpi_hits: Vec::new() });
+        let content = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 10, px: vec![0xFFFF_FFFF; 200], half: std::cell::OnceCell::new(), dpi_hits: Vec::new(), chart: None, noise: None });
         let bg = CardBg { bx: 0, bw: 20, h: 10, radius: 3, bg: rgb(10, 10, 10), border: rgb(50, 50, 50) };
         let mut dst = vec![0u32; 30 * 10];
         let mut sc = BlurScratch::default();
@@ -355,10 +403,28 @@ mod tests {
         assert_eq!(dst[5 * 30 + 25], 0); // right of the card: transparent
         compose_card(&mut dst, 30, 30, 10, &bg, &[], &mut sc);
         assert_eq!(dst[0], 0); // rounded corner of the background
-        assert_eq!(dst[5 * 30 + 10], premul(rgb(10, 10, 10), 250));
+        assert_eq!(dst[5 * 30 + 10], premul(rgb(10, 10, 10), 255));
+        assert_eq!(dst[5 * 30 + 10] >> 24, 255); // the panel is opaque: nothing shows through
         compose_card(&mut dst, 30, 30, 10, &bg, &[(content, 0.5, 4)], &mut sc);
         let mid = dst[5 * 30 + 10];
         assert!(mid >> 24 >= 250 && (mid & 0xFF) > 10 && (mid & 0xFF) < 255); // half-faded, blurred
+    }
+
+    #[test]
+    fn hover_card_border_has_antialiased_corners() {
+        let bg = CardBg { bx: 3, bw: 40, h: 24, radius: 9, bg: rgb(211, 222, 241), border: rgb(123, 144, 170) };
+        let mut pixels = vec![0; 48 * 24];
+        compose_card(&mut pixels, 48, 48, 24, &bg, &[], &mut BlurScratch::default());
+        let corner: Vec<_> = pixels.chunks_exact(48).take(9).flat_map(|row| row[3..12].iter().copied()).collect();
+        assert!(corner.iter().any(|p| (1..250).contains(&(p >> 24))));
+        let (border, fill) = (premul(bg.border, 255), premul(bg.bg, 255));
+        assert!(corner.iter().any(|&p| (251..255).contains(&(p >> 24)) && p != fill && p != border));
+        assert_eq!(pixels[3], 0);
+        assert_eq!(pixels[20], border);
+        assert_eq!(pixels[12 * 48 + 20], fill);
+        for row in pixels.chunks_exact(48) {
+            assert!(row[3..43].iter().eq(row[3..43].iter().rev()));
+        }
     }
 
     #[test]
@@ -371,7 +437,7 @@ mod tests {
                 px[y * 20 + x] = 0xFFFF_FFFF;
             }
         }
-        let c = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 20, px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() });
+        let c = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 20, px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new(), chart: None, noise: None });
         let bg = CardBg { bx: 0, bw: 20, h: 20, radius: 2, bg: rgb(0, 0, 0), border: rgb(0, 0, 0) };
         let mut dst = vec![0u32; 400];
         compose_card(&mut dst, 20, 20, 20, &bg, &[(c, 1.0, 4)], &mut BlurScratch::default());

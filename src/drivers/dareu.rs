@@ -24,12 +24,16 @@ const CABLE: u16 = 0x0046;
 const KEY: &str = "dareu:ek75pro";
 /// (pid, key, name, kind, cable). The A980 Pro's receiver 1131 and cable 1148 speak the same
 /// protocol, as the original C++ BatteryHub reads them (GPL-3.0, src/drivers/dareu.cpp).
-const MODELS: [(u16, &str, &str, DeviceKind, bool); 4] = [
+const MODELS: [(u16, &str, &str, DeviceKind, bool); 5] = [
     (CABLE, KEY, "DAREU EK75 Pro", DeviceKind::Keyboard, true),
     (RECEIVER, KEY, "DAREU EK75 Pro", DeviceKind::Keyboard, false),
     (0x1148, "dareu:a980pro", "DAREU A980 Pro", DeviceKind::Mouse, true),
     (0x1131, "dareu:a980pro", "DAREU A980 Pro", DeviceKind::Mouse, false),
+    (UNNUMBERED, "dareu:0037", "DAREU keyboard", DeviceKind::Keyboard, false),
 ];
+/// A keyboard receiver with the same battery read on the unnumbered report (#1257): asked directly, as
+/// the Chinese fork of the original reads it (GPL-3.0, src/drivers/dareu0037.cpp, checked there).
+const UNNUMBERED: u16 = 0x0037;
 const REPORT: u8 = 0x0A;
 const LEN: usize = 65;
 /// Length, class, command.
@@ -77,13 +81,31 @@ fn read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
     slots.into_iter().find_map(|s| query(&d, s, CMD_BATTERY).and_then(|r| battery(&r)))
 }
 
+/// The level only: whether this receiver says it is charging is not known.
+fn unnumbered_battery(r: &[u8]) -> Option<(i32, bool)> {
+    (r.len() >= 11 && r[1] & 0x0F == 2 && r[9] != 0).then(|| battery(r))?.map(|(level, _)| (level, false))
+}
+
+fn read_unnumbered(c: &HidColl) -> Option<(i32, bool)> {
+    let d = HidDev::open_feature_only(c)?;
+    let mut ask = [0u8; LEN];
+    ask[1..5].copy_from_slice(&[0x10, 0x03, 0x07, 0x80]);
+    if !d.set_feature(&ask) {
+        return None;
+    }
+    (0..3).find_map(|_| {
+        sleep_ms(15);
+        d.get_feature(0).and_then(|r| unnumbered_battery(&r))
+    })
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for (pid, key, name, kind, cable) in MODELS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
         let colls = ctx.find(VID, pid, |c| c.page() == 0x000C && c.usage() == 0x0001 && c.feat_len() as usize == LEN);
-        let Some((percent, charging)) = colls.iter().find_map(|c| read(c, cable)) else { continue };
+        let Some((percent, charging)) = colls.iter().find_map(|c| if pid == UNNUMBERED { read_unnumbered(c) } else { read(c, cable) }) else { continue };
         if ctx.out.iter().any(|o| o.key == key) {
             ctx.claim(VID, pid); // on the cable as well: listed once
             continue;
@@ -131,5 +153,10 @@ mod tests {
         assert_eq!(battery(&reply(CMD_BATTERY, &[0, 101, 100])), None);
         assert_eq!(slots(&reply(CMD_PAIRED, &[2, 0, 0, 0, 1, 0x00, 0x46])), [2]);
         assert!(slots(&reply(CMD_PAIRED, &[0])).is_empty());
+        let mut r = [0u8; LEN];
+        r[1..10].copy_from_slice(&[0x12, 3, 7, 0x80, 0, 0, 1, 64, 100]);
+        assert_eq!(unnumbered_battery(&r), Some((64, false)));
+        r[1] = 0x10; // the request read back
+        assert_eq!(unnumbered_battery(&r), None);
     }
 }

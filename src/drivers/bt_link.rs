@@ -22,12 +22,13 @@ use windows::Storage::Streams::DataReader;
 use windows::Win32::Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, SOCKADDR_BTH};
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Networking::WinSock::{
-    SEND_RECV_FLAGS, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET, SOL_SOCKET, WSADATA, WSAStartup, closesocket, connect, recv, send, setsockopt, socket,
+    FD_SET, SEND_RECV_FLAGS, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET, SOL_SOCKET, TIMEVAL, WSADATA, WSAGetLastError, WSAStartup, closesocket, connect, recv, select, send,
+    setsockopt, socket,
 };
 use windows::core::{GUID, Ref};
 
 use super::sdi::{CLASS_OF_DEVICE, DevSet, IS_CONNECTED};
-use super::{galaxy_buds, jbl_flip7, marshall, nothing_ear, sony_mdr, soundcore};
+use super::{galaxy_buds, jbl_flip7, marshall, nothing_ear, oppo_melody, sony_mdr, soundcore};
 use crate::ble;
 use crate::device::{Buds, DeviceKind, DeviceStatus, PollContext};
 use crate::util::Deadline;
@@ -54,16 +55,21 @@ impl Drop for Socket {
 impl Socket {
     /// An RFCOMM connection to the service `service` of the device at `addr`.
     pub(super) fn connect(addr: u64, service: u128) -> Option<Self> {
+        Self::try_connect(addr, service).ok()
+    }
+
+    /// The same, with the Winsock error that stopped it.
+    pub(super) fn try_connect(addr: u64, service: u128) -> Result<Self, i32> {
+        let error = || unsafe { WSAGetLastError() }.0;
         static STARTED: OnceLock<bool> = OnceLock::new();
         if !*STARTED.get_or_init(|| unsafe { WSAStartup(0x0202, &mut WSADATA::default()) } == 0) {
-            return None;
+            return Err(error());
         }
-        let s = Socket(unsafe { socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32) }.ok()?);
+        let s = Socket(unsafe { socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32) }.map_err(|_| error())?);
         s.timeout(SO_SNDTIMEO, SOCKET_MS);
         // Port 0: Windows looks the channel up in the device's service records by this id.
         let to = SOCKADDR_BTH { addressFamily: AF_BTH, btAddr: addr, serviceClassId: GUID::from_u128(service), port: 0 };
-        let connected = unsafe { connect(s.0, (&raw const to).cast(), size_of::<SOCKADDR_BTH>() as i32) } == 0;
-        connected.then_some(s)
+        if unsafe { connect(s.0, (&raw const to).cast(), size_of::<SOCKADDR_BTH>() as i32) } == 0 { Ok(s) } else { Err(error()) }
     }
 
     fn timeout(&self, which: i32, ms: u32) {
@@ -71,15 +77,43 @@ impl Socket {
     }
 
     pub(super) fn send(&self, data: &[u8]) -> bool {
-        unsafe { send(self.0, data, SEND_RECV_FLAGS(0)) == data.len() as i32 }
+        self.send_result(data).is_ok()
+    }
+
+    pub(super) fn send_result(&self, data: &[u8]) -> Result<(), i32> {
+        let n = unsafe { send(self.0, data, SEND_RECV_FLAGS(0)) };
+        if n < 0 {
+            Err(unsafe { WSAGetLastError() }.0)
+        } else if n as usize != data.len() {
+            Err(0)
+        } else {
+            Ok(())
+        }
     }
 
     /// The next bytes, waiting at most `ms`; None when the time is up or the link closed.
     pub(super) fn recv(&self, ms: u32) -> Option<Vec<u8>> {
+        self.recv_result(ms).ok()
+    }
+
+    pub(super) fn recv_result(&self, ms: u32) -> Result<Vec<u8>, i32> {
         self.timeout(SO_RCVTIMEO, ms.max(1)); // 0 would wait for ever
         let mut chunk = [0u8; 512];
         let n = unsafe { recv(self.0, &mut chunk, SEND_RECV_FLAGS(0)) };
-        (n > 0).then(|| chunk[..n as usize].to_vec())
+        if n < 0 {
+            Err(unsafe { WSAGetLastError() }.0)
+        } else if n == 0 {
+            Err(0)
+        } else {
+            Ok(chunk[..n as usize].to_vec())
+        }
+    }
+
+    /// recv() has something to say at once: bytes have arrived, or the link has closed.
+    pub(super) fn waiting(&self) -> bool {
+        let mut set = FD_SET { fd_count: 1, ..Default::default() };
+        set.fd_array[0] = self.0;
+        unsafe { select(0, Some(&mut set), None, None, Some(&TIMEVAL::default())) > 0 }
     }
 
     /// Collects bytes for at most `ms`, until `parse` finds its answer in all that has arrived.
@@ -132,7 +166,7 @@ fn service_node(id: &str) -> Option<(u64, u128, bool)> {
     Some((addr, u128::from_str_radix(&uuid, 16).ok()?, id.contains("_VID&0002054C_")))
 }
 
-fn connected() -> Vec<Device> {
+pub(super) fn connected() -> Vec<Device> {
     if !super::bluetooth::any_connected() {
         return Vec::new();
     }
@@ -193,6 +227,21 @@ struct Slot {
     seen: Option<u32>,
     running: bool,
     last: Option<(Instant, Reading)>,
+    accessed: Option<Instant>,
+}
+
+const MAX_SLOTS: usize = 128;
+const SLOT_IDLE: Duration = Duration::from_secs(15 * 60);
+
+fn reserve_slot(slots: &mut HashMap<String, Slot>, id: &str, now: Instant) -> bool {
+    slots.retain(|key, slot| key == id || slot.running || slot.accessed.is_some_and(|at| now.saturating_duration_since(at) < SLOT_IDLE));
+    if slots.len() >= MAX_SLOTS && !slots.contains_key(id) {
+        let oldest = slots.iter().filter(|(_, slot)| !slot.running).min_by_key(|(_, slot)| slot.accessed).map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else { return false };
+        slots.remove(&oldest);
+    }
+    slots.entry(id.to_string()).or_default().accessed = Some(now);
+    true
 }
 
 fn slots() -> &'static Mutex<HashMap<String, Slot>> {
@@ -224,7 +273,10 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
     let mut first = None;
     {
         let mut m = slots().lock().ok()?;
-        let slot = m.entry(id.to_string()).or_default();
+        if !reserve_slot(&mut m, id, Instant::now()) {
+            return None;
+        }
+        let slot = m.get_mut(id)?;
         let reads = READS.load(Ordering::Relaxed);
         if slot.seen.is_some_and(|n| reads.wrapping_sub(n) > 1) {
             (slot.tried, slot.failures) = (None, 0);
@@ -240,7 +292,7 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
             std::thread::spawn(move || {
                 let got = read();
                 if let Ok(mut m) = slots().lock() {
-                    let slot = m.entry(id).or_default();
+                    let Some(slot) = m.get_mut(&id) else { return };
                     slot.running = false;
                     slot.failures = if got.is_some() { 0 } else { slot.failures + 1 };
                     if let Some(mut r) = got {
@@ -373,7 +425,7 @@ pub(super) struct Model {
 }
 
 /// The first match reads the device, so the broad name matches come last.
-const MODELS: [Model; 6] = [sony_mdr::MODEL, nothing_ear::MODEL, soundcore::MODEL, marshall::MODEL, jbl_flip7::MODEL, galaxy_buds::MODEL];
+const MODELS: [Model; 7] = [sony_mdr::MODEL, nothing_ear::MODEL, soundcore::MODEL, marshall::MODEL, jbl_flip7::MODEL, galaxy_buds::MODEL, oppo_melody::MODEL];
 
 pub fn poll(ctx: &mut PollContext) {
     READS.fetch_add(1, Ordering::Relaxed);
@@ -383,9 +435,13 @@ pub fn poll(ctx: &mut PollContext) {
         if ctx.out.iter().any(|o| o.key.ends_with(&address)) {
             continue; // already read by its own driver (moto_buds.rs, baseus.rs)
         }
+        let sony = (sony_mdr::MODEL.matches)(&d);
         let (read, device) = (m.read, d.clone());
         if let Some(r) = cached(&address, m.every, m.keep, true, move || read(&device)) {
-            ctx.out.push(status(&d.container, d.name, m.kind, r));
+            let mut s = status(&d.container, d.name, m.kind, r);
+            s.sony = sony;
+            s.noise = sony_mdr::owner::caps(&s.key);
+            ctx.out.push(s);
         }
     }
 }
@@ -429,5 +485,22 @@ mod tests {
             read(4).is_some_and(|r| r.percent == 3)
         });
         assert!(heard);
+    }
+
+    #[test]
+    fn cache_evicts_old_idle_slots_and_preserves_in_flight_reads() {
+        let now = Instant::now();
+        let stale = now - SLOT_IDLE;
+        let mut cache = HashMap::from([
+            ("running".into(), Slot { running: true, accessed: Some(stale), ..Default::default() }),
+            ("stale".into(), Slot { accessed: Some(stale), ..Default::default() }),
+        ]);
+        assert!(reserve_slot(&mut cache, "fresh", now));
+        assert!(!cache.contains_key("stale"));
+        for index in 0..MAX_SLOTS {
+            assert!(reserve_slot(&mut cache, &index.to_string(), now));
+        }
+        assert_eq!(cache.len(), MAX_SLOTS);
+        assert!(cache.contains_key("running"));
     }
 }

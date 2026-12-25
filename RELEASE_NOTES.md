@@ -1,4 +1,4 @@
-# BatteryHub v2.4 (Rust)
+# BatteryHub v3.1 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,10 +6,217 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v2.4.exe` | Setup: Install / Update / Uninstall |
+| `BatteryHub-Taskbar-Setup-v3.1.exe` | Setup for normal PCs (Intel / AMD, x64) |
+| `BatteryHub-Setup-v3.1-arm64.exe` | Setup for Windows on ARM |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
+
+## New in v3.1
+
+Fixes for what you reported after 3.0, new devices and what you asked for. Thank you for all the reports!
+
+### Fixed
+
+- **Windows 10: a widget can stand on the left again**, beside Start and search, also when the icons are centred with an empty toolbar.
+- **A taskbar that hides automatically:** the widgets no longer slide sideways or pile up when it comes up (#1365).
+- **GPU load** was far too low on some NVIDIA cards, e.g. RTX 50, as the 3D work was missing (#1362, #1192).
+- **CPU load** now matches Task Manager, which counts the boost clock too (#1362).
+- **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
+- **Add-on settings** with several values open a list instead of jumping to the next value.
+- **MCHOSE V9 Turbo+** no longer disappears or shows "asleep" while its dongle is silent, also after a restart (#1305).
+- **ROG Strix Scope RX TKL Wireless Deluxe** was never shown (#1275).
+- **AJAZZ AK966** and other keyboards on the same receiver stayed "charging" after the cable was unplugged, by [Stormeni](https://github.com/Stormeni) (#451).
+- **HyperX Cloud Stinger Core Wireless** jumped between its level and 5 %.
+- **Logitech G435** (dongle `046D:0ADF`) is asked a second time when the first question gets no answer (#1368). Not confirmed yet.
+- **HyperX Cloud III S Wireless** and its relatives show that they are charging when you put the cable in (#1316). Not confirmed yet.
+- **HyperX Pulsefire Haste 2 Mini:** the dongle of some units was never asked, as its battery channel has another number. Not confirmed yet.
+- **SCYROX V12M Ultra** was never shown: its receiver answers with another frame, found by [iDea-u](https://github.com/iDea-u) (#1045).
+- **Pulsar X2 V3 / X2H v3:** the mouse stays in the list, dimmed with its last level, when the dongle says it cannot reach it.
+- **Rapoo VT mice:** a third charging state was not understood, so the level could go missing on the charger. May help with #1371.
+- **EWEADN mice** on their 8K receiver are called "EWEADN mouse", not "Wireless mouse".
+- **Hide the % sign** no longer leaves a gap where the sign was, so the number stands centred (#1255).
+- **ATK X1 Ultimate 2.0:** its DPI was shown five times too high and would have been written wrong, with *Try to read unknown devices* on. Measured by [gjhwssg](https://github.com/gjhwssg) (#1323).
+
+### Added
+
+- **A year of battery history** instead of 30 days, with a *1 year* chart. Statistics and the time left still come from the last 30 days.
+- **A dashed line in the charts** across the time when nothing was measured.
+- **Choose the install folder:** *Change folder...* in the setup, or `/DIR=D:\Apps` on the command line (#1291). An installed BatteryHub stays where it is when it updates.
+- **Don't read this device:** a button in *Help* → *Request support for a device...* that makes BatteryHub leave a device alone, e.g. a keyboard that wakes up or drops keys each time it is asked (#1151). The same button brings it back.
+- **MCHOSE A7 Pro:** DPI levels on the card and in *Mouse*, from the measurements of [lilinng-163](https://github.com/lilinng-163) (#1267).
+- **Disk** in the *Components* add-on: how busy the busiest disk is, off until you switch it on (#1307).
+- **Load and temperature in one widget:** `6% 44 °C` behind one icon, for the CPU and the GPU (*Components* settings, #1367).
+- **New values every** 2, 5, 10 or 30 seconds for a calmer taskbar (*Components* settings, #1095).
+
+### New devices
+
+Read as their owners' captures or other open projects describe. Most were not tried on the device yet: please tell us whether the level is right.
+
+- **Headsets:** VGN Siren V2 (#1366), iKF-V11 Pro, V11 Pro 2.0, V11 Turbo and King G (#1039), XIBERIA K03S on `10D6:4801` (#1292), TAIDU THS326 (#1233), ZhuAudio ZG4 / DaiLing G3 (#516), Razer Nari Ultimate (#463), JBL Tour Pro 3 on the JBL Smart Tx.
+- **Mice:** VGN Dragonfly F1 V2 Pro+ (#1237), HECATE G3M Pro (#1079), MpandaMouse, EWEADN Z7 on its cable (#548), EWEADN G2 SE, GAMEBOOSTER GB-WM18W, OMW950 (#1232), AULA SC580 EVO, Fantech KANATA WG9RD (#496), FURYCUBE G11 and three more on the same receivers, Rapoo VT3 Max Master V2 (#1372) and 23 more Rapoo VT models, AJAZZ AJ179 and AJ159 on NearLink, RAWM Leviathan V4 and other RAWM mice on their cable, ZONE 51 Sage Pro.
+- **Keyboards:** VK87 Max V2 (#1035), CHERRY MX 2.0S (#1271), ILOVBEE B98 (#1205), DAREU keyboards on `260D:0037` (#1257), ASUS TX75 Analog by [2233329-cyber](https://github.com/2233329-cyber) (#1369), ROG Strix Morph 96 on its cable (#1284).
+- **More than 400 receivers and cables** from other open projects: ATK / VXE NearLink mice on their cables, HECATE mice and headsets, VGN mice on their cables, SCYROX, CROCIRIS, Delux, DAREU, Lenovo Legion, Darmoshark, Machenike and Thunderobot mice, ENDORFY, Ducky, KZZI and SONiX keyboards, XIBERIA headsets, 20 more Rapoo VT models and the Jabra Link 380. The whole list is in [DEVICES.md](DEVICES.md).
+- **Controller:** BEITONG KP40B2 (#1227).
+- **Mice on the HS6209 receiver** `32C2:0018`, by [LinineTy](https://github.com/LinineTy) (#1364).
+- **VK M5 EVO** (#1361).
+- **ARDOR GAMING Fury V2** shows that it is charging on its cable (#1302).
+
+### Changed
+
+- **The website** has a button in the settings, under Discord.
+- **Animations** are always on; their switch in *Appearance* is gone.
+
+## New in v3.0
+
+The biggest update so far: a new window for everything, widgets you can put anywhere, add-ons, and settings for your mouse and keyboard.
+
+**Updating from 2.9:** your settings, history and autostart stay. The PC sensors (CPU, GPU, RAM, temperatures, network) are now an add-on. If you had them on, BatteryHub installs it by itself.
+
+### Added
+
+- **Add-ons**, each installed, updated and removed on its own:
+  - **Components:** CPU, GPU, RAM, temperatures and network speed on the taskbar.
+  - **Music:** what is playing with the player's buttons, in four looks on the desktop or on the whole screen, and the lyrics if you switch them on.
+  - **Microphone:** a click mutes and unmutes it.
+  - **Write your own** in any language, and add others' from a file or a GitHub link. The guide is [docs/ADDONS.md](docs/ADDONS.md). Unofficial add-ons are not checked by BatteryHub: use only those you trust.
+- **Widgets anywhere.** Each device is a widget of its own. Drag it along the taskbar or onto the desktop, join several into one, lock them, show them on every monitor or hide them in full screen.
+- **A new BatteryHub window** with all devices, their history and statistics, the settings, a quick tour and 28 colour themes.
+- **Mouse settings:** DPI stages, polling rate, lift-off distance, auto sleep and the low battery threshold, as far as your mouse offers them. Most models were not tried on hardware here.
+- **Keyboard settings:** key mapping and lighting on the PMO Wave 75 (USB and VIA firmware) and the MCHOSE G75 PRO V2.
+- **Noise control for Sony headphones:** noise cancelling, ambient sound or off.
+- **Tests** for a mouse, a keyboard and a gamepad.
+- **Notifications:** an evening charging reminder that waits for your game or film to end, a notice when a device is fully charged, and low-battery warnings again at 10 % and 5 %.
+- **Hover delay** for the card, by [GooDAnDReaDY](https://github.com/GooDAnDReaDY) (#1276).
+- **Idle Bluetooth controllers** can be disconnected after 10 to 60 minutes.
+- **Try to read unknown devices** (experimental, off by default).
+- **Send feedback** from the Help menu, with the log attached if you want.
+- **A setup for Windows on ARM.** It has not been tested on ARM hardware yet.
+- **Signed:** 3.0 is the first signed release. The certificate is new, so SmartScreen may still ask at first.
+
+### New devices
+
+Many were not tried on hardware here. The full list with ids and notes is in the README.
+
+- **Mice:** Havit Houyi M4 Pro X ([gleisongdb](https://github.com/gleisongdb), #1230), Attack Shark G3 Pro ([serge-create](https://github.com/serge-create), #1320), AUSDOM mice ([wuxingx](https://github.com/wuxingx), #1328), QwertyKey QKM1 ([SergiuDavid](https://github.com/SergiuDavid), #1337), AQIRYS Polaris and Genesis Zircon 880 Pro ([nynja13](https://github.com/nynja13), #1290), Rapoo VT3S Max ([GooDAnDReaDY](https://github.com/GooDAnDReaDY), #1289), SCYROX V12M Ultra, Thunderobot ML903, Philips Evnia SPK9418, Ninjutso Sora V2 8K, Glorious Series One PRO and Model I 2 Wireless, and more.
+- **Keyboards:** WEIKAV NUT108 ([hotterinc](https://github.com/hotterinc), #1281), Redragon K673 PRO ([mmaatteusz](https://github.com/mmaatteusz), #1282), IQUNIX F97 ([gjhwssg](https://github.com/gjhwssg), #1322), MCHOSE K99 ([acyzh233](https://github.com/acyzh233), #1243), ROG Strix Morph 96 ([GooDAnDReaDY](https://github.com/GooDAnDReaDY), #1285) and Strix Scope RX TKL, ATK Z87, CHERRY MX 8.2 TMR, and more.
+- **Headsets and earbuds:** OPPO / OnePlus / realme earbuds ([Zhaoyi-ya](https://github.com/Zhaoyi-ya), #1280), Turtle Beach Stealth Pro II ([fadeinflames](https://github.com/fadeinflames), #1218, and [GooDAnDReaDY](https://github.com/GooDAnDReaDY), #1278, #1283), IO Graphite 2 Pro ([Srenko](https://github.com/Srenko), #1266), Logitech G PRO X 3, JBL Quantum 520 / 650 / 850 / 950, ROG Delta S Wireless, Dark Project HS5 V2, MCHOSE R9, and more.
+- **Controllers:** Lenovo Legion Go ([josete734](https://github.com/josete734), #1274), Flydigi Apex 4, 8BitDo Pro 3, GameSir Cyclone 3 and G7 Pro, ZD Ultimate Legend, and more.
+
+### Fixed
+
+- **A headset could keep the PC awake**, by [GooDAnDReaDY](https://github.com/GooDAnDReaDY) (#1277).
+- **WLMOUSE Beast X 4K** detection and charging, by [lishuoxyz](https://github.com/lishuoxyz) (#1252); **Rainy 75 V2**, by [008wudi](https://github.com/008wudi) (#1246).
+- **AULA SC580SE** was read only once, by [Junhao43](https://github.com/Junhao43) (#1351); **XIBERIA K06S** stayed at 100 %, by [Lbt777](https://github.com/Lbt777) (#1332).
+- **SteelSeries** headsets could take another command's reply for the level (#1303), and **sleeping Razer mice** lost their last level (#1310), by [regueiroangel](https://github.com/regueiroangel).
+- **BlackShark V3** headsets are shown offline when the link drops, by [Planetes1mal](https://github.com/Planetes1mal) (#1202).
+- **YUNZII and Qwertykeys NEO keyboards** were shown as mice on Bluetooth, by [karanshukla](https://github.com/karanshukla) (#1242).
+- **Autostart** says why it does nothing when BatteryHub is set to run as administrator, by [stavrosgiannis](https://github.com/stavrosgiannis) (#1217).
+- **Japanese translation**, a crash at start and a hang while reading, by [syumari](https://github.com/syumari) (#1210).
+- **The widget no longer jitters** on the Windows 10 taskbar when a tray icon blinks (#1223).
+- **Phone Link** levels are read in any Windows language.
+
+### Good to know
+
+- 3.0 does more than 2.9 and uses more: about 1.5 MB of memory without add-ons and about 4 MB with all three on. The measurements are in the README.
+
+## New in v2.9
+
+### Added
+
+- **A picture of your own behind each device's hover card** (*Card background...* in the device's menu). The card colour covers it at 30, 45, 60 or 75 % so the text stays readable; *Use the plain card background* brings the plain card back.
+- **After a new installation BatteryHub asks once** whether new versions should install silently (the automatic check plus *Install updates silently*; both can be changed later in the widget menu).
+- **More devices**, many of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** Rapoo MT760 on its receiver ([Randsome-Arisa](https://github.com/Randsome-Arisa), #1196), Rapoo VT9 Pro V2 (#1174), Akko 8K receiver `38EE:0024` (decoded from two captures by its owner), EWEADN S9 Ultra V2 over USB ([Planetes1mal](https://github.com/Planetes1mal), #1187), DELL MS420DS level scaling ([another-le](https://github.com/another-le), #1189).
+  - **Keyboards:** ASUS ROG Claymore II (#1175), Strix Scope NX Wireless Deluxe and Azoth Extreme Edition 20.
+  - **Not confirmed yet:** Rapoo VT0 Air MAX `24AE:14A1`, Scope NX `0B05:19F8` and Azoth Extreme `0B05:1DA2`.
+
+### Fixed
+
+- **The widget's menu opens over a full-screen game.** The taskbar summoned over a game closed again at once and took the menu with it; the menu now belongs to BatteryHub's own window.
+- **The widget could stay missing until Explorer was restarted** when Windows reports an empty notification area all session; it is placed from the tray items now (#1155).
+- **Choosing a single monitor under *Show widget on* does nothing** when two monitors share one adapter: the monitor id is taken from the attached monitor (#1168).
+- **The updater falls back when GitHub's API is rate limited**, by [MonsterXia](https://github.com/MonsterXia) (#1181).
+- **The network speed block follows the icon colour** (arrows and text), by [zhixia11](https://github.com/zhixia11) (#1184, #1157).
+- **A saved profile under *Set as defaults for new devices* can be removed again** by ticking it a second time.
+
+## New in v2.8
+
+### Added
+
+- **Device display options are grouped under *Information display*** and **new devices get defaults** you can set per kind (all devices, mice, keyboards, headsets) from a device's menu or in *Settings*. Menu changes stay in the open menu. By [MengQingSSSS](https://github.com/MengQingSSSS) (#1145, #1065).
+- **Smoother edges** on the hover card's bars, chips and markers, by [MonsterXia](https://github.com/MonsterXia) (#1164).
+- **More devices**, many of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** DAREU A950GM over 2.4 GHz ([tanoqirue](https://github.com/tanoqirue), #1158).
+  - **Not confirmed yet:** AJAZZ AJ199 4K `3554:F567` (#1154) and Lofree Hypace `3554:FB16` / cable `FB14` (#1169).
+
+### Fixed
+
+- **Sony WH-1000XM5 and other headbands were shown as earbuds** with a wrong level; they are now asked for their single level first (#1160).
+- **A click-opened card closes when the taskbar auto-hides**, by [MengQingSSSS](https://github.com/MengQingSSSS) (#1145).
+
+## New in v2.7
+
+### Added
+
+- **The GPU card shows dedicated video memory** (used, available, total), by [GooDAnDReaDY](https://github.com/GooDAnDReaDY) (#1153).
+- **More devices**, many of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** Keychron M3 4K, VAXEE NP-01S V3, LAMZU Orbital 8K (Maya X V2) and Crystal V2 8K dongles (#1081, #1150), MCHOSE A5 Ultra first generation (#1135), ATK 8K dongle-M1 (#1149), Teevo Terra Pro (#1144), Rapoo VT3 Pro V2 ([AustinAatrox](https://github.com/AustinAatrox), #1146).
+  - **Keyboards and pads:** GANSS GS3104T-PRO (#968), SXS-W910 macro pad (#1140).
+  - **Controllers and headsets:** Flydigi Direwolf 4 and Sony WF-1000XM5 with left, right and case levels ([wsersigma228](https://github.com/wsersigma228), #1147, #1148), GameSir Nova Vision ([stranded-ER](https://github.com/stranded-ER), #1142).
+  - **Not confirmed yet:** GravaStar Mercury M1 Pro, `379A:3608` Stellar, ARDOR GAMING Alpha, the VXE R1 SE+ 1K dongle (#1134) and ATK Phantom Ultimate.
+
+### Fixed
+
+- **Logitech G522, PRO X 2 and A20 X could show a wrong level while G HUB was running** (for example 30 % instead of 60 %). Diagnosed and tested on a G522 by [golxs](https://github.com/golxs).
+- **ARDOR GAMING Fury V2** shows a level again when its battery frames change after charging (#792).
+- The shared receiver `3554:F53C` is now listed as "Wireless mouse".
+
+## New in v2.6
+
+### Added
+
+- **Network speed in a narrower block:** upload above download, one decimal below 100, by [zhixia11](https://github.com/zhixia11) (#1125).
+- **Traffic totals** for the last five minutes on the network card, and *Internet speed test (browser)...* in its menu (opens speed.cloudflare.com), by [GooDAnDReaDY](https://github.com/GooDAnDReaDY) (#1119).
+- ***Settings* → *Keep last level for*:** a sleeping or disconnected device can stay, dimmed, with its last level for 1 hour to 7 days. Off by default. By [huantuoshen-prog](https://github.com/huantuoshen-prog) (#1131).
+- **The hover highlight covers only the device under the pointer**, by [IvaMeg](https://github.com/IvaMeg) (#1108).
+- **More devices**, many of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** LAMZU Aurora 8K receiver ([fadeinflames](https://github.com/fadeinflames), #1103), AULA SC580 (also the ids of the EWEADN S9, #1077) and SC580SE (#1124), CHERRY XTRFY M50 Wireless (#1044), LEOBOG GM5 SE ([fadeinflames](https://github.com/fadeinflames), #1042), Rapoo VT9 Pro 4K (#11).
+  - **Keyboards:** WOBKEY Rainy75 V2 (#1126), MADLIONS MAD G ([hrdcoreee](https://github.com/hrdcoreee), #1122), SteelSeries Apex Pro Mini Wireless on its cable (#146).
+  - **Controllers and headsets:** BIGBIG WON / Black Shark `413D:2104` ([2965972825a-dotcom](https://github.com/2965972825a-dotcom), #1109), GameSir G7 Pro 8K standard edition, Razer Barracuda 2.4.
+- `batteryhub-json` says when each level was measured ([Denofix](https://github.com/Denofix), #1113).
+
+### Fixed
+
+- **The widget sometimes did not appear after Windows sign-in** (#1107).
+- **MCHOSE G98 V3** showed no level (#996), and **Alienware AW610M** was not listed (#1069).
+- A stale "charging" state on VXE V75X-type keyboards; Rainy75 keyboards no longer show a false 0 % (#1034); VAXEE mice get longer to answer; the Ulanzi Vibe Key can sleep.
+- A Rapoo mouse could be shown asleep after one missed report ([MengQingSSSS](https://github.com/MengQingSSSS), #1130).
+- By [fadeinflames](https://github.com/fadeinflames) (#1101): battery history survives a locked file at startup, resets cover joined devices, a saved monitor is followed when it becomes primary, network speed is counted per adapter, truncated alert sounds are refused, and several installer fixes (version picker, disabled startup kept, silent purge).
+
+## New in v2.5
+
+### Added
+
+- **Network speed redesigned:** download and upload share one line, each behind its own arrow, with fixed widths so the widget no longer jumps; the hover card shows a curve for each over the last five minutes, by [zhixia11](https://github.com/zhixia11) (#1099).
+- **Smooth charts:** device battery charts (hover card and dashboard) and the sensor charts are curves instead of steps.
+- **Logitech mouse DPI on the hover card**, like Razer's; *Settings* → *Mouse DPI on the hover card* turns DPI off.
+- **More devices**, many of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** G-Wolves WARG 8K ([JiaL12](https://github.com/JiaL12), #1075), WAIZOWL OGM PRO V2 ([KimberlyWay](https://github.com/KimberlyWay), #1092), JZ M5 `362D:D107` / `D108` (#1001), Alienware AW610M (#1069), Xiaomi Gaming Mouse 2 on its receiver and cable (#1080), DAREU A950 PRO (#1027), Rapoo `24AE:1460` (#1078), Pulsar LINK 2 `3710:5504`, ENDORFY LIV, HATOR Quasar 3UL.
+  - **Keyboards:** SteelSeries Apex Pro Mini Wireless (#146), ROG Strix Morph 96 Wireless (#1094), WOBKEY Rainy75 (#1056), MCHOSE G98 V3 (#996), VXE V75X, CHERRY MX 8.2 Xaga.
+  - **Headsets and more:** Bang & Olufsen Beoplay Portal ([Jaredtf99](https://github.com/Jaredtf99), #1063), MCHOSE V9 Turbo ([seanluo-dev](https://github.com/seanluo-dev), #1055), Logitech G522 on its cable, HyperX Cloud MIX 2 (#791) and Instant Pair receivers (#1036), ROG Delta II Phantom Blade Zero (#252), Ulanzi Vibe Key.
+
+### Fixed
+
+- **CPU temperature disappeared after a restart.** If you used it in v2.4, BatteryHub asks once to set up its helper again.
+- **GPU temperature on AMD cards**, by [zhixia11](https://github.com/zhixia11) (#1091).
+- **Full taskbar:** the widget checks that the rings fit before drawing them ([DyAvr](https://github.com/DyAvr), #1097), a pending check no longer clears an overlap ([LanRenLan](https://github.com/LanRenLan), #1076), and the "not enough room" notification is shown only the first time ([DyAvr](https://github.com/DyAvr), #1098).
+- Widget menu items are chosen with the left button only, by [huantuoshen-prog](https://github.com/huantuoshen-prog) (#1068).
+- Dashboard device buttons are aligned and fit their names; a false GameSir Cyclone 2 entry is gone ([denwir](https://github.com/denwir), #1058).
+- **Two identical Xbox pads** show as two entries (#1083).
+- Delux M800 shows "Charging" instead of a wrong level while charging ([phfl0327](https://github.com/phfl0327), #1093), and the Rapoo VT9 PRO's charging state is read from its receiver ([zhixia11](https://github.com/zhixia11)).
+- Newer MCHOSE mice can sleep: their receivers are left alone while the PC is idle ([3nrgcw](https://github.com/3nrgcw), #954).
+- Less work on the interface thread, history is kept after the clock is set back, and setup checks the version it carries ([denwir](https://github.com/denwir), #959, #957, #951).
 
 ## New in v2.4
 
@@ -402,4 +609,13 @@ Already installed? Use *Check for updates...* in the right-click menu (v1.1 and 
 - No duplicate, garbled strip after an Explorer restart (seen on the small Windows 10 taskbar of ExplorerPatcher).
 - Safe fallback to notification-area icons on a vertical taskbar or an unknown Explorer layout; unit tests and CI.
 
-Windows may show a SmartScreen warning because the file is not code-signed: click *More info* -> *Run anyway*.
+## Which file do I need?
+
+| Your PC | File |
+|---|---|
+| **Windows 10 / 11 on Intel or AMD** (almost every PC and laptop) | `BatteryHub-Taskbar-Setup-v3.1.exe` |
+| **Windows on ARM** (Snapdragon laptops such as Copilot+ PCs with Snapdragon X, Surface Pro X) | `BatteryHub-Setup-v3.1-arm64.exe` |
+
+Not sure? *Settings -> System -> About -> System type*: "x64-based processor" is the first file, "ARM-based processor" the second. There is no version for macOS or Linux.
+
+Both setups are code-signed. A new version may still show a SmartScreen warning at first: click *More info* -> *Run anyway*.

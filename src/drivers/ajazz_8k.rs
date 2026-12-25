@@ -1,5 +1,6 @@
 //! AJAZZ 8K mice (e.g. AJ159 APEX) and the Angry Miao AM Infinity 8K on the 2.4 GHz receiver
-//! 3151:5007 ("AJAZZ 2.4G 8K", issue #471).
+//! 3151:5007 ("AJAZZ 2.4G 8K", issue #471), and the VK M5 EVO on 374A:A334, which gives the same
+//! answer to the same poll (its owner's frame, issue #1361).
 //!
 //! Protocol as documented by HaloBattery (MIT, github.com/HeyOkay/HaloBattery,
 //! providers/am_infinity.py), from AJAZZ Control Center (GPL-3.0, github.com/Aiacos/ajazz-control-center,
@@ -16,8 +17,7 @@ use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::sleep_ms;
 
-const VID: u16 = 0x3151;
-const PID: u16 = 0x5007;
+const MODELS: [(u16, u16, &str, &str); 2] = [(0x3151, 0x5007, "ajazz8k:5007", "AJAZZ 8K mouse"), (0x374A, 0xA334, "ajazz8k:374a:a334", "VK M5 EVO")];
 const POLL: u8 = 0xF7;
 const STATUS_REPORT: u8 = 0x05;
 const SETTLE_MS: u64 = 30;
@@ -52,19 +52,25 @@ fn read(c: &HidColl) -> Option<i32> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
+    for m in MODELS {
+        poll_model(ctx, m);
+    }
+}
+
+fn poll_model(ctx: &mut PollContext, (vid, pid, key, name): (u16, u16, &str, &str)) {
+    if ctx.is_claimed(vid, pid) {
         return;
     }
-    let colls = ctx.find(VID, PID, |c| c.page() == 0xFFFF && c.usage() == 0x0002 && c.feat_len() >= 64);
+    let colls = ctx.find(vid, pid, |c| c.page() == 0xFFFF && c.usage() == 0x0002 && c.feat_len() >= 64);
     if colls.is_empty() {
         return;
     }
     let base = DeviceStatus {
-        key: "ajazz8k:5007".into(),
-        name: "AJAZZ 8K mouse".into(),
+        key: key.into(),
+        name: name.into(),
         kind: DeviceKind::Mouse,
         via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID)),
+        hw: Some((vid, pid)),
         grace_sec: 300,
         ..Default::default()
     };
@@ -72,7 +78,7 @@ pub fn poll(ctx: &mut PollContext) {
         Some(level) => DeviceStatus { percent: level, ..base },
         None => DeviceStatus { connected: false, ..base },
     };
-    ctx.add(s, VID, PID);
+    ctx.add(s, vid, pid);
 }
 
 #[cfg(test)]

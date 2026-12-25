@@ -10,21 +10,26 @@ use crate::drivers::hitscan::{Reading, query};
 
 const VID: u16 = 0x258A;
 /// (product, name, cable). Cables first: a charging mouse is listed once.
-const MODELS: [(u16, &str, bool); 13] = [
+const MODELS: [(u16, &str, bool); 16] = [
     (0x2011, "Glorious Model O Wireless", true),
     (0x2012, "Glorious Model D Wireless", true),
     (0x2013, "Glorious Model O- Wireless", true),
     (0x2014, "Glorious Model D- Wireless", true),
     (0x201A, "Glorious Model D 2 PRO", true),
+    // Series One PRO: the same read, the receiver relays it (target 02), documented from the
+    // firmware by OpenMouse-Project/mouse-protocol (docs/glorious-series-one-pro.md).
+    (0x2018, "Glorious Series One PRO Wireless", true),
     (0x2022, "Glorious Model O Wireless", false),
     (0x2023, "Glorious Model D Wireless", false),
     (0x2024, "Glorious Model O- Wireless", false),
     (0x2025, "Glorious Model D- Wireless", false),
     // Its 2.4 GHz receiver, as read by github.com/Rodrigo-200/GloriousBatteryMonitor-Go (its PR 75).
     (0x2027, "Glorious Model O PRO Wireless", false),
+    (0x2029, "Glorious Model D PRO Wireless", false),
     (0x2033, "Glorious Model O 2 Wireless", false),
     (0x2034, "Glorious Model D 2 PRO", false),
     (0x2036, "Glorious Model D 2 PRO", false),
+    (0x2031, "Glorious Series One PRO Wireless", false),
 ];
 
 pub fn poll(ctx: &mut PollContext) {

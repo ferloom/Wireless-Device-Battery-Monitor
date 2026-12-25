@@ -9,6 +9,10 @@
 //!   charging `.. 06 02 5F` while the level rose to 96 %, and `.. 06 01 62` again after unplugging
 //!   at 98 %). Bit 1 is read as the charging flag, like the VT7's report below. The VT9 Air's
 //!   1200 sends the same frame; its charge byte is assumed to mean the same (not checked there).
+//!   The MT760's 2.4 GHz receiver (PID 1870) pushes the same 7-byte `BB B0 ..` frame every
+//!   ~3 s on FF00:0002 while the mouse is actively moved/used, and nothing while idle on the desk
+//!   (captured live on an MT760 at 85 % on battery: `BB B0 01 40 06 01 55`). A background read-only
+//!   listener keeps FF00:0002 open while the receiver is present so reports are never dropped.
 //! * VT3 Max Gen2 on its 2.4 GHz receiver (PID 1417, issue #424). The same collection is 19 bytes
 //!   and pushes report `07` every 6-10 s while idle, faster while active:
 //!   `07 20 00 20 03 20 03 00 4C 00 03 01 01 17 46 00 00 01 B8` was captured at 76 %. Byte 8 is
@@ -42,10 +46,12 @@
 //!   between frames (B2, B3, B5). Charging is taken from byte 7 as on the models above (not seen
 //!   here). Only listened to.
 //!
-//! The push-only collections are only read, for a few seconds per poll: a mouse that is switched
-//! off sends nothing, so the last level stays shown (dimmed after the grace time) instead of a
-//! made-up value. A poll that hears nothing does not claim the device, so no flicker is introduced
-//! while Rapoo A HUB is open.
+//! The push-only collections are only read, for a few seconds per poll. The shared report 07
+//! receiver path keeps the last reading and retries after a quiet poll: it can miss a report
+//! from a mouse that is still on. A poll that hears nothing does not claim the device.
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::drivers::sdi::container_of_interface;
 use crate::hid::{HidColl, HidDev};
@@ -59,10 +65,20 @@ const VT3SE: u16 = 0x189F;
 /// (mouse_tool, github.com/wjyugutou/mouse_tool, native/src/devices/vt9_air.rs, read only).
 /// 1215, 1233 and 1244 send it too (VT3 Pro, VT1 Pro Max with captures, VT3 Pro Max), as the
 /// original C++ BatteryHub reads them.
-const LISTENED: [(u16, &str); 6] =
+const LISTENED: [(u16, &str); 9] =
     [(VT9, "Rapoo VT9 PRO"), (0x1200, "Rapoo VT9 Air"), (0x1215, "Rapoo VT3 Pro"), (0x1233, "Rapoo VT1 Pro Max"), (0x1244, "Rapoo VT3 Pro Max"),
+    // The VT9 Pro 4K's receiver, captured by its owner (#11).
+    (0x1601, "Rapoo VT9 Pro 4K"),
     // The keyboard + mouse combo receiver: its owner captured the same frame (#1048).
-    (0x1235, "Rapoo mouse")];
+    (0x1235, "Rapoo mouse"),
+    // VT9 Pro 4K (#1220, its owner's note of the same frame) and VT9 Pro (Discord; same
+    // collections, frame not seen).
+    (0x1205, "Rapoo VT9 Pro 4K"), (0x1211, "Rapoo VT9 Pro")];
+
+const MT760: u16 = 0x1870;
+const MT760_READ_MS: u32 = 2000;
+const MT760_MAX_FAILS: u32 = 10;
+const MT760_STALE: Duration = Duration::from_secs(900);
 
 const HEADER: [u8; 2] = [0xBB, 0xB0];
 const REPORT_LEN: usize = 7;
@@ -109,8 +125,9 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// VT3 and VT7 Max: (receiver, cable, name). Report `07` on the 19-byte FF00:0002 collection as Rapoo
 /// Hub's VT_nrf54L decoder reads it, documented by the original C++ BatteryHub (GPL-3.0,
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
-/// battery or 2 charging, byte 8 = level. Only listened to.
-const NORDIC: [(u16, u16, &str); 17] = [
+/// battery, 2 or 3 charging (0 too on battery, as the VT3 Max Gen2 sends: a VT3S Max, #1288), byte 8 =
+/// level. Only listened to.
+const NORDIC: [(u16, u16, &str); 68] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -127,14 +144,77 @@ const NORDIC: [(u16, u16, &str); 17] = [
     (0x1B06, 0x4B06, "Rapoo VT3 Max V2"),
     (0x1462, 0x4662, "Rapoo VT3 V2"), // #890, the reporter's frames
     (0x1464, 0x4664, "Rapoo VT3S V2"), // #647, frames captured live on the mouse
+    (0x144B, 0x464B, "Rapoo VT3S Max V2"), // #1312, three frames from its owner; bytes 13..14 name 464B
+    (0x1460, 0x4660, "Rapoo mouse"), // #1078, the reporter's capture; bytes 13..14 name 4660
     // A 13-byte FF00:0002 with the same report; no cable id known (the original C++ BatteryHub 1.1.3,
     // from a report; not tried on hardware).
     (0x1214, 0x0000, "Rapoo mouse"),
+    // Three 19-byte FF00:0002 frames captured live from a VT3 Pro V2's 14A5 receiver (84 % on
+    // battery, 85 % and 100 % while charging); bytes 13..14 name 46A5.
+    (0x14A5, 0x46A5, "Rapoo VT3 Pro V2"),
+    // The VT9 Pro V2 receiver (#1174): the same 19-byte FF00:0002 collection beside FF00:000E..0012 as the 14A5;
+    // not tried on hardware.
+    (0x14A9, 0x46A9, "Rapoo VT9 Pro V2"),
+    // The VT0 Air MAX receiver (Discord device request): the same 19-byte FF00:0002 collection. Its owner reads it (#1136)
+    // and names the cable.
+    (0x14A1, 0x46A1, "Rapoo VT0 Air MAX"),
+    // Device requests with the same 19-byte FF00:0002 collection; not tried on hardware.
+    (0x1B0C, 0x4B0C, "Rapoo VT3 Air MAX V2"),
+    (0x1B20, 0x4B20, "Rapoo VT2 RT V2"),
+    // The first by its owner's captures (#1372). The rest are the other models of Rapoo Hub's own list, as
+    // BatteryTray (MIT, passive_mice.rs) and HaloBattery (MIT) have them; not tried on hardware.
+    (0x146D, 0x466D, "Rapoo VT3 Max Master V2"),
+    (0x146E, 0x466E, "Rapoo VT3S Max Master V2"),
+    (0x144A, 0x464A, "Rapoo VT0 Max Master"),
+    (0x1B0A, 0x4B0A, "Rapoo VT1S Max V2"),
+    (0x146A, 0x466A, "Rapoo VT1S V2"),
+    (0x1B12, 0x4B12, "Rapoo VT2 Air MAX V2"),
+    (0x1475, 0x4675, "Rapoo VT2 Max Master V2"),
+    (0x1B09, 0x4B09, "Rapoo VT2 Max V2"),
+    (0x1468, 0x4668, "Rapoo VT2 V2"),
+    (0x14A4, 0x46A4, "Rapoo VT2K Max"),
+    (0x1B13, 0x4B13, "Rapoo VT2S Air MAX V2"),
+    (0x1476, 0x4676, "Rapoo VT2S Max Master V2"),
+    (0x1B04, 0x4B04, "Rapoo VT2S Max V2"),
+    (0x145D, 0x465D, "Rapoo VT2S V2"),
+    (0x14A2, 0x46A2, "Rapoo VT3S Air MAX"),
+    (0x1B0D, 0x4B0D, "Rapoo VT3S Air MAX V2"),
+    (0x1B07, 0x4B07, "Rapoo VT3S Max V2"),
+    (0x14A6, 0x46A6, "Rapoo VT3S Pro V2"),
+    (0x1B14, 0x4B14, "Rapoo VT4 Air MAX V2"),
+    (0x1477, 0x4677, "Rapoo VT4 Max Master V2"),
+    (0x1B03, 0x4B03, "Rapoo VT4 Max V2"),
+    (0x145B, 0x465B, "Rapoo VT4 V2"),
+    (0x1451, 0x4651, "Rapoo VT6"),
+    (0x1452, 0x4652, "Rapoo VT6 Max"),
+    // More of the same list, from Octans' table (facts only); not tried on hardware.
+    (0x14A7, 0x46A7, "Rapoo VT7 Pro V2"),
+    (0x14A8, 0x46A8, "Rapoo VT7S Pro V2"),
+    (0x1B0E, 0x4B0E, "Rapoo VT7 Air MAX V2"),
+    (0x1B02, 0x4B02, "Rapoo VT7S Max V2"),
+    (0x1B05, 0x4B05, "Rapoo VT7 Max V2"),
+    (0x1470, 0x4670, "Rapoo VT7 Max Master V2"),
+    (0x1B08, 0x4B08, "Rapoo VT9 Max V2"),
+    (0x1473, 0x4673, "Rapoo VT9 Max Master V2"),
+    (0x1459, 0x4659, "Rapoo VT7S V2"),
+    (0x1B15, 0x4B15, "Rapoo VT8 Air MAX V2"),
+    (0x1B10, 0x4B10, "Rapoo VT9 Air MAX V2"),
+    (0x1B0F, 0x4B0F, "Rapoo VT7S Air MAX V2"),
+    (0x1B11, 0x4B11, "Rapoo VT9S Air MAX V2"),
+    (0x1471, 0x4671, "Rapoo VT7S Max Master V2"),
+    (0x146C, 0x466C, "Rapoo VT8 V2"),
+    (0x1B0B, 0x4B0B, "Rapoo VT8 Max V2"),
+    (0x1478, 0x4678, "Rapoo VT8 Max Master V2"),
+    (0x1453, 0x4653, "Rapoo VT9S V2"),
+    (0x14AA, 0x46AA, "Rapoo VT9S Pro V2"),
+    (0x1B01, 0x4B01, "Rapoo VT9S Max V2"),
 ];
 
 /// `(percent, charging)` from a VT_nrf54L status report.
 pub fn decode_nordic(r: &[u8]) -> Option<(i32, bool)> {
-    (r.len() >= 9 && r[0] == STATUS_ID && r[1] & 0x0F <= 2 && matches!(r[7], 1 | 2) && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] == 2))
+    // State 0 is "on battery" as well: a VT3S Max on 24AE:1421 sends it while discharging (#1288),
+    // the same tolerance decode_status has for the VT3 Max Gen2.
+    (r.len() >= 9 && r[0] == STATUS_ID && r[1] & 0x0F <= 2 && r[7] <= 3 && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] >= 2))
 }
 
 /// `(percent, charging)` from a VT7 Gen-2 status report.
@@ -264,6 +344,7 @@ fn poll_pushed(ctx: &mut PollContext, quick: bool, (receiver, cable, name): (u16
             via: via.into(),
             hw: Some((VID, pid)),
             grace_sec: 1800,
+            retry_on_silent_read: pid == receiver,
             percent,
             charging,
             ..Default::default()
@@ -279,32 +360,185 @@ fn poll_all_pushed(ctx: &mut PollContext, quick: bool) {
     }
 }
 
+/// The Bloody R36 answers the VT3SE's exchange on its own receiver (myfinder-device-battery, AGPL,
+/// facts only); not confirmed.
+const TRIGGERED: [((u16, u16), &str, &str); 2] = [((VID, VT3SE), "rapoo:vt3se", "Rapoo VT3SE"), ((0x1956, 0x3001), "bloody:r36", "Bloody R36")];
+
 fn poll_vt3se(ctx: &mut PollContext, quick: bool) {
-    if ctx.is_claimed(VID, VT3SE) {
+    for ((vid, pid), key, name) in TRIGGERED {
+        if ctx.is_claimed(vid, pid) {
+            continue;
+        }
+        let inputs = ctx.find(vid, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.in_len() >= 8);
+        let triggers = ctx.find(vid, pid, |c| c.page() == 0xFF02 && c.usage() == 0x0001 && c.feat_len() == TRIGGER.len() as u16);
+        let ms = if quick { VT3SE_QUICK_MS } else { VT3SE_REPLY_MS };
+        let Some(percent) = paired(&inputs, &triggers).iter().find_map(|(input, trigger)| read_vt3se(input, trigger, ms)) else { continue };
+        ctx.add(
+            DeviceStatus {
+                key: key.into(),
+                name: name.into(),
+                kind: DeviceKind::Mouse,
+                via: "2.4 GHz receiver".into(),
+                hw: Some((vid, pid)),
+                grace_sec: 1800,
+                percent,
+                ..Default::default()
+            },
+            vid,
+            pid,
+        );
+    }
+}
+
+pub fn is_live_listener(vid: u16, pid: u16) -> bool {
+    (vid, pid) == (VID, MT760)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mt760State {
+    level: Option<i32>,
+    measured_at: Option<u64>,
+    charging: bool,
+}
+
+struct Mt760Slot {
+    state: Mt760State,
+    path: Option<String>,
+    generation: u32,
+    seen: Option<Instant>,
+}
+
+static MT760_SLOT: (Mutex<Mt760Slot>, Condvar) =
+    (Mutex::new(Mt760Slot { state: Mt760State { level: None, measured_at: None, charging: false }, path: None, generation: 0, seen: None }), Condvar::new());
+static MT760_PUSH: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Registers a wakeup called whenever the MT760 listener sees its first reading or a change.
+pub fn on_push(f: impl Fn() + Send + Sync + 'static) {
+    *MT760_PUSH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
+fn has_push_notify() -> bool {
+    MT760_PUSH.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+fn remember_mt760(state: &mut Mt760State, r: &[u8], at: u64) -> (bool, bool) {
+    let Some((percent, charging)) = decode(r) else {
+        return (false, false);
+    };
+    let changed = state.level != Some(percent) || state.charging != charging;
+    (state.level, state.charging, state.measured_at) = (Some(percent), charging, Some(at));
+    (true, changed)
+}
+
+fn wanted_mt760(generation: u32) -> bool {
+    let g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.generation == generation && g.path.is_some() && g.seen.is_some_and(|t| t.elapsed() < MT760_STALE)
+}
+
+fn listen_mt760(generation: u32, c: HidColl) {
+    if let Some(d) = HidDev::open_read_only(&c) {
+        let mut fails = 0;
+        while fails < MT760_MAX_FAILS && wanted_mt760(generation) {
+            let started = Instant::now();
+            match d.read(MT760_READ_MS) {
+                Some(r) => {
+                    fails = 0;
+                    let (updated, changed) = {
+                        let mut g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+                        remember_mt760(&mut g.state, &r, crate::history::now_secs())
+                    };
+                    if updated {
+                        MT760_SLOT.1.notify_all();
+                    }
+                    if changed && let Some(f) = MT760_PUSH.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        f();
+                    }
+                }
+                None if started.elapsed() < Duration::from_millis(u64::from(MT760_READ_MS) / 2) => {
+                    fails += 1;
+                    sleep_ms(500);
+                }
+                None => fails = 0,
+            }
+        }
+    }
+    let mut g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if g.generation == generation {
+        g.path = None;
+    }
+}
+
+fn ensure_mt760_listener(c: &HidColl) {
+    let generation = {
+        let mut g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.seen = Some(Instant::now());
+        if g.path.as_deref() == Some(c.path.as_str()) {
+            return;
+        }
+        g.generation = g.generation.wrapping_add(1);
+        g.path = Some(c.path.clone());
+        g.generation
+    };
+    let c = c.clone();
+    let started = std::thread::Builder::new().name("rapoo mt760 listener".into()).stack_size(64 * 1024).spawn(move || listen_mt760(generation, c)).is_ok();
+    if !started {
+        let mut g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation == generation {
+            g.path = None;
+        }
+    }
+}
+
+fn stop_mt760(forget: bool) {
+    let mut g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.path = None;
+    if forget {
+        g.state = Mt760State::default();
+    }
+}
+
+fn mt760_device_status(state: Mt760State) -> DeviceStatus {
+    DeviceStatus {
+        key: "rapoo:1870".into(),
+        name: "Rapoo MT760".into(),
+        kind: DeviceKind::Mouse,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((VID, MT760)),
+        grace_sec: 1800,
+        percent: state.level.unwrap_or(-1),
+        measured_at: state.measured_at,
+        charging: state.charging,
+        ..Default::default()
+    }
+}
+
+/// Latest live reading kept by the MT760 background listener, if the receiver is active.
+pub fn cached_mt760() -> Option<DeviceStatus> {
+    let g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+    (g.path.is_some() && g.state.level.is_some()).then(|| mt760_device_status(g.state))
+}
+
+fn poll_mt760(ctx: &mut PollContext, quick: bool) {
+    if ctx.is_claimed(VID, MT760) || crate::device::is_ignored(VID, MT760) {
+        stop_mt760(false);
         return;
     }
-    let inputs = ctx.find(VID, VT3SE, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.in_len() >= 8);
-    let triggers = ctx.find(VID, VT3SE, |c| c.page() == 0xFF02 && c.usage() == 0x0001 && c.feat_len() == TRIGGER.len() as u16);
-    let pairs = paired(&inputs, &triggers);
-    if pairs.is_empty() {
+    let Some(c) = ctx.find(VID, MT760, |c| c.page() == 0xFF00 && c.usage() == 0x0002 && c.in_len() as usize == REPORT_LEN).into_iter().next() else {
+        if !quick {
+            stop_mt760(true);
+        }
         return;
-    }
-    let ms = if quick { VT3SE_QUICK_MS } else { VT3SE_REPLY_MS };
-    let Some(percent) = pairs.iter().find_map(|(input, trigger)| read_vt3se(input, trigger, ms)) else { return };
-    ctx.add(
-        DeviceStatus {
-            key: "rapoo:vt3se".into(),
-            name: "Rapoo VT3SE".into(),
-            kind: DeviceKind::Mouse,
-            via: "2.4 GHz receiver".into(),
-            hw: Some((VID, VT3SE)),
-            grace_sec: 1800,
-            percent,
-            ..Default::default()
-        },
-        VID,
-        VT3SE,
-    );
+    };
+    ensure_mt760_listener(&c);
+    let wait = !quick && !has_push_notify();
+    let state = {
+        let mut g = MT760_SLOT.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.state.level.is_none() && wait {
+            (g, _) = MT760_SLOT.1.wait_timeout_while(g, Duration::from_millis(LISTEN_MS), |s| s.state.level.is_none()).unwrap_or_else(|e| e.into_inner());
+        }
+        g.state
+    };
+    ctx.add(mt760_device_status(state), VID, MT760);
 }
 
 /// Full poll: wait long enough for the VT3's idle heartbeat.
@@ -312,6 +546,7 @@ pub fn poll(ctx: &mut PollContext) {
     poll_all(ctx, false);
     poll_all_pushed(ctx, false);
     poll_vt3se(ctx, false);
+    poll_mt760(ctx, false);
 }
 
 /// Quick poll (offline / asleep devices): only a short listen, so the 10 s timer is not blocked.
@@ -319,6 +554,7 @@ pub fn poll_quick(ctx: &mut PollContext) {
     poll_all(ctx, true);
     poll_all_pushed(ctx, true);
     poll_vt3se(ctx, true);
+    poll_mt760(ctx, true);
 }
 
 #[cfg(test)]
@@ -349,6 +585,25 @@ mod tests {
         assert_eq!(decode(&[0xBB, 0xB0, 0x42, 0x40, 0x06, 0x02, 0x5F]), Some((95, true)));
         assert_eq!(decode(&[0xBB, 0xB0, 0x42, 0x40, 0x06, 0x01, 0x62]), Some((98, false)));
         // The VT9 Air shares the frame; its charge byte is assumed to mean the same.
+        // VT9 Pro 4K (24AE:1601, #11): the maker's software showed 85 % for this frame.
+        assert_eq!(decode(&[0xBB, 0xB0, 0x43, 0x20, 0x03, 0x01, 0x55]), Some((85, false)));
+        // MT760 (24AE:1870): captured live on hardware at 85 % on battery.
+        assert_eq!(decode(&[0xBB, 0xB0, 0x01, 0x40, 0x06, 0x01, 0x55]), Some((85, false)));
+    }
+
+    #[test]
+    fn mt760_listener_state() {
+        assert!(is_live_listener(0x24AE, 0x1870));
+        assert!(!is_live_listener(0x24AE, 0x185A));
+        let mut s = Mt760State::default();
+        assert_eq!(remember_mt760(&mut s, &[0x07, 0x20, 0, 0, 0, 0, 0], 10), (false, false));
+        assert_eq!(s, Mt760State::default());
+        assert_eq!(remember_mt760(&mut s, &[0xBB, 0xB0, 0x01, 0x40, 0x06, 0x01, 0x55], 11), (true, true));
+        assert_eq!(s, Mt760State { level: Some(85), measured_at: Some(11), charging: false });
+        assert_eq!(remember_mt760(&mut s, &[0xBB, 0xB0, 0x01, 0x40, 0x06, 0x01, 0x55], 12), (true, false));
+        assert_eq!(s, Mt760State { level: Some(85), measured_at: Some(12), charging: false });
+        assert_eq!(remember_mt760(&mut s, &[0xBB, 0xB0, 0x01, 0x40, 0x06, 0x02, 0x56], 13), (true, true));
+        assert_eq!(s, Mt760State { level: Some(86), measured_at: Some(13), charging: true });
     }
 
     #[test]
@@ -407,13 +662,23 @@ mod tests {
     fn nordic_reports() {
         assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 1, 64]), Some((64, false)));
         assert_eq!(decode_nordic(&[7, 0x02, 0, 0, 0, 0, 0, 2, 100]), Some((100, true)));
-        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 0, 64]), None); // state not valid
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 3, 64]), Some((64, true)));
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 4, 64]), None); // state not valid
         assert_eq!(decode_nordic(&[7, 0x23, 0, 0, 0, 0, 0, 1, 64]), None); // unknown link
         assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 1, 101]), None);
         assert_eq!(decode_nordic(&frame(50)), None);
         // #890: a VT3 V2 at 100 % on 24AE:1462.
         let vt3v2 = [0x07, 0x20, 0x04, 0xF0, 0x0A, 0xF0, 0x0A, 0x01, 0x64, 0x00, 0x03, 0x01, 0x00, 0x62, 0x46, 0x01, 0x02, 0x02, 0xBB];
         assert_eq!(decode_nordic(&vt3v2), Some((100, false)));
+    }
+
+    #[test]
+    fn nordic_state_zero_is_on_battery() {
+        // #1288: a VT3S Max on 24AE:1421 sends state 0 while discharging, captured live at 35 %.
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 0, 64]), Some((64, false)));
+        let vt3s_max = [0x07, 0x20, 0x05, 0xA0, 0x0F, 0xA0, 0x0F, 0x00, 0x23, 0x00, 0x03, 0x01, 0x02, 0x21, 0x46, 0x10, 0x02, 0x02, 0xB9];
+        assert_eq!(decode_nordic(&vt3s_max), Some((35, false)));
+        assert_eq!(u16::from_le_bytes([vt3s_max[13], vt3s_max[14]]), 0x4621); // the 0x1421 cable id
     }
 
     #[test]
@@ -428,6 +693,31 @@ mod tests {
         // The unused counter must not turn a real reading into a rejection.
         later[18] = 0x00;
         assert_eq!(decode_nordic(&later), Some((10, false)));
+    }
+
+    #[test]
+    fn receiver_14a5_captured_frame() {
+        // Captured live on 24AE:14A5 ("Rapoo Gaming Device") at 84 % on battery; bytes 13..14
+        // name the cable id 46A5, which is why the receiver belongs in NORDIC.
+        let captured = [0x07u8, 0x40, 0x00, 0x08, 0x07, 0x08, 0x07, 0x01, 0x54, 0x00, 0x03, 0x01, 0x00, 0xA5, 0x46, 0x10, 0x02, 0x02, 0xB5];
+        assert_eq!(decode_nordic(&captured), Some((84, false)));
+        assert_eq!(u16::from_le_bytes([captured[13], captured[14]]), 0x46A5);
+    }
+
+    #[test]
+    fn receiver_14a5_charging_frame() {
+        // A few seconds after the mouse was plugged in: byte 7 = 2 (charging), byte 8 = 85, the
+        // cable id unchanged.
+        let charging = [0x07u8, 0x40, 0x00, 0x08, 0x07, 0x08, 0x07, 0x02, 0x55, 0x00, 0x03, 0x01, 0x00, 0xA5, 0x46, 0x10, 0x02, 0x02, 0xA3];
+        assert_eq!(decode_nordic(&charging), Some((85, true)));
+    }
+
+    #[test]
+    fn receiver_14a5_full_charge_frame() {
+        // Still on cable once the charge had finished filling: byte 8 = 100, byte 7 still 2, so
+        // the receiver keeps reporting "charging" at 100 % rather than a separate full state.
+        let full = [0x07u8, 0x40, 0x00, 0x08, 0x07, 0x08, 0x07, 0x02, 0x64, 0x00, 0x03, 0x01, 0x00, 0xA5, 0x46, 0x10, 0x02, 0x02, 0xA3];
+        assert_eq!(decode_nordic(&full), Some((100, true)));
     }
 
     #[test]

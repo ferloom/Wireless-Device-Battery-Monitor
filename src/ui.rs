@@ -87,9 +87,9 @@ pub fn bolt_color(s: &DeviceStatus, light: bool) -> Option<COLORREF> {
 }
 
 /// Colour of a battery level: red when low (per-device `threshold`), green while charging, blue
-/// when full, grey when asleep, otherwise `normal`.
+/// when full, grey for cached levels, otherwise `normal`.
 pub fn level_color(s: &DeviceStatus, light: bool, normal: COLORREF, threshold: i32) -> COLORREF {
-    if s.asleep || !s.connected {
+    if s.awaiting_report || s.asleep || !s.connected {
         return if light { rgb(140, 140, 140) } else { rgb(130, 130, 130) };
     }
     if let Some(c) = bolt_color(s, light) {
@@ -270,7 +270,7 @@ pub fn run_async(hwnd: HWND, msg: u32, read: impl FnOnce() -> Vec<DeviceStatus> 
 
 // ---- autostart ---------------------------------------------------------------------------------
 
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+use crate::install::RUN_KEY;
 
 pub fn exe_path() -> String {
     let mut buf = [0u16; 1024];
@@ -279,7 +279,7 @@ pub fn exe_path() -> String {
 }
 
 pub fn autostart_enabled(name: &str) -> bool {
-    util::reg_get_string(RUN_KEY, name).is_some_and(|v| v.to_lowercase().contains(&exe_path().to_lowercase()))
+    crate::install::autostart_enabled(name, std::path::Path::new(&exe_path()))
 }
 
 pub fn set_autostart(name: &str, on: bool) {
@@ -353,8 +353,118 @@ mod tests {
 
 // ---- menu icons --------------------------------------------------------------------------------
 
+/// Country flags for the Language menu, drawn pixel by pixel (Windows has no flag glyphs: the
+/// emoji flags show as two letters). A flag is a private-use character after `glyph::EARBUDS`.
+const FLAG_BASE: u32 = 0xF0010;
+use crate::i18n::FLAGS;
+
+/// The menu icon standing for the flag of the language `code`.
+pub fn flag_glyph(code: &str) -> Option<char> {
+    FLAGS.iter().position(|(c, _)| c.eq_ignore_ascii_case(code)).and_then(|i| char::from_u32(FLAG_BASE + i as u32))
+}
+
+/// Colour (0xRRGGBB) of the flag of the language `code` at (u, v), both 0..1.
+pub fn flag_color(code: &str, u: f32, v: f32) -> Option<u32> {
+    let (_, country) = FLAGS.iter().find(|(c, _)| c.eq_ignore_ascii_case(code))?;
+    Some(flag_rgb(country, u, v))
+}
+
+fn flag_index(g: Option<char>) -> Option<usize> {
+    let i = (g? as u32).checked_sub(FLAG_BASE)? as usize;
+    (i < FLAGS.len()).then_some(i)
+}
+
+/// Colour (0xRRGGBB) of the flag of `country` at (u, v), both 0..1 on a 3:2 flag.
+fn flag_rgb(country: &str, u: f32, v: f32) -> u32 {
+    let c = |r: u32, g: u32, b: u32| r << 16 | g << 8 | b;
+    let (white, black) = (c(255, 255, 255), c(0, 0, 0));
+    let (x, y) = (u * 1.5, v);
+    let stripes = |t: f32, cols: &[(f32, u32)]| {
+        let total: f32 = cols.iter().map(|k| k.0).sum();
+        let mut at = 0.0;
+        for (w, col) in cols {
+            at += w / total;
+            if t < at {
+                return *col;
+            }
+        }
+        cols[cols.len() - 1].1
+    };
+    let disc = |cx: f32, cy: f32, r: f32| (x - cx).powi(2) + (y - cy).powi(2) < r * r;
+    // A five-point star pointing up.
+    let star = |cx: f32, cy: f32, r: f32| {
+        let (dx, dy) = (x - cx, y - cy);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d > r {
+            return false;
+        }
+        let sector = std::f32::consts::TAU / 5.0;
+        let mut a = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(sector);
+        if a > sector / 2.0 {
+            a = sector - a;
+        }
+        let ri = r * 0.382;
+        let (ex, ey) = (ri * (sector / 2.0).cos() - r, ri * (sector / 2.0).sin());
+        ex * (d * a.sin()) - ey * (d * a.cos() - r) >= 0.0
+    };
+    match country {
+        "PL" => stripes(v, &[(1.0, white), (1.0, c(220, 20, 60))]),
+        "DE" => stripes(v, &[(1.0, black), (1.0, c(221, 0, 0)), (1.0, c(255, 206, 0))]),
+        "FR" => stripes(u, &[(1.0, c(0, 85, 164)), (1.0, white), (1.0, c(239, 65, 53))]),
+        "IT" => stripes(u, &[(1.0, c(0, 146, 70)), (1.0, white), (1.0, c(206, 43, 55))]),
+        "NL" => stripes(v, &[(1.0, c(174, 28, 40)), (1.0, white), (1.0, c(33, 70, 139))]),
+        "RU" => stripes(v, &[(1.0, white), (1.0, c(0, 57, 166)), (1.0, c(213, 43, 30))]),
+        "UA" => stripes(v, &[(1.0, c(0, 87, 183)), (1.0, c(255, 215, 0))]),
+        "HU" => stripes(v, &[(1.0, c(205, 42, 62)), (1.0, white), (1.0, c(67, 111, 77))]),
+        "RO" => stripes(u, &[(1.0, c(0, 43, 127)), (1.0, c(252, 209, 22)), (1.0, c(206, 17, 38))]),
+        "ID" => stripes(v, &[(1.0, c(206, 17, 38)), (1.0, white)]),
+        "ES" => stripes(v, &[(1.0, c(170, 21, 27)), (2.0, c(241, 191, 0)), (1.0, c(170, 21, 27))]),
+        "TH" => stripes(v, &[(1.0, c(165, 25, 49)), (1.0, white), (2.0, c(45, 42, 74)), (1.0, white), (1.0, c(165, 25, 49))]),
+        "SE" => {
+            if (0.40..0.60).contains(&v) || (0.40..0.57).contains(&u) { c(254, 204, 2) } else { c(0, 106, 167) }
+        }
+        "CZ" => {
+            if x < 0.75 * (1.0 - (2.0 * y - 1.0).abs()) { c(17, 69, 126) } else { stripes(v, &[(1.0, white), (1.0, c(215, 20, 26))]) }
+        }
+        "TR" => {
+            if star(0.97, 0.5, 0.12) || (disc(0.6, 0.5, 0.25) && !disc(0.68, 0.5, 0.2)) { white } else { c(227, 10, 23) }
+        }
+        "VN" => if star(0.75, 0.52, 0.3) { c(255, 255, 0) } else { c(218, 37, 29) },
+        "CN" => if star(0.3, 0.3, 0.2) { c(255, 222, 0) } else { c(222, 41, 16) },
+        "TW" => {
+            if x < 0.75 && y < 0.5 { if disc(0.375, 0.25, 0.13) { white } else { c(0, 0, 149) } } else { c(254, 0, 0) }
+        }
+        "JP" => if disc(0.75, 0.5, 0.3) { c(188, 0, 45) } else { white },
+        "KR" => {
+            if disc(0.75, 0.5, 0.25) { if y < 0.5 { c(205, 46, 58) } else { c(0, 71, 160) } } else { white }
+        }
+        "BD" => if disc(0.68, 0.5, 0.3) { c(244, 42, 65) } else { c(0, 106, 78) },
+        "BR" => {
+            if disc(0.75, 0.5, 0.2) { c(0, 39, 118) } else if (x - 0.75).abs() / 0.65 + (y - 0.5).abs() / 0.43 < 1.0 { c(254, 223, 0) } else { c(0, 155, 58) }
+        }
+        "GB" => {
+            let (d1, d2) = (0.832 * (v - u).abs(), 0.832 * (u + v - 1.0).abs());
+            let (cx, cy) = ((u - 0.5).abs() * 1.5, (v - 0.5).abs());
+            if cx < 0.09 || cy < 0.09 {
+                c(200, 16, 46)
+            } else if cx < 0.16 || cy < 0.16 {
+                white
+            } else if d1.min(d2) < 0.045 {
+                c(200, 16, 46)
+            } else if d1.min(d2) < 0.1 {
+                white
+            } else {
+                c(1, 33, 105)
+            }
+        }
+        _ => c(128, 128, 128),
+    }
+}
+
 /// Segoe Fluent Icons code points used in the menus (one icon set, the one Windows 11 uses).
 pub mod glyph {
+    /// Menu rows with one of these icons are drawn red: removing, or putting back.
+    pub const DANGER: [char; 2] = ['\u{E74D}', '\u{E7A7}'];
     /// Not a font glyph: stands for the drawn earbuds icon (crate::gui::earbuds_icon).
     pub const EARBUDS: char = '\u{F0000}';
     pub const DASHBOARD: char = '\u{F246}';
@@ -393,6 +503,7 @@ pub mod glyph {
     pub const PICTURE: char = '\u{E91B}';
     pub const SHRINK: char = '\u{E73F}';
     pub const CHIP: char = '\u{E950}';
+    pub const SHIELD: char = '\u{EA18}';
     pub const TRAY: char = '\u{E90E}';
     pub const NO_BATTERY: char = '\u{E996}';
     pub const USB: char = '\u{E88E}';
@@ -430,6 +541,9 @@ pub fn icon_font_face() -> &'static str {
 /// A glyph as a 32-bit premultiplied bitmap of `size` px for a menu item (white on dark menus,
 /// black on light ones). The caller deletes it after the menu closed.
 pub fn glyph_bitmap(g: char, size: i32, dark: bool) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    if flag_index(Some(g)).is_some() {
+        return None;
+    }
     let g = if g == glyph::DASHBOARD && !has_fluent_icons() { glyph::DASHBOARD_MDL2 } else { g };
     unsafe {
         let dc = CreateCompatibleDC(None);
@@ -446,7 +560,10 @@ pub fn glyph_bitmap(g: char, size: i32, dark: bool) -> Option<windows::Win32::Gr
             ..Default::default()
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
         let f = font(size, 400, icon_font_face());
         let old_b = SelectObject(dc, HGDIOBJ(bmp.0));
         let old_f = SelectObject(dc, HGDIOBJ(f.0));
@@ -482,6 +599,11 @@ pub fn glyph_bitmap(g: char, size: i32, dark: bool) -> Option<windows::Win32::Gr
     }
 }
 
+mod menu_reading;
+#[cfg(test)]
+mod menu_tests;
+pub(crate) use menu_reading::MenuReading;
+
 /// Icons of one popup menu and its submenus: set while building, deleted on drop (after
 /// TrackPopupMenu returned).
 pub struct MenuIcons {
@@ -490,6 +612,8 @@ pub struct MenuIcons {
     bitmaps: Vec<windows::Win32::Graphics::Gdi::HBITMAP>,
     /// (menu, item, by position, glyph): the icons again, for ModernMenu.
     glyphs: Vec<(usize, u32, bool, char)>,
+    // Popup IDs and disabled headers are not unique. Use their position within each HMENU.
+    readings: std::collections::BTreeMap<(usize, u32), MenuReading>,
 }
 
 impl MenuIcons {
@@ -498,12 +622,40 @@ impl MenuIcons {
         use windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
-        MenuIcons { size, dark, bitmaps: Vec::new(), glyphs: Vec::new() }
+        MenuIcons { size, dark, bitmaps: Vec::new(), glyphs: Vec::new(), readings: Default::default() }
+    }
+
+    pub(crate) fn reading(&mut self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, pos: u32, reading: MenuReading) {
+        self.readings.insert((menu.0 as usize, pos), reading);
+    }
+
+    /// Call after deleting a row: what was recorded by position moves up with the rows below it.
+    pub fn row_deleted(&mut self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, pos: u32) {
+        let m = menu.0 as usize;
+        self.glyphs.retain(|(mm, item, by_pos, _)| !(*mm == m && *by_pos && *item == pos));
+        for (_, item, ..) in self.glyphs.iter_mut().filter(|(mm, item, by_pos, _)| *mm == m && *by_pos && *item > pos) {
+            *item -= 1;
+        }
+        self.readings.remove(&(m, pos));
+        let below: Vec<u32> = self.readings.range((m, pos)..=(m, u32::MAX)).map(|(&(_, p), _)| p).collect();
+        for p in below {
+            if let Some(reading) = self.readings.remove(&(m, p)) {
+                self.readings.insert((m, p - 1), reading);
+            }
+        }
+    }
+
+    /// Records icons for menu rows that will be drawn by ModernMenu.
+    pub fn owner_drawn() -> Self {
+        Self { size: 0, dark: false, bitmaps: Vec::new(), glyphs: Vec::new(), readings: Default::default() }
     }
 
     /// Gives menu item `item` (a command id, or a position when `by_pos`) the icon `g`.
     pub fn set(&mut self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, item: u32, by_pos: bool, g: char) {
         self.glyphs.push((menu.0 as usize, item, by_pos, g));
+        if self.size == 0 {
+            return;
+        }
         use windows::Win32::UI::WindowsAndMessaging::{MENUITEMINFOW, MIIM_BITMAP, SetMenuItemInfoW};
         let Some(bmp) = glyph_bitmap(g, self.size, self.dark) else { return };
         let mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bmp, ..Default::default() };
@@ -514,7 +666,7 @@ impl MenuIcons {
     }
 
     /// The icon given to the item at `pos` (command id `id`) of `menu`.
-    fn glyph_of(&self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, pos: u32, id: u32) -> Option<char> {
+    pub fn glyph_of(&self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, pos: u32, id: u32) -> Option<char> {
         let m = menu.0 as usize;
         self.glyphs.iter().rev().find(|(mm, item, by_pos, _)| *mm == m && if *by_pos { *item == pos } else { *item == id && id != 0 }).map(|g| g.3)
     }
@@ -539,12 +691,13 @@ impl Drop for MenuIcons {
     }
 }
 
-// ---- Windows 11 style menus --------------------------------------------------------------------
+// ---- Dashboard-themed popup menus -------------------------------------------------------------
 
 /// What an owner-drawn menu item shows.
 struct MenuItemData {
     menu: usize,
     text: String,
+    reading: Option<MenuReading>,
     glyph: Option<char>,
     popup: bool,
     separator: bool,
@@ -559,11 +712,8 @@ struct MenuStyle {
     font: HFONT,
     icons: HFONT,
     chevron: HFONT,
-    bg: COLORREF,
-    hover: COLORREF,
-    text: COLORREF,
-    disabled: COLORREF,
-    line: COLORREF,
+    theme: crate::gui::Theme,
+    dropdown_width: Option<i32>,
 }
 
 thread_local! {
@@ -571,7 +721,7 @@ thread_local! {
     static NEXT_MENU_ITEM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A popup menu (and its submenus) drawn like Windows 11's own context menus: taller rows,
+/// A popup menu (and its submenus) drawn with the dashboard palette: taller rows,
 /// Fluent icons, a rounded highlight, check marks in the icon column and a chevron for
 /// submenus. Built over a normal menu, so keyboard use and submenus stay Windows' own. Keep it
 /// until TrackPopupMenu returned; it frees its fonts and brush on drop.
@@ -581,21 +731,41 @@ pub struct ModernMenu {
     brush: windows::Win32::Graphics::Gdi::HBRUSH,
 }
 
+#[derive(Default)]
+pub struct MenuRefresh {
+    pub changed: Vec<windows::Win32::UI::WindowsAndMessaging::HMENU>,
+    pub deferred: bool,
+}
+
 impl ModernMenu {
-    pub fn apply(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icons: &MenuIcons, owner: HWND, dark: bool) -> Self {
+    pub fn apply(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icons: &MenuIcons, owner: HWND, theme: crate::gui::Theme) -> Self {
+        set_menu_theme(owner, theme.dark);
+        Self::apply_style(menu, Some(icons), owner, theme, None, Self::scale(owner))
+    }
+
+    fn scale(owner: HWND) -> f32 {
+        unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(owner) }.max(96) as f32 / 96.0
+    }
+
+    pub(crate) fn apply_dropdown(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, owner: HWND, theme: crate::gui::Theme, width: i32) -> Self {
+        Self::apply_style(menu, None, owner, theme, Some(width), Self::scale(owner))
+    }
+
+    fn apply_style(
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        icons: Option<&MenuIcons>,
+        owner: HWND,
+        theme: crate::gui::Theme,
+        dropdown_width: Option<i32>,
+        s: f32,
+    ) -> Self {
         use windows::Win32::Graphics::Gdi::{CLEARTYPE_QUALITY, CreateSolidBrush};
-        use windows::Win32::UI::HiDpi::GetDpiForWindow;
         use windows::Win32::UI::WindowsAndMessaging::{MENUINFO, MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, SetMenuInfo};
-        let s = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
         let px = |v: f32| (v * s).round() as i32;
         let face = crate::gui::text_face(false);
+        let size = if dropdown_width.is_some() { 12.0 } else { 13.0 };
         let text_font = unsafe {
-            CreateFontW(-px(12.0), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, &HSTRING::from(face))
-        };
-        let (bg, hover, text, disabled, line) = if dark {
-            (rgb(44, 44, 44), rgb(61, 61, 61), rgb(255, 255, 255), rgb(120, 120, 120), rgb(64, 64, 64))
-        } else {
-            (rgb(249, 249, 249), rgb(234, 234, 234), rgb(26, 26, 26), rgb(160, 160, 160), rgb(226, 226, 226))
+            CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, &HSTRING::from(face))
         };
         let style = MenuStyle {
             owner,
@@ -604,18 +774,15 @@ impl ModernMenu {
             font: text_font,
             icons: font(px(14.0), 400, icon_font_face()),
             chevron: font(px(8.0), 400, icon_font_face()),
-            bg,
-            hover,
-            text,
-            disabled,
-            line,
+            theme,
+            dropdown_width,
         };
         MENU_STYLE.with(|m| {
             if let Some(old) = m.borrow_mut().replace(style) {
                 free_style(old);
             }
         });
-        let brush = unsafe { CreateSolidBrush(bg) };
+        let brush = unsafe { CreateSolidBrush(theme.bg) };
         let mi = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS, hbrBack: brush, ..Default::default() };
         unsafe {
             let _ = SetMenuInfo(menu, &mi);
@@ -633,37 +800,231 @@ impl ModernMenu {
         ModernMenu { hook, brush }
     }
 
-    fn convert(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icons: &MenuIcons) {
+    /// Keeps the visible menu handles and updates their rows from a fresh menu tree.
+    pub fn refresh(
+        &self,
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        fresh: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        icons: &MenuIcons,
+        ancestors: &[windows::Win32::UI::WindowsAndMessaging::HMENU],
+    ) -> windows::core::Result<MenuRefresh> {
+        let mut result = MenuRefresh::default();
+        self.refresh_rows(menu, fresh, icons, ancestors, &mut result)?;
+        Ok(result)
+    }
+
+    fn refresh_rows(
+        &self,
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        fresh: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        icons: &MenuIcons,
+        ancestors: &[windows::Win32::UI::WindowsAndMessaging::HMENU],
+        result: &mut MenuRefresh,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Windows can dismiss an open child during layout changes to its parent.
+        let defer_layout = ancestors.contains(&menu);
+        unsafe {
+            let old_count = GetMenuItemCount(Some(menu)).max(0) as u32;
+            let new_count = GetMenuItemCount(Some(fresh)).max(0) as u32;
+            let mut prefix = 0;
+            let mut redraw = false;
+            while prefix < old_count.min(new_count) {
+                let mut old = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_DATA | MIIM_SUBMENU,
+                    ..Default::default()
+                };
+                GetMenuItemInfoW(menu, prefix, true, &mut old)?;
+                let mut buffer = [0u16; 512];
+                let mut new = Self::menu_row(fresh, prefix, &mut buffer)?;
+                let both_popups = !old.hSubMenu.0.is_null() && !new.hSubMenu.0.is_null();
+                if old.hSubMenu.0.is_null() != new.hSubMenu.0.is_null()
+                    || (old.fType.0 & MFT_SEPARATOR.0) != (new.fType.0 & MFT_SEPARATOR.0)
+                    || (!both_popups && old.wID != new.wID)
+                {
+                    break;
+                }
+                let raw = util::from_wide(&buffer[..(new.cch as usize).min(buffer.len())]);
+                let (text, reading) = Self::drawn_row(Some(icons), fresh, prefix, raw);
+                let glyph = icons.glyph_of(fresh, prefix, new.wID);
+                let (text_changed, glyph_changed) = MENU_STYLE.with(|style| {
+                    let mut style = style.borrow_mut();
+                    let Some(item) = style.as_mut().and_then(|s| s.items.get_mut(&old.dwItemData)) else {
+                        return (false, false);
+                    };
+                    // The value column takes part in the layout just as the label does.
+                    let text_changed = item.text != text || item.reading != reading;
+                    let glyph_changed = item.glyph != glyph;
+                    if !defer_layout {
+                        item.text = text;
+                        item.reading = reading;
+                    }
+                    item.glyph = glyph;
+                    item.radio = new.fType.0 & MFT_RADIOCHECK.0 != 0;
+                    (text_changed, glyph_changed)
+                });
+                new.fMask = MENU_ITEM_MASK(0);
+                new.fType |= MFT_OWNERDRAW;
+                if old.fType != new.fType {
+                    new.fMask |= MIIM_FTYPE;
+                }
+                new.fState.0 |= old.fState.0 & MFS_HILITE.0;
+                if old.fState != new.fState {
+                    new.fMask |= MIIM_STATE;
+                }
+                if text_changed {
+                    if defer_layout {
+                        result.deferred = true;
+                    } else {
+                        new.fMask |= MIIM_STRING;
+                    }
+                }
+                if new.fMask.0 != 0 {
+                    SetMenuItemInfoW(menu, prefix, true, &new)?;
+                    redraw = true;
+                }
+                redraw |= glyph_changed;
+                if both_popups {
+                    self.refresh_rows(old.hSubMenu, new.hSubMenu, icons, ancestors, result)?;
+                }
+                prefix += 1;
+            }
+
+            if defer_layout {
+                result.deferred |= prefix != old_count || prefix != new_count;
+                if redraw {
+                    result.changed.push(menu);
+                }
+                return Ok(());
+            }
+            // In-place layout recalculation keeps the existing window and its ancestor menus.
+            // Replace only the suffix so the active row and preceding submenus keep their handles.
+            for index in (prefix..old_count).rev() {
+                Self::forget_row(menu, index);
+                DeleteMenu(menu, index, MF_BYPOSITION)?;
+                redraw = true;
+            }
+            for index in (prefix..new_count).rev() {
+                let mut buffer = [0u16; 512];
+                let mut row = Self::menu_row(fresh, index, &mut buffer)?;
+                let child = row.hSubMenu;
+                if !child.0.is_null() {
+                    let mi = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS, hbrBack: self.brush, ..Default::default() };
+                    SetMenuInfo(child, &mi)?;
+                    Self::convert(child, Some(icons));
+                }
+                let raw = util::from_wide(&buffer[..(row.cch as usize).min(buffer.len())]);
+                let (text, reading) = Self::drawn_row(Some(icons), fresh, index, raw);
+                let glyph = icons.glyph_of(fresh, index, row.wID);
+                row.dwItemData = Self::register_row(menu, &row, text, reading, glyph);
+                row.fType |= MFT_OWNERDRAW;
+                row.fMask |= MIIM_DATA;
+                InsertMenuItemW(menu, prefix, true, &row)?;
+                // RemoveMenu transfers submenu ownership without destroying the submenu.
+                if let Err(error) = RemoveMenu(fresh, index, MF_BYPOSITION) {
+                    let _ = RemoveMenu(menu, prefix, MF_BYPOSITION);
+                    return Err(error);
+                }
+                redraw = true;
+            }
+            if redraw {
+                result.changed.push(menu);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn menu_row(
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        pos: u32,
+        buffer: &mut [u16],
+    ) -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut row = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
+            dwTypeData: windows::core::PWSTR(buffer.as_mut_ptr()),
+            cch: buffer.len() as u32 - 1,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(menu, pos, true, &mut row)?; }
+        Ok(row)
+    }
+
+    fn forget_row(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, pos: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut row = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA | MIIM_SUBMENU,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(menu, pos, true, &mut row) }.is_ok() {
+            MENU_STYLE.with(|style| {
+                if let Some(s) = style.borrow_mut().as_mut() {
+                    s.items.remove(&row.dwItemData);
+                }
+            });
+            if !row.hSubMenu.0.is_null() {
+                for index in 0..unsafe { GetMenuItemCount(Some(row.hSubMenu)) }.max(0) as u32 {
+                    Self::forget_row(row.hSubMenu, index);
+                }
+            }
+        }
+    }
+
+    /// What a row draws: its own text, or the device's name with its reading in a column beside
+    /// it. The text in the native menu stays whole, for choosing a row by its first letter.
+    fn drawn_row(
+        icons: Option<&MenuIcons>,
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        pos: u32,
+        raw: String,
+    ) -> (String, Option<MenuReading>) {
+        let reading = icons.and_then(|i| i.readings.get(&(menu.0 as usize, pos))).cloned();
+        (reading.as_ref().map_or(raw, |r| r.name.clone()), reading)
+    }
+
+    fn register_row(
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        row: &windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW,
+        text: String,
+        reading: Option<MenuReading>,
+        glyph: Option<char>,
+    ) -> usize {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let id = NEXT_MENU_ITEM.with(|next| {
+            let id = next.get().checked_add(1).expect("menu item IDs exhausted");
+            next.set(id);
+            id
+        });
+        let data = MenuItemData {
+            menu: menu.0 as usize,
+            text,
+            reading,
+            glyph,
+            popup: !row.hSubMenu.0.is_null(),
+            separator: row.fType.0 & MFT_SEPARATOR.0 != 0,
+            radio: row.fType.0 & MFT_RADIOCHECK.0 != 0,
+        };
+        MENU_STYLE.with(|style| {
+            if let Some(style) = style.borrow_mut().as_mut() {
+                style.items.insert(id, data);
+            }
+        });
+        id
+    }
+
+    fn convert(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icons: Option<&MenuIcons>) {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let n = unsafe { GetMenuItemCount(Some(menu)) };
         for pos in 0..n.max(0) as u32 {
             let mut buf = [0u16; 512];
-            let mut mii = MENUITEMINFOW {
-                cbSize: size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING,
-                dwTypeData: windows::core::PWSTR(buf.as_mut_ptr()),
-                cch: buf.len() as u32 - 1,
-                ..Default::default()
-            };
-            if unsafe { GetMenuItemInfoW(menu, pos, true, &mut mii) }.is_err() {
-                continue;
-            }
-            let separator = mii.fType.0 & MFT_SEPARATOR.0 != 0;
-            let popup = !mii.hSubMenu.0.is_null();
-            let text = util::from_wide(&buf[..(mii.cch as usize).min(buf.len())]);
-            let glyph = icons.glyph_of(menu, pos, mii.wID);
-            let id = NEXT_MENU_ITEM.with(|next| {
-                let id = next.get().checked_add(1).expect("menu item IDs exhausted");
-                next.set(id);
-                id
-            });
-            let radio = mii.fType.0 & MFT_RADIOCHECK.0 != 0;
-            let data = MenuItemData { menu: menu.0 as usize, text, glyph, popup, separator, radio };
-            MENU_STYLE.with(|m| {
-                if let Some(style) = m.borrow_mut().as_mut() {
-                    style.items.insert(id, data);
-                }
-            });
+            let Ok(mii) = Self::menu_row(menu, pos, &mut buf) else { continue };
+            let raw = util::from_wide(&buf[..(mii.cch as usize).min(buf.len())]);
+            let (text, reading) = Self::drawn_row(icons, menu, pos, raw);
+            let glyph = icons.and_then(|icons| icons.glyph_of(menu, pos, mii.wID));
+            let id = Self::register_row(menu, &mii, text, reading, glyph);
             let set = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP,
@@ -675,7 +1036,7 @@ impl ModernMenu {
             unsafe {
                 let _ = SetMenuItemInfoW(menu, pos, true, &set);
             }
-            if popup {
+            if !mii.hSubMenu.0.is_null() {
                 Self::convert(mii.hSubMenu, icons);
             }
         }
@@ -737,11 +1098,45 @@ pub fn owns_modern_menu(owner: HWND) -> bool {
     MENU_STYLE.with(|m| m.borrow().as_ref().is_some_and(|style| style.owner == owner))
 }
 
+/// Handles synchronous, same-thread owner-draw notifications delivered by Win32.
+///
+/// # Safety
+/// After the context checks, Win32 must supply an initialized structure for the callback.
+pub unsafe fn handle_modern_menu_message(owner: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::{ISMEX_NOSEND, InSendMessageEx, WM_DRAWITEM, WM_MEASUREITEM};
+    if wp.0 != 0 || lp.0 == 0 || !owns_modern_menu(owner) || unsafe { InSendMessageEx(None) } != ISMEX_NOSEND {
+        return false;
+    }
+    match msg {
+        WM_MEASUREITEM => {
+            let ptr = lp.0 as *mut MEASUREITEMSTRUCT;
+            if !ptr.is_aligned() {
+                return false;
+            }
+            let data = unsafe { &mut *ptr };
+            if data.CtlType != ODT_MENU {
+                return false;
+            }
+            let Some((width, height)) = measure_menu_item(owner, data.itemData) else { return false };
+            data.itemWidth = width;
+            data.itemHeight = height;
+            true
+        }
+        WM_DRAWITEM => {
+            let ptr = lp.0 as *const DRAWITEMSTRUCT;
+            ptr.is_aligned() && draw_menu_item(owner, unsafe { &*ptr }, 1.0)
+        }
+        _ => false,
+    }
+}
+
 fn menu_item_size(
     items: &std::collections::BTreeMap<usize, MenuItemData>,
     id: usize,
     scale: f32,
-    text_width: impl FnOnce(&str) -> (i32, i32),
+    dropdown_width: Option<i32>,
+    mut text_width: impl FnMut(&str) -> (i32, i32),
 ) -> Option<(u32, u32)> {
     let item = items.get(&id)?;
     let px = |v: f32| (v * scale).round() as i32;
@@ -750,24 +1145,115 @@ fn menu_item_size(
     }
     let (width, check) = text_width(&item.text);
     // Windows adds the check-mark column itself.
-    Some(((px(34.0) + width + px(30.0) - check).max(px(120.0)) as u32, px(24.0) as u32))
+    let width = if let Some(anchor_width) = dropdown_width {
+        (width + px(38.0)).max(anchor_width) - check
+    } else {
+        let content = if let Some(reading) = &item.reading {
+            let column = reading.width(scale, text_width(&reading.value).0);
+            width.min(px(220.0)) + px(16.0) + column
+        } else {
+            width
+        };
+        (px(34.0) + content + px(30.0) - check).max(px(120.0))
+    };
+    let height = if dropdown_width.is_some() { 24.0 } else { 32.0 };
+    Some((width.max(1) as u32, px(height) as u32))
 }
 
 #[cfg(test)]
 #[test]
 fn menu_measurement_requires_a_registered_item() {
-    let item = MenuItemData { menu: 1, text: "Settings".into(), glyph: None, popup: false, separator: false, radio: false };
-    let separator = MenuItemData { menu: 1, text: String::new(), glyph: None, popup: false, separator: true, radio: false };
+    let item = MenuItemData { menu: 1, reading: None, text: "Settings".into(), glyph: None, popup: false, separator: false, radio: false };
+    let separator = MenuItemData { menu: 1, reading: None, text: String::new(), glyph: None, popup: false, separator: true, radio: false };
     let items = std::collections::BTreeMap::from([(10, item), (20, separator)]);
-    assert_eq!(menu_item_size(&items, 30, 1.0, |_| panic!("unknown item")), None);
-    assert_eq!(menu_item_size(&items, 20, 1.5, |_| panic!("separator has no text")), Some((24, 11)));
+    assert_eq!(menu_item_size(&items, 30, 1.0, None, |_| panic!("unknown item")), None);
+    assert_eq!(menu_item_size(&items, 20, 1.5, None, |_| panic!("separator has no text")), Some((24, 11)));
     assert_eq!(
-        menu_item_size(&items, 10, 1.0, |text| {
+        menu_item_size(&items, 10, 1.0, None, |text| {
             assert_eq!(text, "Settings");
             (80, 16)
         }),
-        Some((128, 24)),
+        Some((128, 32)),
     );
+    assert_eq!(menu_item_size(&items, 10, 1.0, Some(104), |_| (42, 16)), Some((88, 24)));
+    assert_eq!(menu_item_size(&items, 10, 1.0, Some(104), |_| (90, 16)), Some((112, 24)));
+}
+
+#[cfg(test)]
+#[test]
+fn dropdown_uses_panel_colors_and_draws_the_selected_dot_on_the_right() {
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_CHECKED, ODT_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, GetMenuItemInfoW, MENUITEMINFOW, MF_STRING, MIIM_DATA};
+
+    for theme in [crate::gui::Theme::dark(), crate::gui::Theme::light()] {
+        let owner = HWND::default();
+        let menu = unsafe { CreatePopupMenu() }.unwrap();
+        unsafe { AppendMenuW(menu, MF_STRING, 1, &HSTRING::from("2 min")) }.unwrap();
+        let dropdown = ModernMenu::apply_dropdown(menu, owner, theme, 104);
+        let mut item = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_DATA, ..Default::default() };
+        unsafe { GetMenuItemInfoW(menu, 1, false, &mut item) }.unwrap();
+        let mut plain = crate::gui::Buffer::new(104, 24).unwrap();
+        let mut selected = crate::gui::Buffer::new(104, 24).unwrap();
+        let mut draw = DRAWITEMSTRUCT {
+            CtlType: ODT_MENU,
+            hwndItem: HWND(menu.0),
+            hDC: plain.dc,
+            rcItem: crate::gui::rect(0, 0, 104, 24),
+            itemData: item.dwItemData,
+            ..Default::default()
+        };
+        assert!(draw_menu_item(owner, &draw, 1.0));
+        draw.hDC = selected.dc;
+        draw.itemState = ODS_CHECKED;
+        assert!(draw_menu_item(owner, &draw, 1.0));
+        unsafe { let _ = windows::Win32::Graphics::Gdi::GdiFlush(); }
+        let (r, g, b) = split(theme.bg);
+        assert_eq!(plain.px()[0] & 0xFFFFFF, u32::from_be_bytes([0, r, g, b]));
+        let changed: Vec<_> = plain.px().iter().zip(selected.px()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i % 104).collect();
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|x| (79..95).contains(x)));
+        unsafe { DestroyMenu(menu) }.unwrap();
+        drop(dropdown);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_menu_keeps_open_children_and_defers_their_parents_layout() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        let child = CreatePopupMenu().unwrap();
+        AppendMenuW(child, MF_STRING, 1, w!("Detailed")).unwrap();
+        AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("On hover")).unwrap();
+
+        let fresh = CreatePopupMenu().unwrap();
+        let fresh_child = CreatePopupMenu().unwrap();
+        let close = CreatePopupMenu().unwrap();
+        AppendMenuW(fresh_child, MF_STRING | MF_CHECKED, 1, w!("Detailed")).unwrap();
+        AppendMenuW(fresh, MF_POPUP | MF_CHECKED, fresh_child.0 as usize, w!("On hover")).unwrap();
+        AppendMenuW(close, MF_STRING, 2, w!("When the mouse leaves")).unwrap();
+        AppendMenuW(fresh, MF_POPUP, close.0 as usize, w!("Close the card")).unwrap();
+
+        let icons = MenuIcons::owner_drawn();
+        let modern = ModernMenu::apply(menu, &icons, HWND::default(), crate::gui::Theme::onyx());
+        let result = modern.refresh(menu, fresh, &icons, &[menu]).unwrap();
+        assert!(result.deferred);
+        assert_eq!(GetSubMenu(menu, 0), child);
+        assert_eq!(GetMenuItemCount(Some(menu)), 1);
+        assert_eq!(GetMenuState(child, 1, MF_BYCOMMAND) & MF_CHECKED.0, MF_CHECKED.0);
+
+        let result = modern.refresh(menu, fresh, &icons, &[]).unwrap();
+        assert!(!result.deferred);
+        DestroyMenu(fresh).unwrap();
+        assert_eq!(GetSubMenu(menu, 0), child);
+        assert_eq!(GetMenuItemCount(Some(menu)), 2);
+        assert_eq!(GetSubMenu(menu, 1), close);
+        assert_eq!(GetMenuItemID(close, 0), 2);
+        drop(modern);
+        DestroyMenu(menu).unwrap();
+    }
 }
 
 /// Measures an item registered on the active owner-drawn menu.
@@ -781,7 +1267,7 @@ pub fn measure_menu_item(owner: HWND, id: usize) -> Option<(u32, u32)> {
     MENU_STYLE.with(|m| {
         let m = m.borrow();
         let style = m.as_ref().filter(|style| style.owner == owner)?;
-        menu_item_size(&style.items, id, style.s, |text| unsafe {
+        menu_item_size(&style.items, id, style.s, style.dropdown_width, |text| unsafe {
             let dc = CreateCompatibleDC(None);
             let old = SelectObject(dc, HGDIOBJ(style.font.0));
             let width = text_width(dc, text);
@@ -794,7 +1280,7 @@ pub fn measure_menu_item(owner: HWND, id: usize) -> Option<(u32, u32)> {
 }
 
 /// Draws an item registered on the active owner-drawn menu.
-pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) -> bool {
+pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, check_opacity: f32) -> bool {
     use windows::Win32::Graphics::Gdi::{BitBlt, ExcludeClipRect, SRCCOPY};
     use windows::Win32::UI::Controls::{ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED, ODT_MENU};
     if dis.CtlType != ODT_MENU || dis.hDC.is_invalid() {
@@ -815,81 +1301,71 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
         let checked = dis.itemState.0 & ODS_CHECKED.0 != 0;
         let Some(mut buffer) = crate::gui::Buffer::new(w, h) else { return false };
         let dc = buffer.dc;
-        let pix = buffer.px();
+        let t = st.theme;
+        let dropdown = st.dropdown_width.is_some();
+        buffer.clear(t.bg);
+        if item.separator {
+            let inset = px(if dropdown { 1.0 } else { 12.0 });
+            buffer.fill(inset, h / 2, w - inset * 2, 1, t.stroke);
+        } else if selected {
+            let (x, y) = (px(4.0), px(1.0));
+            let radius = if dropdown { 4.0 } else { 6.0 };
+            buffer.rrect(x as f32, y as f32, (w - 2 * x) as f32, (h - 2 * y) as f32, radius * st.s, t.button_hover, 1.0);
+        }
         unsafe {
-            let bgr = |c: COLORREF| {
-                let (r, g, b) = split(c);
-                (r as u32) << 16 | (g as u32) << 8 | b as u32
-            };
-            pix.fill(bgr(st.bg));
-            if item.separator {
-                let y = h / 2;
-                let c = bgr(st.line);
-                for x in px(1.0)..w - px(1.0) {
-                    pix[(y * w + x) as usize] = c;
-                }
-            } else if selected {
-                // Rounded highlight, 4 px in from the sides and 1 px from the rows around it.
-                let (x0, y0, x1, y1) = (px(4.0) as f32, px(1.0) as f32, (w - px(4.0)) as f32, (h - px(1.0)) as f32);
-                let r = 4.0 * st.s;
-                let (br, bg_, bb) = split(st.bg);
-                let (hr, hg, hb) = split(st.hover);
-                for y in 0..h {
-                    for x in 0..w {
-                        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                        let qx = (x0 + r - fx).max(fx - (x1 - r)).max(0.0);
-                        let qy = (y0 + r - fy).max(fy - (y1 - r)).max(0.0);
-                        let outside = (qx * qx + qy * qy).sqrt() - r;
-                        let inside = (x0 - fx).max(fx - x1).max(y0 - fy).max(fy - y1);
-                        let d = if qx > 0.0 && qy > 0.0 { outside } else { inside };
-                        let a = (0.5 - d).clamp(0.0, 1.0);
-                        if a > 0.0 {
-                            let mixc = |b: u8, f: u8| (b as f32 + (f as f32 - b as f32) * a).round() as u32;
-                            pix[(y * w + x) as usize] = mixc(br, hr) << 16 | mixc(bg_, hg) << 8 | mixc(bb, hb);
-                        }
-                    }
-                }
-            }
             if !item.separator {
                 SetBkMode(dc, TRANSPARENT);
-                let fg = if disabled { st.disabled } else { st.text };
-                SetTextColor(dc, fg);
-                // Icon column: a radio dot or check mark for selected settings.
-                let mark = if checked { Some(if item.radio { '•' } else { glyph::CHECK }) } else { item.glyph };
-                if mark == Some(glyph::EARBUDS) {
-                    // Drawn, not a font glyph: blended in the text colour.
-                    let n = px(16.0);
-                    let (x0, y0) = (px(9.0), (h - n) / 2);
-                    let (fr, fg_, fb) = split(fg);
-                    for (i, a) in crate::gui::earbuds_icon(n, true, true).into_iter().enumerate() {
-                        let (x, y) = (x0 + i as i32 % n, y0 + i as i32 / n);
-                        if a == 0 || x < 0 || x >= w || y < 0 || y >= h {
-                            continue;
+                // What takes something away or puts it back where it came from is red.
+                let danger = !disabled && item.glyph.is_some_and(|g| glyph::DANGER.contains(&g));
+                let fg = if disabled { t.faint } else if danger { crate::gui::colour(0xE5484D) } else { t.text };
+                let radio = item.radio || dropdown;
+                let mark = if checked { Some(if radio { '•' } else { glyph::CHECK }) } else { item.glyph };
+                let n = px(16.0);
+                if checked && radio && !dropdown {
+                    buffer.circle(px(17.0) as f32, h as f32 / 2.0, 3.0 * st.s, if disabled { fg } else { t.accent }, 1.0);
+                } else if let Some(i) = flag_index(mark) {
+                    let (fw, fh) = (px(16.0), px(11.0));
+                    let (x0, y0) = (px(9.0), (h - fh) / 2);
+                    let pix = buffer.px();
+                    for fy in 0..fh {
+                        for fx in 0..fw {
+                            let (x, y) = (x0 + fx, y0 + fy);
+                            if x >= 0 && x < w && y >= 0 && y < h {
+                                pix[(y * w + x) as usize] = flag_rgb(FLAGS[i].1, (fx as f32 + 0.5) / fw as f32, (fy as f32 + 0.5) / fh as f32);
+                            }
                         }
-                        let d = &mut pix[(y * w + x) as usize];
-                        let mixc = |sh: u32, f: u8| {
-                            let b = ((*d >> sh) & 0xFF) as f32;
-                            (b + (f as f32 - b) * a as f32 / 255.0).round() as u32
-                        };
-                        *d = mixc(16, fr) << 16 | mixc(8, fg_) << 8 | mixc(0, fb);
                     }
+                } else if mark == Some(glyph::EARBUDS) {
+                    buffer.mask(px(9.0), (h - n) / 2, n, &crate::gui::earbuds_icon(n, true, true), fg);
                 } else if let Some(g) = mark {
                     let g = if g == glyph::DASHBOARD && !has_fluent_icons() { glyph::DASHBOARD_MDL2 } else { g };
-                    let font = if checked && item.radio { st.font } else { st.icons };
-                    let old = SelectObject(dc, HGDIOBJ(font.0));
-                    let mut r = RECT { left: px(9.0), top: 0, right: px(9.0) + px(16.0), bottom: h };
-                    draw_text(dc, &g.to_string(), &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    SelectObject(dc, old);
+                    let color = if checked && !disabled && !dropdown { t.accent } else { fg };
+                    let color = if checked && !radio && check_opacity < 1.0 {
+                        crate::gui::mix(if selected { t.button_hover } else { t.bg }, color, check_opacity)
+                    } else {
+                        color
+                    };
+                    let font = if checked && radio { st.font } else { st.icons };
+                    let left = if dropdown { w - px(25.0) } else { px(9.0) };
+                    let r = RECT { left, top: 0, right: left + px(16.0), bottom: h };
+                    buffer.text(&g.to_string(), font, color, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
-                let old = SelectObject(dc, HGDIOBJ(st.font.0));
-                let mut r = RECT { left: px(34.0), top: 0, right: w - px(22.0), bottom: h };
-                draw_text(dc, &item.text, &mut r, DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
-                SelectObject(dc, old);
+                let right = if let Some(reading) = &item.reading {
+                    // TrackPopupMenu can give us one pixel less than SM_CXMENUCHECK predicts.
+                    // Let the label use 2 px of the measured 16 px gap before adding an ellipsis.
+                    reading.draw(&mut buffer, st, w - px(30.0), disabled) - px(14.0)
+                } else {
+                    w - px(22.0)
+                };
+                let left = if dropdown { px(10.0) } else { px(34.0) };
+                if right > left {
+                    let r = RECT { left, top: 0, right, bottom: h };
+                    buffer.text(&item.text, st.font, fg, r, DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
+                }
                 if item.popup {
-                    let old = SelectObject(dc, HGDIOBJ(st.chevron.0));
-                    let mut r = RECT { left: w - px(22.0), top: 0, right: w - px(9.0), bottom: h };
-                    draw_text(dc, &glyph::RIGHT.to_string(), &mut r, windows::Win32::Graphics::Gdi::DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                    SelectObject(dc, old);
+                    let color = if disabled || dropdown || !t.dark { fg } else { t.dim };
+                    let r = RECT { left: w - px(22.0), top: 0, right: w - px(9.0), bottom: h };
+                    buffer.text(&glyph::RIGHT.to_string(), st.chevron, color, r, windows::Win32::Graphics::Gdi::DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
             }
             let _ = windows::Win32::Graphics::Gdi::GdiFlush();
@@ -899,4 +1375,19 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
         }
         true
     })
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    #[test]
+    fn every_built_in_language_has_a_flag_with_more_than_one_colour() {
+        for (code, country) in FLAGS {
+            assert_eq!(flag_index(flag_glyph(code)).map(|i| FLAGS[i].1), Some(country));
+            let colours: std::collections::HashSet<u32> = (0..11).flat_map(|y| (0..16).map(move |x| flag_rgb(country, (x as f32 + 0.5) / 16.0, (y as f32 + 0.5) / 11.0))).collect();
+            assert!(colours.len() >= 2, "{country}");
+        }
+        assert_eq!(flag_glyph("xx"), None);
+    }
 }

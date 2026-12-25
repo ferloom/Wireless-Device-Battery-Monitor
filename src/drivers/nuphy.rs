@@ -17,10 +17,12 @@ const VID: u16 = 0x19F5;
 const REQUEST: [u8; 9] = [0x00, 0x55, 0x05, 0x00, 0x21, 0x01, 0x20, 0x00, 0x00];
 
 /// (product, name, how it is connected); the cable first, so it wins over the dongle.
-const MODELS: [(u16, &str, &str); 3] = [
+const MODELS: [(u16, &str, &str); 4] = [
     (0xA011, "NuPhy WH80", "USB cable"),
     (0x8F01, "NuPhy WH80", "2.4 GHz receiver"),
     (0x2620, "NuPhy Kick75 IO", "2.4 GHz receiver"),
+    // Its cable, on the same read in battery-hub (MIT) and BrimDeck; not confirmed here.
+    (0x1036, "NuPhy Node100", "USB cable"),
 ];
 
 /// (level %, charging) from a battery reply.
@@ -35,6 +37,12 @@ fn battery(r: &[u8]) -> Option<(i32, bool)> {
 
 fn matching(c: &HidColl) -> bool {
     c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() == 65 && c.out_len() == 65 && c.feat_len() == 0
+}
+
+/// For the unknown-devices pass: NuPhy's own vendor ID and layout only.
+pub(crate) fn autodetect_read(c: &HidColl) -> Option<Option<(i32, bool)>> {
+    (c.vid == VID && matching(c)).then_some(())?;
+    HidDev::open(c)?.ask(&REQUEST, 400, battery).map(Some)
 }
 
 pub fn poll(ctx: &mut PollContext) {

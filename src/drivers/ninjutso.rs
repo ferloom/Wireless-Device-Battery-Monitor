@@ -188,7 +188,71 @@ fn poll_sprime(ctx: &mut PollContext) {
     }
 }
 
+/// Sora V2 8K receivers: report 5 names the active profile, report 4 (74 bytes) carries that
+/// profile's settings with the level in byte 16 and charging in byte 17. Two reads, from NinjaForce's
+/// client as implemented in wushuai0802/myfinder-device-battery (ninjutso_legacy.py). Not tried on
+/// hardware here.
+const SORA_8K: [u16; 2] = [0xAE8A, 0xAE8C];
+const SORA_8K_LEN: usize = 74;
+
+/// `(level, charging)` from a report-4 reply whose checksum (bytes 0..71, in bytes 72..74) holds.
+pub fn parse_8k(r: &[u8]) -> Option<(i32, bool)> {
+    if r.len() < SORA_8K_LEN || r[0] != 0x04 || r[16] > 100 || r[17] > 1 {
+        return None;
+    }
+    let sum: u16 = r[..71].iter().map(|&b| u16::from(b)).sum();
+    (sum == u16::from_le_bytes([r[72], r[73]])).then(|| (i32::from(r[16]), r[17] == 1))
+}
+
+fn query_8k(c: &HidColl) -> Option<(i32, bool)> {
+    let d = HidDev::open_feature_only(c)?;
+    if !d.set_feature_exact(&[5, 0x0D, 0, 0, 1, 0, 0, 0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) {
+        return None;
+    }
+    sleep_ms(15);
+    let profile = d.get_feature_exact(REPORT_ID, LEN).map(|r| r[9]).filter(|&p| p != 0)?;
+    let mut ask = [0u8; SORA_8K_LEN];
+    ask[..7].copy_from_slice(&[4, 0x26, 0, 0, 1, 0, profile]);
+    if !d.set_feature_exact(&ask) {
+        return None;
+    }
+    sleep_ms(90);
+    d.get_feature_exact(0x04, SORA_8K_LEN).and_then(|r| parse_8k(&r))
+}
+
+/// An AE8C receiver whose mouse never names its profile answers the 1K receiver's status query (tried by
+/// its owner: 15 % where NinjaForce showed 16 %).
+fn status_8k(c: &HidColl) -> Option<(i32, bool)> {
+    match query(c, false)? {
+        Reading::Level(percent, charging, _) => Some((percent, charging)),
+        Reading::Asleep => None,
+    }
+}
+
+fn poll_sora_8k(ctx: &mut PollContext) {
+    for pid in SORA_8K {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFA0 && c.usage() == 0x0001 && c.feat_len() as usize == SORA_8K_LEN);
+        let Some((percent, charging)) = colls.iter().find_map(|c| query_8k(c).or_else(|| status_8k(c))) else { continue };
+        let s = DeviceStatus {
+            key: "ninjutso:1915:ae8a".into(),
+            name: "Ninjutso Sora V2 8K".into(),
+            kind: DeviceKind::Mouse,
+            via: "2.4 GHz receiver".into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            percent,
+            charging,
+            ..Default::default()
+        };
+        ctx.add(s, VID, pid);
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_sora_8k(ctx);
     poll_sprime(ctx);
     for m in &FEATURE06 {
         poll_feature06(ctx, m);
@@ -225,6 +289,21 @@ pub fn poll(ctx: &mut PollContext) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_from_an_8k_receiver() {
+        let r = [5, 0x15, 0, 0, 1, 0, 0, 0, 0, 0x0F, 0, 0, 1];
+        assert_eq!(parse(&r, false), Some(Reading::Level(15, false, false)));
+    }
+
+    #[test]
+    fn sora_8k_reply_needs_its_checksum() {
+        let mut r = [0u8; 74];
+        (r[0], r[16], r[17]) = (4, 87, 1);
+        assert_eq!(super::parse_8k(&r), None);
+        r[72] = 4 + 87 + 1;
+        assert_eq!(super::parse_8k(&r), Some((87, true)));
+    }
+
     use super::*;
 
     fn reply(level: u8, charging: u8, full: u8, online: u8) -> [u8; LEN] {

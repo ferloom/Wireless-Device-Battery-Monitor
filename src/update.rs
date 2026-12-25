@@ -23,8 +23,19 @@ use windows::core::{HSTRING, PCWSTR};
 
 /// GitHub repository the updates come from (owner/name).
 pub const REPO: &str = "ferloom/Wireless-Device-Battery-Monitor";
-/// Prefix of the setup file in a release ("BatteryHub-Taskbar-Setup-v1.1.exe").
-const SETUP_PREFIX: &str = "BatteryHub-Taskbar-Setup-";
+/// Prefix of this processor's setup in a release ("BatteryHub-Taskbar-Setup-v3.0.exe"). The ARM64 one
+/// must not start like the x64 one: BatteryHub up to 2.9 takes the first file that does.
+const SETUP_PREFIX: &str = if cfg!(target_arch = "aarch64") { "BatteryHub-Setup-" } else { "BatteryHub-Taskbar-Setup-" };
+
+/// The version in the name of a setup for this processor ("BatteryHub-Taskbar-Setup-v3.0.exe",
+/// "-x64" may follow the version; "BatteryHub-Setup-v3.0-arm64.exe").
+fn setup_version(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(SETUP_PREFIX)?.strip_prefix('v')?.strip_suffix(".exe")?;
+    let version = if cfg!(target_arch = "aarch64") { rest.strip_suffix("-arm64")? } else { rest.strip_suffix("-x64").unwrap_or(rest) };
+    let parts = version.split('.');
+    (parts.clone().count() <= 4 && parts.clone().all(|part| part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok()))
+        .then_some(version)
+}
 /// Largest download accepted (the setup is about 1 MB).
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Public key (X || Y, 64 bytes, hex) of the release-signing key, set at build time from
@@ -33,7 +44,7 @@ const RELEASE_KEY_HEX: Option<&str> = option_env!("BH_RELEASE_KEY");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
-    /// "1.1" (tag without the leading v)
+    /// Numeric version used for comparison, such as "1.1".
     pub version: String,
     pub setup_name: String,
     pub setup_url: String,
@@ -61,8 +72,45 @@ pub fn check() -> Check {
 }
 
 fn latest_release() -> Result<Release, String> {
-    let body = http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    parse_release(&String::from_utf8_lossy(&body)).ok_or_else(|| "unexpected answer from GitHub".into())
+    latest_release_with(http_get_response)
+}
+
+fn latest_release_with(mut fetch: impl FnMut(&str) -> Result<HttpBody, String>) -> Result<Release, String> {
+    match fetch(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
+        Ok(response) => parse_release(&String::from_utf8_lossy(&response.body)).ok_or_else(|| "unexpected answer from GitHub".into()),
+        Err(error) if matches!(error.as_str(), "HTTP 403" | "HTTP 429") => {
+            // GitHub's latest-release download permalink works independently of the REST API.
+            let response = fetch(&format!("https://github.com/{REPO}/releases/latest/download/SHA256SUMS.txt"))
+                .map_err(|fallback| format!("{error} from the GitHub API. Could not download the latest release checksums ({fallback})"))?;
+            // The first redirect names the repository and tag before GitHub redirects to its CDN.
+            let sums_url = response.first_redirect
+                .filter(|url| is_release_asset(url) && file_name(url) == "SHA256SUMS.txt")
+                .ok_or("unexpected checksum URL for the latest GitHub release")?;
+            let sums = std::str::from_utf8(&response.body).map_err(|_| "unexpected checksum file for the latest GitHub release")?;
+            release_from_sums(sums, &sums_url).ok_or_else(|| "unexpected checksum file for the latest GitHub release".into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn release_from_sums(sums: &str, sums_url: &str) -> Option<Release> {
+    let mut setups = sums.lines().filter_map(checksum_entry).filter_map(|(_, name)| Some((name, setup_version(name)?)));
+    let (setup_name, version) = setups.next()?;
+    if setups.next().is_some() || expected_hash(sums, setup_name).is_none() {
+        return None;
+    }
+    // Use version-specific URLs from here so a new latest release cannot change this download.
+    let (assets, _) = sums_url.rsplit_once('/')?;
+    let tag = file_name(assets);
+    Some(Release {
+        version: version.to_string(),
+        setup_name: setup_name.to_string(),
+        setup_url: format!("{assets}/{setup_name}"),
+        sums_url: Some(sums_url.to_string()),
+        sig_url: Some(format!("{assets}/SHA256SUMS.txt.sig")),
+        page_url: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+        prerelease: false,
+    })
 }
 
 /// Every release that has a setup, newest first (for installing a chosen, also older, version).
@@ -143,7 +191,7 @@ fn parse_release(json: &str) -> Option<Release> {
         .filter(|u| u.starts_with(&format!("https://github.com/{REPO}/releases/")) && https_target(u).is_ok())
         .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"));
     let urls: Vec<String> = json_strings(json, "browser_download_url").into_iter().filter(|u| is_release_asset(u)).collect();
-    let setup_url = urls.iter().find(|u| file_name(u).starts_with(SETUP_PREFIX) && u.ends_with(".exe"))?.clone();
+    let setup_url = urls.iter().find(|u| setup_version(file_name(u)).is_some())?.clone();
     let sums_url = urls.iter().find(|u| file_name(u) == "SHA256SUMS.txt").cloned();
     let sig_url = urls.iter().find(|u| file_name(u) == "SHA256SUMS.txt.sig").cloned();
     let prerelease = json.contains("\"prerelease\": true") || json.contains("\"prerelease\":true");
@@ -190,13 +238,15 @@ fn json_string(json: &str, key: &str) -> Option<String> {
 /// The expected SHA-256 (lower-case hex) of `name` in a SHA256SUMS.txt.
 pub fn expected_hash(sums: &str, name: &str) -> Option<String> {
     sums.lines()
-        .filter_map(|l| {
-            let mut it = l.split_whitespace();
-            Some((it.next()?, it.next()?.trim_start_matches('*')))
-        })
+        .filter_map(checksum_entry)
         .find(|(_, n)| *n == name)
         .map(|(h, _)| h.to_lowercase())
         .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn checksum_entry(line: &str) -> Option<(&str, &str)> {
+    let mut fields = line.split_whitespace();
+    Some((fields.next()?, fields.next()?.trim_start_matches('*')))
 }
 
 /// A verified setup on disk, kept open (other processes may read it, nobody may change or
@@ -311,7 +361,7 @@ pub fn release_key() -> Option<[u8; 64]> {
 }
 
 /// SHA256SUMS.txt.sig: the 64-byte signature (r || s), raw or as hex text.
-fn decode_sig(b: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_sig(b: &[u8]) -> Option<Vec<u8>> {
     if b.len() == 64 {
         return Some(b.to_vec());
     }
@@ -418,8 +468,17 @@ enum Response {
     Redirect(String),
 }
 
+struct HttpBody {
+    body: Vec<u8>,
+    first_redirect: Option<String>,
+}
+
 /// HTTPS GET. Every redirect stays on an allowed GitHub host. Errors on non-200 answers and on bodies over MAX_BODY.
 pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    Ok(http_get_response(url)?.body)
+}
+
+fn http_get_response(url: &str) -> Result<HttpBody, String> {
     https_target(url)?;
     unsafe {
         let session = Handle(WinHttpOpen(
@@ -437,6 +496,7 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
         WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy.to_le_bytes()))
             .map_err(|e| format!("cannot disable automatic redirects: {e}"))?;
         let mut url = url.to_string();
+        let mut first_redirect = None;
         for hop in 0..=MAX_REDIRECTS {
             let (host, path) = https_target(&url)?;
             let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0));
@@ -505,8 +565,13 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
                 },
             )?;
             match response {
-                Response::Redirect(next) => url = next,
-                Response::Body(body) => return Ok(body),
+                Response::Redirect(next) => {
+                    if hop == 0 {
+                        first_redirect = Some(next.clone());
+                    }
+                    url = next;
+                }
+                Response::Body(body) => return Ok(HttpBody { body, first_redirect }),
             }
         }
     }
@@ -537,6 +602,160 @@ mod tests {
         assert!(r.sums_url.unwrap().ends_with("/SHA256SUMS.txt"));
         assert!(r.page_url.ends_with("/tag/v1.5"));
         assert!(r.sig_url.is_none() && !r.prerelease);
+    }
+
+    #[test]
+    fn latest_release_falls_back_to_the_official_manifest_on_403_and_429() {
+        for status in ["HTTP 403", "HTTP 429"] {
+            let mut requests = Vec::new();
+            let sums = format!("{}  BatteryHub-Taskbar-Setup-v2.8.exe\r\n", "a".repeat(64));
+            let assets = format!("https://github.com/{REPO}/releases/download/v2.8.0");
+            let release = latest_release_with(|url| {
+                requests.push(url.to_string());
+                if requests.len() == 1 {
+                    Err(status.to_string())
+                } else {
+                    Ok(HttpBody { body: sums.as_bytes().to_vec(), first_redirect: Some(format!("{assets}/SHA256SUMS.txt")) })
+                }
+            })
+            .unwrap();
+            assert_eq!(requests, [
+                format!("https://api.github.com/repos/{REPO}/releases/latest"),
+                format!("https://github.com/{REPO}/releases/latest/download/SHA256SUMS.txt"),
+            ]);
+            assert_eq!(release.version, "2.8");
+            assert_eq!(release.setup_name, "BatteryHub-Taskbar-Setup-v2.8.exe");
+            assert_eq!(release.setup_url, format!("{assets}/{}", release.setup_name));
+            assert_eq!(release.sums_url, Some(format!("{assets}/SHA256SUMS.txt")));
+            assert_eq!(release.sig_url, Some(format!("{assets}/SHA256SUMS.txt.sig")));
+            assert_eq!(release.page_url, format!("https://github.com/{REPO}/releases/tag/v2.8.0"));
+            assert!(!release.prerelease);
+        }
+    }
+
+    #[test]
+    fn latest_release_keeps_the_api_result_and_reports_other_errors() {
+        for api in [Ok(SAMPLE.as_bytes().to_vec()), Err("HTTP 500".to_string())] {
+            let mut calls = 0;
+            let release = latest_release_with(|_| {
+                calls += 1;
+                api.clone().map(|body| HttpBody { body, first_redirect: None })
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(release.map(|r| r.version), api.map(|_| String::from("1.5")));
+        }
+    }
+
+    #[test]
+    fn latest_release_fallback_does_not_accept_ambiguous_setup_versions() {
+        let hash = "a".repeat(64);
+        for invalid in [
+            "invalid BatteryHub-Taskbar-Setup-v2.8.exe".to_string(),
+            format!("{hash} BatteryHub-Taskbar-Setup-v2..8.exe"),
+            format!("{hash} BatteryHub-Taskbar-Setup-v+2.8.exe"),
+            format!("{hash} BatteryHub-Taskbar-Setup-v2.8-rc1.exe"),
+            format!("{hash} BatteryHub-Taskbar-Setup-v2.8.exe\n{hash} BatteryHub-Taskbar-Setup-v2.9.exe"),
+        ] {
+            let result = latest_release_with(|url| {
+                if url.starts_with("https://api.github.com/") {
+                    Err("HTTP 403".into())
+                } else {
+                    Ok(HttpBody {
+                        body: invalid.as_bytes().to_vec(),
+                        first_redirect: Some(format!("https://github.com/{REPO}/releases/download/v2.8/SHA256SUMS.txt")),
+                    })
+                }
+            });
+            assert!(result.is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn latest_release_fallback_requires_a_pinned_manifest_in_this_repository() {
+        let sums = format!("{}  BatteryHub-Taskbar-Setup-v2.8.exe\n", "a".repeat(64));
+        for first_redirect in [
+            None,
+            Some("https://github.com/other/repo/releases/download/v2.8/SHA256SUMS.txt".into()),
+            Some(format!("https://github.com/{REPO}/releases/download/v2.8/other.txt")),
+            Some("https://release-assets.githubusercontent.com/SHA256SUMS.txt".into()),
+        ] {
+            let result = latest_release_with(|url| {
+                if url.starts_with("https://api.github.com/") {
+                    Err("HTTP 403".into())
+                } else {
+                    Ok(HttpBody { body: sums.as_bytes().to_vec(), first_redirect: first_redirect.clone() })
+                }
+            });
+            assert!(result.is_err(), "{first_redirect:?}");
+        }
+    }
+
+    #[test]
+    fn each_processor_takes_only_its_own_setup() {
+        let hash = "a".repeat(64);
+        let sums = format!("{hash}  BatteryHub-Taskbar-Setup-v2.9.exe\n{hash}  BatteryHub-Setup-v2.9-arm64.exe\n");
+        let url = format!("https://github.com/{REPO}/releases/download/v2.9/SHA256SUMS.txt");
+        let r = release_from_sums(&sums, &url).unwrap();
+        let own = if cfg!(target_arch = "aarch64") { "BatteryHub-Setup-v2.9-arm64.exe" } else { "BatteryHub-Taskbar-Setup-v2.9.exe" };
+        assert_eq!((r.setup_name.as_str(), r.version.as_str()), (own, "2.9"));
+        let json = |names: &[&str]| {
+            let urls: Vec<String> = names.iter().map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v2.9/{n}""#)).collect();
+            format!(r#"{{"tag_name":"v2.9",{}}}"#, urls.join(","))
+        };
+        assert_eq!(parse_release(&json(&["BatteryHub-Setup-v2.9-arm64.exe", "BatteryHub-Taskbar-Setup-v2.9.exe"])).unwrap().setup_name, own);
+        let other = if cfg!(target_arch = "aarch64") { "BatteryHub-Taskbar-Setup-v2.9.exe" } else { "BatteryHub-Setup-v2.9-arm64.exe" };
+        assert!(parse_release(&json(&[other])).is_none());
+    }
+
+    /// The files of 3.0 as build-release.ps1 names them, in either order.
+    #[test]
+    fn the_setups_are_found_with_the_processor_in_their_names() {
+        let (x64, arm) = ("BatteryHub-Taskbar-Setup-v3.0.exe", "BatteryHub-Setup-v3.0-arm64.exe");
+        let later = "BatteryHub-Taskbar-Setup-v3.0-x64.exe"; // understood, for a release that wants it
+        for names in [[x64, arm], [arm, x64], [later, arm]] {
+            let x64 = if names[0] == later { later } else { x64 };
+            let own = if cfg!(target_arch = "aarch64") { arm } else { x64 };
+            let sums: String = names.iter().map(|n| format!("{}  {n}\n", "a".repeat(64))).collect();
+            let r = release_from_sums(&sums, &format!("https://github.com/{REPO}/releases/download/v3.0/SHA256SUMS.txt")).unwrap();
+            assert_eq!((r.setup_name.as_str(), r.version.as_str()), (own, "3.0"));
+            let urls = names.map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v3.0/{n}""#)).join(",");
+            assert_eq!(parse_release(&format!(r#"{{"tag_name":"v3.0",{urls}}}"#)).unwrap().setup_name, own);
+            // BatteryHub up to 2.9 takes the first file that starts like this: only the x64 one may.
+            assert_eq!(names.iter().filter(|n| n.starts_with("BatteryHub-Taskbar-Setup-")).collect::<Vec<_>>(), [&x64]);
+        }
+        let script = include_str!("../build-release.ps1");
+        assert!(script.contains("'BatteryHub-Taskbar-Setup-{0}.exe'") && script.contains("'BatteryHub-Setup-{0}-arm64.exe'"));
+    }
+
+    #[test]
+    fn one_checksum_file_for_all_platforms_never_selects_a_foreign_setup() {
+        let hash = |c: char| c.to_string().repeat(64);
+        let names = [
+            "BatteryHub-Taskbar-Setup-v2.9.exe",
+            "BatteryHub-Setup-v2.9-arm64.exe",
+            "BatteryHub-Taskbar-Setup-v2.9-arm64.exe",
+            "BatteryHub-Taskbar-Setup-v2.9-macos.dmg",
+            "BatteryHub-Taskbar-Setup-v2.9-linux.tar.gz",
+            "BatteryHub-Taskbar-Setup-v2.9-macos.exe",
+            "BatteryHub-Setup-v2.9-arm64.exe.sig",
+            "Other-v2.9.exe",
+        ];
+        let sums = names.iter().zip("abcdefgh".chars()).map(|(n, c)| format!("{}  {n}\n", hash(c))).collect::<String>();
+        let url = format!("https://github.com/{REPO}/releases/download/v2.9/SHA256SUMS.txt");
+        let own = if cfg!(target_arch = "aarch64") { names[1] } else { names[0] };
+        let r = release_from_sums(&sums, &url).unwrap();
+        assert_eq!(r.setup_name, own);
+        assert_eq!(expected_hash(&sums, &r.setup_name), Some(hash(if cfg!(target_arch = "aarch64") { 'b' } else { 'a' })));
+        // Without this processor's file nothing is chosen, however many others there are.
+        let without: String = sums.lines().filter(|l| !l.ends_with(own)).map(|l| format!("{l}\n")).collect();
+        assert!(release_from_sums(&without, &url).is_none());
+        // The same through the release's asset list (the version list and the update check).
+        let json = |skip: &str| {
+            let urls: Vec<String> = names.iter().filter(|n| **n != skip).map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v2.9/{n}""#)).collect();
+            format!(r#"{{"tag_name":"v2.9",{}}}"#, urls.join(","))
+        };
+        assert_eq!(parse_release(&json("")).unwrap().setup_name, own);
+        assert!(parse_release(&json(own)).is_none());
     }
 
     #[test]
@@ -630,7 +849,7 @@ mod tests {
 
     #[test]
     fn release_listing_reads_the_next_page_and_deduplicates_versions() {
-        let release = |v| format!(r#"{{"tag_name":"v1.{v}","browser_download_url":"https://github.com/{REPO}/releases/download/v1.{v}/{SETUP_PREFIX}v1.{v}.exe"}}"#);
+        let release = |v| format!(r#"{{"tag_name":"v1.{v}","browser_download_url":"https://github.com/{REPO}/releases/download/v1.{v}/{SETUP_PREFIX}v1.{v}{}.exe"}}"#, if cfg!(target_arch = "aarch64") { "-arm64" } else { "" });
         let first = (2..=51).rev().map(release).collect::<Vec<_>>().join(",");
         let mut requests = 0;
         let list = list_releases_with(|url| {

@@ -117,25 +117,92 @@ impl Preferences {
     }
 }
 
-/// One Windows notification per discharge, with 5 points of hysteresis for noisy readings.
+/// One Windows notification when the level reaches the threshold, and again at 10% and 5% when
+/// the threshold is above them (once each per discharge), with 5 points of hysteresis for noisy
+/// readings.
 #[derive(Default)]
-pub struct Notifications(HashSet<String>);
+pub struct Notifications(HashMap<String, i32>);
 
 impl Notifications {
     pub fn check(&mut self, device: &DeviceStatus, prefs: Preferences) -> bool {
         if !device.connected || device.asleep {
             return false;
         }
-        let threshold = prefs.notify_threshold as i32;
+        let threshold = device.warn_at(prefs.notify_threshold as i32);
         if device.charging || device.is_full() || device.percent >= (threshold + 5).min(100) {
             self.forget(&device.key);
             return false;
         }
-        prefs.notify && (0..=threshold).contains(&device.percent) && self.0.insert(device.key.clone())
+        if !prefs.notify || !(0..=threshold).contains(&device.percent) {
+            return false;
+        }
+        // The lowest stage (threshold, 10, 5) that the level is at or below.
+        let stage = [threshold, 10, 5].into_iter().filter(|s| *s <= threshold && device.percent <= *s).min().unwrap_or(threshold);
+        match self.0.get(&device.key) {
+            Some(told) if *told <= stage => false,
+            _ => {
+                self.0.insert(device.key.clone(), stage);
+                true
+            }
+        }
     }
 
     pub fn forget(&mut self, key: &str) {
         self.0.remove(key);
+    }
+}
+
+/// One notification when a device seen charging becomes full; one that is merely found at 100%
+/// says nothing.
+#[derive(Default)]
+pub struct FullAlerts(HashSet<String>);
+
+impl FullAlerts {
+    pub fn check(&mut self, device: &DeviceStatus) -> bool {
+        if !device.connected || device.asleep {
+            return false;
+        }
+        if device.is_full() {
+            return self.0.remove(&device.key);
+        }
+        if device.charging {
+            self.0.insert(device.key.clone());
+        } else {
+            self.0.remove(&device.key);
+        }
+        false
+    }
+}
+
+/// The evening's "charge it before bed" reminder: once per device between the chosen hour and
+/// four in the morning.
+#[derive(Default)]
+pub struct BedtimeAlerts(HashSet<String>);
+
+impl BedtimeAlerts {
+    /// `hour` of the day is in the reminding hours; outside them everything is forgotten, so the
+    /// next evening reminds again.
+    pub fn evening(&mut self, hour: u32, from: u32) -> bool {
+        let evening = hour >= from || hour < 4;
+        if !evening {
+            self.0.clear();
+        }
+        evening
+    }
+
+    /// `device` needs the reminder: at or below `below` percent, not charging, not reminded yet.
+    pub fn due(&self, device: &DeviceStatus, below: i32) -> bool {
+        !device.is_system()
+            && !device.key.starts_with("demo:")
+            && device.connected
+            && !device.charging
+            && !device.is_full()
+            && (0..=device.warn_at(below)).contains(&device.percent)
+            && !self.0.contains(&device.key)
+    }
+
+    pub fn reminded(&mut self, key: &str) {
+        self.0.insert(key.to_string());
     }
 }
 
@@ -164,7 +231,7 @@ impl VoiceAlerts {
             self.stages.insert(device.key.clone(), 2);
             return Some(10);
         }
-        if device.percent <= 20 && stage < 1 {
+        if device.percent <= device.warn_at(20) && stage < 1 {
             self.stages.insert(device.key.clone(), 1);
             return Some(20);
         }
@@ -177,27 +244,102 @@ pub fn custom_sound_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("low-battery.wav")
 }
 
-/// Checks whether a byte slice starts with a valid RIFF/WAVE header.
+/// Checks that the RIFF contains a wave format and audio data.
 pub fn is_valid_wav(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
+    validate_wave(std::io::Cursor::new(bytes)).is_ok()
+}
+
+fn validate_wave(mut input: impl std::io::Read + std::io::Seek) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, SeekFrom};
+    let invalid = || Error::new(ErrorKind::InvalidData, "not a valid WAV file");
+    let file_size = input.seek(SeekFrom::End(0))?;
+    input.rewind()?;
+    let mut header = [0; 12];
+    input.read_exact(&mut header)?;
+    let end = 8 + u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || end > file_size || end < 12 {
+        return Err(invalid());
+    }
+
+    let mut offset = 12;
+    let mut frame_size = None;
+    let mut has_audio = false;
+    while offset < end {
+        if end - offset < 8 {
+            return Err(invalid());
+        }
+        input.seek(SeekFrom::Start(offset))?;
+        let mut chunk = [0; 8];
+        input.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+        offset += 8 + u64::from(size);
+        if offset > end {
+            return Err(invalid());
+        }
+        match &chunk[..4] {
+            b"fmt " => {
+                if size < 16 || size == 17 || frame_size.is_some() {
+                    return Err(invalid());
+                }
+                let mut fmt = [0; 16];
+                input.read_exact(&mut fmt)?;
+                let codec = u16::from_le_bytes([fmt[0], fmt[1]]);
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                let block_align = u16::from_le_bytes([fmt[12], fmt[13]]);
+                if codec == 0 || channels == 0 || fmt[4..8] == [0; 4] || block_align == 0 {
+                    return Err(invalid());
+                }
+                let mut extension = [0; 2];
+                if size >= 18 {
+                    input.read_exact(&mut extension)?;
+                }
+                let extension = u32::from(u16::from_le_bytes(extension));
+                if (size >= 18 && extension > size - 18) || (codec == 0xfffe && extension < 22) {
+                    return Err(invalid());
+                }
+                // PCM and IEEE float need a complete sample frame. Compressed formats may vary in size.
+                frame_size = Some(if matches!(codec, 1 | 3) {
+                    let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                    if u32::from(bits.div_ceil(8)) * u32::from(channels) != u32::from(block_align) {
+                        return Err(invalid());
+                    }
+                    u32::from(block_align)
+                } else {
+                    1
+                });
+            }
+            b"data" => {
+                let frame = frame_size.ok_or_else(invalid)?;
+                if !size.is_multiple_of(frame) {
+                    return Err(invalid());
+                }
+                has_audio |= size > 0;
+            }
+            _ => {}
+        }
+        // RIFF pads odd chunks to an even offset. Some writers omit the final pad byte.
+        if offset < end {
+            offset += u64::from(size & 1);
+        }
+    }
+    if has_audio { Ok(()) } else { Err(invalid()) }
 }
 
 /// Validates and copies a user-selected `.wav` file into `data_dir/low-battery.wav`.
 pub fn import_low_battery_sound(src: &std::path::Path, data_dir: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    let mut header = [0u8; 12];
-    let mut f = std::fs::File::open(src).map_err(|e| e.to_string())?;
-    f.read_exact(&mut header).map_err(|e| e.to_string())?;
-    drop(f);
-    if !is_valid_wav(&header) {
-        return Err("not a valid WAV file".into());
-    }
+    // Keep the selected file readable but unmodified until the validated bytes have been copied.
+    let file = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(src).map_err(|e| e.to_string())?;
+    validate_wave(&file).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let dst = custom_sound_path(data_dir);
     let same = dst.exists() && std::fs::canonicalize(src).ok() == std::fs::canonicalize(&dst).ok();
     if !same {
-        let tmp = data_dir.join("low-battery.wav.tmp");
+        static NEXT_IMPORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = NEXT_IMPORT.fetch_add(1, Ordering::Relaxed);
+        let tmp = data_dir.join(format!("low-battery.{}.{id}.tmp", std::process::id()));
         if let Err(e) = std::fs::copy(src, &tmp).and_then(|_| crate::util::replace_file(&tmp, &dst)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.to_string());
@@ -507,6 +649,36 @@ impl Drop for Vibrations {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bedtime_reminds_once_an_evening() {
+        let mut bed = super::BedtimeAlerts::default();
+        let mut mouse = crate::device::DeviceStatus { key: "m".into(), percent: 25, connected: true, ..Default::default() };
+        assert!(!bed.evening(16, 17));
+        assert!(bed.evening(17, 17) && bed.due(&mouse, 30));
+        bed.reminded("m");
+        assert!(bed.evening(2, 17) && !bed.due(&mouse, 30));
+        assert!(!bed.evening(4, 17));
+        assert!(bed.evening(20, 17) && bed.due(&mouse, 30));
+        mouse.charging = true;
+        assert!(!bed.due(&mouse, 30));
+        mouse.charging = false;
+        mouse.percent = 31;
+        assert!(!bed.due(&mouse, 30));
+    }
+
+    #[test]
+    fn full_is_announced_once_after_charging() {
+        let mut full = super::FullAlerts::default();
+        let mut d = crate::device::DeviceStatus { key: "k".into(), percent: 100, connected: true, ..Default::default() };
+        d.charging = true;
+        assert!(!full.check(&d)); // found at 100%
+        d.percent = 90;
+        assert!(!full.check(&d));
+        d.percent = 100;
+        assert!(full.check(&d));
+        assert!(!full.check(&d));
+    }
+
     use super::*;
     use crate::device::DeviceKind;
 
@@ -545,6 +717,46 @@ mod tests {
         pad.charging = false;
         pad.percent = 40;
         assert!(toasts.check(&pad, prefs));
+    }
+
+    #[test]
+    fn a_high_threshold_warns_again_at_ten_and_five_percent_once_each() {
+        let prefs = Preferences { notify_threshold: 20, ..Default::default() };
+        let mut toasts = Notifications::default();
+        let mut device = DeviceStatus { key: "mouse".into(), percent: 20, ..Default::default() };
+        assert!(toasts.check(&device, prefs));
+        device.percent = 15;
+        assert!(!toasts.check(&device, prefs));
+        device.percent = 10;
+        assert!(toasts.check(&device, prefs));
+        device.percent = 9;
+        assert!(!toasts.check(&device, prefs));
+        device.percent = 5;
+        assert!(toasts.check(&device, prefs));
+        device.percent = 3;
+        assert!(!toasts.check(&device, prefs));
+    }
+
+    #[test]
+    fn a_device_with_quarter_levels_warns_at_25_and_again_when_empty() {
+        let prefs = Preferences::default(); // 5%
+        let mut toasts = Notifications::default();
+        let mut headset = DeviceStatus { key: "headset".into(), percent: 50, levels: 4, ..Default::default() };
+        assert!(!toasts.check(&headset, prefs));
+        headset.percent = 25;
+        assert!(toasts.check(&headset, prefs));
+        assert!(!toasts.check(&headset, prefs));
+        headset.percent = 0;
+        assert!(toasts.check(&headset, prefs));
+        assert!(crate::settings::is_low(&headset, 15));
+        headset.percent = 25;
+        assert!(crate::settings::is_low(&headset, 15) && !crate::settings::is_low(&headset, 0));
+        assert_eq!(crate::settings::level_band(&headset, 15), Some(crate::settings::LevelBand::Low));
+
+        let mut voice = VoiceAlerts::default();
+        assert_eq!(voice.observe(&headset), Some(20));
+        headset.percent = 0;
+        assert_eq!(voice.observe(&headset), Some(10));
     }
 
     #[test]
@@ -696,7 +908,7 @@ mod tests {
         dev.charging = true;
         dev.percent = 5;
         assert_eq!(alerts.observe(&dev), None);
-        let sys = DeviceStatus { key: "sys:cpu".into(), kind: crate::DeviceKind::Cpu, connected: true, percent: 5, ..Default::default() };
+        let sys = DeviceStatus { key: "sys:cpu".into(), kind: crate::DeviceKind::Reading, connected: true, percent: 5, ..Default::default() };
         assert_eq!(alerts.observe(&sys), None);
     }
 
@@ -706,7 +918,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        assert!(is_valid_wav(b"RIFF\x24\x00\x00\x00WAVEfmt "));
+        // Mono PCM at 8 kHz, a padded odd-length metadata chunk, and one 16-bit sample.
+        let pcm = b"RIFF\x30\0\0\0WAVEJUNK\x01\0\0\0X\0fmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\x05\0";
+        assert!(is_valid_wav(pcm));
         assert!(!is_valid_wav(b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00"));
         assert!(!is_valid_wav(b"RIFF"));
 
@@ -715,10 +929,22 @@ mod tests {
         assert!(import_low_battery_sound(&bad, &dir).is_err());
 
         let good = dir.join("alert.wav");
-        std::fs::write(&good, b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00").unwrap();
+        std::fs::write(&good, pcm).unwrap();
         assert_eq!(import_low_battery_sound(&good, &dir).unwrap(), "alert.wav");
         assert!(custom_sound_path(&dir).is_file());
         assert_eq!(low_battery_wav_path(&dir), Some(custom_sound_path(&dir)));
+
+        let mut empty = pcm[..pcm.len() - 2].to_vec();
+        empty[4] -= 2;
+        empty[pcm.len() - 6] = 0;
+        let mut truncated = pcm.to_vec();
+        truncated[pcm.len() - 6] = 20; // data extends beyond RIFF
+        let bad = dir.join("bad.wav");
+        for invalid in [b"RIFF\x04\0\0\0WAVE".as_slice(), &pcm[..pcm.len() - 1], &empty, &truncated] {
+            std::fs::write(&bad, invalid).unwrap();
+            assert!(import_low_battery_sound(&bad, &dir).is_err());
+            assert_eq!(std::fs::read(custom_sound_path(&dir)).unwrap(), pcm);
+        }
 
         reset_low_battery_sound(&dir).unwrap();
         assert!(!custom_sound_path(&dir).exists());

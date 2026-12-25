@@ -26,11 +26,13 @@
 //!     [sub][serial x4][..]. The serial is the device's unit id (0x0003), so a device keeps the
 //!     key `logi:unit:<serial>` while it sleeps or when reading its unit id fails (issue #586;
 //!     checked on a G515 LS TKL and a G309 on C547 receivers). Bolt keeps it in 0x50 + n.
-use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::device::{DeviceKind, DeviceStatus, DpiState, PollContext};
+use crate::drivers::logitech_mouse;
 use crate::drivers::sdi::container_of_interface;
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, guess_kind, hex4, interpolate};
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Software ids of the HID++ 2.0 calls, taken in turn. An answer that arrives after its request timed
 /// out (a mouse falling asleep) must not pass for the answer to the next one: the root feature's
@@ -48,10 +50,201 @@ fn is_passthrough_dongle(pid: u16) -> bool {
     pid == 0xC54F
 }
 
+/// The PRO X3 SUPERSTRIKE's dongle and its cable carry HID++ on FF43:0301 / 0302.
+fn has_superstrike_collections(pid: u16) -> bool {
+    is_passthrough_dongle(pid) || pid == 0xC0A9
+}
+
 /// Logi Bolt receivers keep their pairing information in other sub-registers of 0xB5 than
 /// Unifying / LIGHTSPEED (Solaar, receiver.py `BoltReceiver`): 0x50 + n instead of 0x20 + n - 1.
 fn is_bolt_receiver(pid: u16) -> bool {
     pid == 0xC548
+}
+
+/// Logitech G PRO mice, by wireless product id (pairing register of a LIGHTSPEED receiver) and by
+/// USB product id (the mouse on its cable). Ids as libratbag's device files list them
+/// (logitech-g-pro-wireless, -g-pro-x-superlight, -g-pro-x-superlight-2); 4093 / C094 and C088 are
+/// also in Solaar's descriptors.py. Other G PRO mice (PRO 2 LIGHTSPEED, SUPERLIGHT 2 DEX / 2c, newer
+/// revisions) are recognised by the name the mouse reports (`g_pro_name`).
+const G_PRO_WPIDS: [(u16, &str); 3] = [(0x4079, "G PRO Wireless"), (0x4093, "G PRO X SUPERLIGHT"), (0x409F, "G PRO X SUPERLIGHT 2")];
+const G_PRO_USB_PIDS: [(u16, &str); 3] = [(0xC088, "G PRO Wireless"), (0xC094, "G PRO X SUPERLIGHT"), (0xC09B, "G PRO X SUPERLIGHT 2")];
+
+fn g_pro_by_id(table: &[(u16, &'static str)], id: u16) -> Option<&'static str> {
+    table.iter().find(|(v, _)| *v == id).map(|(_, name)| *name)
+}
+
+/// A mouse name (DEVICE_NAME, product string) of the G PRO family -> its display name, "Logitech
+/// G PRO ...". None for any other name; headsets and keyboards are ruled out by the caller.
+fn g_pro_name(name: &str) -> Option<String> {
+    let rest = name.trim().strip_prefix("Logitech").map(str::trim_start).unwrap_or(name.trim());
+    let rest = rest.strip_prefix("G ").map(str::trim_start).unwrap_or(rest);
+    let upper = rest.to_ascii_uppercase();
+    // PRO keyboards, headsets and wheels share the name.
+    if ["KEYBOARD", "HEADSET", "TKL", "WHEEL", "PEDALS", "KEYPAD"].iter().any(|w| upper.contains(w)) {
+        return None;
+    }
+    let tail = if upper.starts_with("GPRO") {
+        &rest[4..]
+    } else if upper.starts_with("PRO") && !upper[3..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        &rest[3..]
+    } else {
+        return None;
+    };
+    let tail = tail.trim();
+    Some(if tail.is_empty() { "Logitech G PRO".into() } else { format!("Logitech G PRO {tail}") })
+}
+
+/// One HID++ channel at a time: the tray's Mouse tab writes and the battery poll must not read
+/// each other's replies.
+static IO: Mutex<()> = Mutex::new(());
+
+/// Where a mouse with settings was last read, by its device key: the tray writes its settings there.
+struct MouseTarget {
+    short: Option<HidColl>,
+    long: Option<HidColl>,
+    probe: logitech_mouse::Probe,
+}
+
+static MOUSE_TARGETS: Mutex<Option<HashMap<String, MouseTarget>>> = Mutex::new(None);
+
+/// Opens the channel of the mouse with `key` and runs `f` on it, holding the HID++ lock.
+fn with_mouse<T>(key: &str, f: impl FnOnce(&Hidpp, &logitech_mouse::Probe) -> Option<T>) -> Option<T> {
+    let (short, long, probe) = {
+        let m = MOUSE_TARGETS.lock().ok()?;
+        let t = m.as_ref()?.get(key)?;
+        (t.short.clone(), t.long.clone(), t.probe.clone())
+    };
+    let _io = IO.lock().ok()?;
+    let h = Hidpp::open(short.as_ref(), long.as_ref())?;
+    // A mouse left alone dozes off and misses short requests: wake it first, giving it as long as
+    // the battery poll does (2 s), so the Mouse tab's read or write that follows is answered.
+    if let Some(link) = probe.link {
+        let woke = h.request(link.idx, 0x00, 0x10 | next_sw_id(), &[0, 0, 0x5A], false, 2000);
+        crate::util::debug_log(|| format!("mouse {key}: wake {}", if matches!(woke, Reply::Ok(_)) { "ok" } else { "no answer" }));
+    }
+    f(&h, &probe)
+}
+
+/// The Mouse tab's DPI levels: those stored in the profile (the active one found by the live DPI),
+/// else the one live value.
+fn dpi_state(probe: &logitech_mouse::Probe, live: Option<u16>, index: Option<usize>) -> Option<DpiState> {
+    match &probe.profile {
+        Some(p) => {
+            let st = logitech_mouse::decode_stages(&p.bytes, p.info.format);
+            (!st.values.is_empty()).then(|| DpiState {
+                // The level the mouse reports it runs on; else the one whose value is the live DPI.
+                active: index.filter(|&i| i < st.values.len()).unwrap_or_else(|| logitech_mouse::active_stage(&st, live)),
+                stages: st.values.iter().enumerate().map(|(n, &v)| (n as u8 + 1, v)).collect(),
+            })
+        }
+        None => live.map(|dpi| DpiState { active: 0, stages: vec![(1, dpi)] }),
+    }
+}
+
+fn remember_profile(key: &str, profile: logitech_mouse::Profile) {
+    if let Ok(mut m) = MOUSE_TARGETS.lock()
+        && let Some(t) = m.as_mut().and_then(|m| m.get_mut(key))
+    {
+        t.probe.profile = Some(profile);
+    }
+}
+
+/// Mouse tab: changes the DPI of the Logitech mouse with `key` - a stored level (slots from 0) when
+/// it keeps levels in its profile, else the one live value. The levels afterwards.
+pub(crate) fn change_mouse_dpi(key: &str, change: logitech_mouse::StageChange) -> Option<DpiState> {
+    crate::util::debug_log(|| format!("mouse {key}: DPI change {change:?}"));
+    let found = MOUSE_TARGETS.lock().ok().is_some_and(|m| m.as_ref().is_some_and(|m| m.contains_key(key)));
+    crate::util::debug_log(|| format!("  target known: {found}"));
+    with_mouse(key, |h, p| {
+        let link = p.link?;
+        if p.profile.is_some() {
+            let r = logitech_mouse::change_stages(h, link, p.f, &p.dpi_list, change);
+            crate::util::debug_log(|| format!("  change_stages -> {:?}", r.as_ref().map(|(s, live, _)| (s, live))));
+            let (_, live, profile) = r?;
+            let probe = logitech_mouse::Probe { profile: Some(profile.clone()), ..p.clone() };
+            remember_profile(key, profile); // the target map is not locked while `with_mouse` runs this
+            return dpi_state(&probe, live, logitech_mouse::current_dpi_index(h, link, p.f));
+        }
+        let logitech_mouse::StageChange::Set { slot: 0, dpi } = change else { return None };
+        if !logitech_mouse::writable(link, logitech_mouse::onboard_mode(h, link, p.f)) {
+            return None;
+        }
+        let dpi = logitech_mouse::write_dpi(h, link, p.f, dpi)?;
+        Some(DpiState { active: 0, stages: vec![(1, dpi)] })
+    })
+}
+
+/// Mouse tab: reads (None) or sets the polling rate of the Logitech mouse with `key`.
+pub(crate) fn mouse_polling_rate(key: &str, requested: Option<u16>) -> Option<u16> {
+    with_mouse(key, |h, p| {
+        let link = p.link?;
+        match requested {
+            None => logitech_mouse::read_rate(h, link, p.f),
+            Some(hz) if p.profile.is_some() => {
+                let (hz, profile) = logitech_mouse::change_profile_rate(h, link, p.f, &p.profile_rates(), hz)?;
+                remember_profile(key, profile); // the target map is not locked while `with_mouse` runs this
+                Some(hz)
+            }
+            Some(hz) => {
+                if !logitech_mouse::writable(link, logitech_mouse::onboard_mode(h, link, p.f)) {
+                    return None;
+                }
+                logitech_mouse::write_rate(h, link, p.f, hz)
+            }
+        }
+    })
+}
+
+/// Mouse tab switch: reads (None) or sets who controls the settings of the mouse with `key`:
+/// 1 = its onboard profile, 2 = this app (0x8100 modes). Only on a receiver or Bluetooth.
+pub(crate) fn mouse_host_control(key: &str, requested: Option<u16>) -> Option<u16> {
+    with_mouse(key, |h, p| {
+        let link = p.link?;
+        if link.wired {
+            return None;
+        }
+        let mode = match requested {
+            None => logitech_mouse::onboard_mode(h, link, p.f)?,
+            Some(v) => logitech_mouse::set_mode(h, link, p.f, u8::try_from(v).ok()?)?,
+        };
+        matches!(mode, logitech_mouse::MODE_ONBOARD | logitech_mouse::MODE_HOST).then_some(u16::from(mode))
+    })
+}
+
+/// Settings of a Logitech mouse that answered: probed once per connection, refreshed each poll.
+fn read_mouse_settings(h: &Hidpp, idx: u8, wired: bool, bluetooth: bool, s: &mut DeviceStatus, short: Option<&HidColl>, long: Option<&HidColl>) {
+    let link = logitech_mouse::Link { idx, wired };
+    let cached = MOUSE_TARGETS.lock().ok().and_then(|m| m.as_ref()?.get(&s.key).map(|t| t.probe.clone())).filter(|p| p.link == Some(link));
+    let Some(probe) = cached.or_else(|| logitech_mouse::probe(h, link)) else { return };
+    let connection = if wired {
+        "USB cable"
+    } else if bluetooth {
+        "Bluetooth"
+    } else {
+        "Logitech receiver"
+    };
+    let mode = logitech_mouse::onboard_mode(h, link, probe.f);
+    s.mouse = Some(logitech_mouse::caps(&probe, link, mode, &s.name, connection));
+    let index = probe.profile.as_ref().and_then(|_| logitech_mouse::current_dpi_index(h, link, probe.f));
+    s.dpi = dpi_state(&probe, logitech_mouse::read_dpi(h, link, probe.f), index);
+    crate::util::debug_log(|| format!("  index {idx}: mouse settings {:?}, dpi {:?}", s.mouse, s.dpi.as_ref().and_then(DpiState::value)));
+    if let Ok(mut m) = MOUSE_TARGETS.lock() {
+        m.get_or_insert_with(HashMap::new).insert(s.key.clone(), MouseTarget { short: short.cloned(), long: long.cloned(), probe });
+    }
+}
+
+impl logitech_mouse::HidppIo for Hidpp {
+    fn call(&self, idx: u8, feature: u8, func: u8, params: &[u8], short: bool) -> Result<Vec<u8>, u8> {
+        match self.request(idx, feature, (func << 4) | next_sw_id(), params, short, 500) {
+            Reply::Ok(p) => Ok(p),
+            Reply::Err(e) => Err(e),
+            Reply::None => Err(0),
+        }
+    }
+
+    fn pause(&self, ms: u64) {
+        crate::util::sleep_ms(ms);
+    }
 }
 
 enum Reply {
@@ -493,6 +686,148 @@ fn remember_bluetooth(container: String, key: &str, name: &str) {
     }
 }
 
+// Mouse DPI, as Solaar reads and writes it (settings_templates.py, AdjustableDpi and
+// ExtendedAdjustableDpi): feature 0x2201 ADJUSTABLE_DPI (fn 1 = list, fn 2 = read, fn 3 = write) or
+// 0x2202 EXTENDED_ADJUSTABLE_DPI (fn 1 = capabilities, fn 2 = list, fn 5 = read, fn 6 = write).
+
+/// Values offered as chips, as far as the mouse supports them (the one in use is always shown).
+const DPI_PRESETS: [u16; 4] = [400, 800, 1600, 3200];
+
+#[derive(Clone)]
+struct DpiTarget {
+    short: Option<HidColl>,
+    long: Option<HidColl>,
+    idx: u8,
+    feature: u8,
+    extended: bool,
+    list: Vec<u16>,
+}
+
+/// Mice whose DPI was read, by device key.
+static DPI_MICE: std::sync::Mutex<Option<HashMap<String, DpiTarget>>> = std::sync::Mutex::new(None);
+
+/// A DPI list: big-endian values, 0 ends it; a value with the top bits 111 is a step from the value
+/// before it up to the value after it.
+fn parse_dpi_list(bytes: &[u8]) -> Vec<u16> {
+    let words: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).take_while(|&v| v != 0).collect();
+    let mut list: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let v = words[i];
+        if v >> 13 != 0b111 {
+            list.push(v);
+            i += 1;
+            continue;
+        }
+        let step = u32::from(v & 0x1FFF);
+        let (Some(&from), Some(&to)) = (list.last(), words.get(i + 1)) else { return Vec::new() };
+        if step == 0 || to <= from {
+            return Vec::new();
+        }
+        let mut x = u32::from(from) + step;
+        while x <= u32::from(to) {
+            list.push(x as u16);
+            x += step;
+        }
+        i += 2;
+    }
+    list
+}
+
+/// A read reply -> DPI: [sensor][current x2][default x2]; current 0 means the default is in use.
+fn parse_dpi_value(p: &[u8]) -> Option<u16> {
+    if p.len() < 5 {
+        return None;
+    }
+    let v = match u16::from_be_bytes([p[1], p[2]]) {
+        0 => u16::from_be_bytes([p[3], p[4]]),
+        v => v,
+    };
+    (v != 0).then_some(v)
+}
+
+fn dpi_chips(list: &[u16], current: u16) -> DpiState {
+    let mut values: Vec<u16> = DPI_PRESETS.into_iter().filter(|v| list.contains(v)).collect();
+    if !values.contains(&current) {
+        values.push(current);
+        values.sort_unstable();
+    }
+    let active = values.iter().position(|&v| v == current).unwrap_or(0);
+    DpiState { active, stages: values.into_iter().map(|v| (0, v)).collect() }
+}
+
+pub fn card_presets(key: &str, current: u16) -> Option<DpiState> {
+    let targets = MOUSE_TARGETS.lock().ok()?;
+    let probe = &targets.as_ref()?.get(key)?.probe;
+    Some(dpi_chips(&probe.dpi_list, current))
+}
+
+fn dpi_list(h: &Hidpp, idx: u8, feature: u8, extended: bool) -> Vec<u16> {
+    let (func, skip) = if extended { (2, 3) } else { (1, 1) };
+    let mut bytes = Vec::new();
+    for page in 0..16u8 {
+        let Some(p) = h.call(idx, feature, func, &[0, 0, page]) else { return Vec::new() };
+        bytes.extend_from_slice(p.get(skip..).unwrap_or(&[]));
+        if bytes.ends_with(&[0, 0]) {
+            break;
+        }
+    }
+    parse_dpi_list(&bytes)
+}
+
+fn dpi_current(h: &Hidpp, t: &DpiTarget) -> Option<u16> {
+    parse_dpi_value(&h.call(t.idx, t.feature, if t.extended { 5 } else { 2 }, &[0])?)
+}
+
+/// The mouse's DPI chips; the feature and the list of values are asked once per run.
+fn read_dpi(h: &Hidpp, idx: u8, short: Option<&HidColl>, long: Option<&HidColl>, key: &str) -> Option<DpiState> {
+    let known = DPI_MICE.lock().ok()?.as_ref().and_then(|m| m.get(key).cloned());
+    let t = match known.filter(|t| t.idx == idx) {
+        Some(t) => DpiTarget { short: short.cloned(), long: long.cloned(), ..t },
+        None => {
+            let (feature, extended) = match h.feature_index(idx, 0x2201) {
+                0 => (h.feature_index(idx, 0x2202), true),
+                f => (f, false),
+            };
+            if feature == 0 {
+                return None;
+            }
+            let list = dpi_list(h, idx, feature, extended);
+            if list.is_empty() {
+                return None;
+            }
+            DpiTarget { short: short.cloned(), long: long.cloned(), idx, feature, extended, list }
+        }
+    };
+    let current = dpi_current(h, &t)?;
+    let chips = dpi_chips(&t.list, current);
+    DPI_MICE.lock().ok()?.get_or_insert_with(HashMap::new).insert(key.to_string(), t);
+    Some(chips)
+}
+
+/// Sets the DPI of a mouse read before, to the supported value nearest `value`. None unless the
+/// mouse then reports it (a mouse running its on-board profile may refuse).
+pub fn set_dpi(key: &str, value: u16) -> Option<DpiState> {
+    let _io = IO.lock().ok()?;
+    let t = DPI_MICE.lock().ok()?.as_ref()?.get(key)?.clone();
+    let value = *t.list.iter().min_by_key(|v| v.abs_diff(value))?;
+    let h = Hidpp::open(t.short.as_ref(), t.long.as_ref())?;
+    let [hi, lo] = value.to_be_bytes();
+    if t.extended {
+        // The write carries X, Y and the lift-off distance: Y follows X where the mouse has one,
+        // the lift-off distance stays as it is.
+        let caps = h.call(t.idx, t.feature, 1, &[0])?;
+        let now = h.call(t.idx, t.feature, 5, &[0])?;
+        let has = |bit: u8| caps.get(2).is_some_and(|c| c & bit != 0);
+        let (yh, yl) = if has(1) { (hi, lo) } else { (0, 0) };
+        let lod = if has(2) { *now.get(9)? } else { 0 };
+        h.call(t.idx, t.feature, 6, &[0, hi, lo, yh, yl, lod])?;
+    } else {
+        h.call(t.idx, t.feature, 3, &[0, hi, lo])?;
+    }
+    (dpi_current(&h, &t)? == value).then(|| dpi_chips(&t.list, value))
+}
+
 /// Last level read off the charger, per device, for those whose level comes from the voltage.
 static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, (i32, Option<u64>)>>> = std::sync::Mutex::new(None);
 
@@ -535,6 +870,7 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
     if shorts.is_empty() && longs.is_empty() {
         return false;
     }
+    let _io = IO.lock();
     let Some(h) = Hidpp::open(shorts.first(), longs.first()) else { return false };
     let main = longs.first().or(shorts.first()).unwrap();
     let product = hid::product_string(main);
@@ -594,8 +930,10 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             Reply::Err(e) => format!("  index {idx}: error {e:02X}"),
             Reply::None => format!("  index {idx}: no reply"),
         });
+        let mut hidpp20 = false;
         match reply {
             Reply::Ok(p) if p.len() >= 3 && p[0] >= 2 => {
+                hidpp20 = true;
                 read_name_and_type20(&h, idx, &mut s);
                 found = read_battery20(&h, idx, pid, &mut s);
                 if found {
@@ -620,12 +958,35 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             Reply::Err(0x01) => found = read_battery10(&h, idx, &mut s), // HID++ 1.0 device
             _ => {}
         }
+        // G PRO mice: the model by its id, else by the name it reports.
+        let wired = idx == 0xFF && !bluetooth;
+        let g_pro = slot
+            .and_then(|sl| g_pro_by_id(&G_PRO_WPIDS, sl.wpid))
+            .or_else(|| if wired { g_pro_by_id(&G_PRO_USB_PIDS, pid) } else { None })
+            .map(|m| format!("Logitech {m}"))
+            .or_else(|| if matches!(s.kind, DeviceKind::Mouse | DeviceKind::Other) { g_pro_name(&s.name) } else { None });
+        if let Some(model) = g_pro {
+            s.name = model;
+            s.kind = DeviceKind::Mouse;
+            if wired {
+                s.via = "USB cable".into();
+            }
+            crate::util::debug_log(|| format!("  index {idx}: G PRO '{}'", s.name));
+        }
+        // Any HID++ 2.0 mouse: the DPI and polling rate it offers on this connection (Mouse tab).
+        if found && hidpp20 && s.kind == DeviceKind::Mouse {
+            read_mouse_settings(&h, idx, wired, bluetooth, &mut s, shorts.first(), longs.first());
+        }
         crate::util::debug_log(|| format!("  index {idx}: battery found {found}, '{}' {}%", s.name, s.percent));
         if found {
             s.stamp_measurement();
             hold_while_charging(&mut s);
             if s.kind == DeviceKind::Other {
                 s.kind = guess_kind(&s.name);
+            }
+            // A successful profile probe already read the DPI and the real stage tokens.
+            if s.kind == DeviceKind::Mouse && s.mouse.is_none() && crate::drivers::razer::dpi_shown() {
+                s.dpi = read_dpi(&h, idx, shorts.first(), longs.first(), &s.key);
             }
             s.vid = 0x046D;
             s.hw = Some((0x046D, pid));
@@ -638,6 +999,7 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             // Paired but silent (asleep / off): the receiver is checked again soon, and a device
             // shown before keeps its last level, dimmed.
             s.name = match s.kind {
+                _ if s.name.starts_with("Logitech G PRO") => s.name,
                 DeviceKind::Mouse => "Logitech wireless mouse".into(),
                 DeviceKind::Keyboard => "Logitech wireless keyboard".into(),
                 _ => s.name,
@@ -659,13 +1021,13 @@ pub fn poll(ctx: &mut PollContext) {
         if ctx.is_claimed(vid, pid) {
             continue; // read by a model-specific driver (logitech_g533)
         }
-        let passthrough = is_passthrough_dongle(pid);
+        let superstrike = has_superstrike_collections(pid);
         let all_shorts = ctx.find(vid, pid, |c| {
-            c.out_len() == 7 && ((c.page() == 0xFF00 && c.usage() == 0x0001) || (passthrough && c.page() == 0xFF43 && c.usage() == 0x0301))
+            c.out_len() == 7 && ((c.page() == 0xFF00 && c.usage() == 0x0001) || (superstrike && c.page() == 0xFF43 && c.usage() == 0x0301))
         });
         let all_longs = ctx.find(vid, pid, |c| {
             c.out_len() == 20
-                && ((c.page() == 0xFF00 && c.usage() == 0x0002) || (c.page() == 0xFF43 && (c.usage() == 0x0202 || (passthrough && c.usage() == 0x0302))))
+                && ((c.page() == 0xFF00 && c.usage() == 0x0002) || (c.page() == 0xFF43 && (c.usage() == 0x0202 || (superstrike && c.usage() == 0x0302))))
         });
         let mut groups: Vec<String> = Vec::new();
         for c in all_shorts.iter().chain(all_longs.iter()) {
@@ -690,6 +1052,17 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpi_list_and_value() {
+        // 200..=800 in steps of 200 (E0C8), then a single value.
+        assert_eq!(parse_dpi_list(&[0, 200, 0xE0, 200, 0x03, 0x20, 0x06, 0x40, 0, 0]), vec![200, 400, 600, 800, 1600]);
+        assert_eq!(parse_dpi_list(&[0xE0, 50, 0x03, 0x20]), Vec::<u16>::new()); // a step with nothing before it
+        assert_eq!(parse_dpi_value(&[0, 0x03, 0x20, 0x04, 0x00]), Some(800));
+        assert_eq!(parse_dpi_value(&[0, 0, 0, 0x04, 0x00]), Some(1024));
+        let chips = dpi_chips(&[400, 800, 1200, 1600], 1200);
+        assert_eq!((chips.active, chips.stages.iter().map(|s| s.1).collect::<Vec<_>>()), (2, vec![400, 800, 1200, 1600]));
+    }
 
     #[test]
     fn software_ids_take_turns() {
@@ -819,6 +1192,46 @@ mod tests {
         assert_eq!(parse_link_notification(&[0x10, 0xFF, 0x80, 0x02, 0x00, 0x00, 0x00]), None); // the ack
         assert_eq!(parse_link_notification(&[0x10, 0x01, 0x41, 0x00, 0x02, 0xB1, 0x40]), None); // no protocol
         assert_eq!(parse_link_notification(&[0x11, 0x01, 0x41, 0x0C, 0x02, 0xB1, 0x40]), None);
+    }
+
+    #[test]
+    fn g_pro_mice_by_id() {
+        assert_eq!(g_pro_by_id(&G_PRO_WPIDS, 0x4093), Some("G PRO X SUPERLIGHT"));
+        assert_eq!(g_pro_by_id(&G_PRO_WPIDS, 0x409F), Some("G PRO X SUPERLIGHT 2"));
+        assert_eq!(g_pro_by_id(&G_PRO_WPIDS, 0x4079), Some("G PRO Wireless"));
+        assert_eq!(g_pro_by_id(&G_PRO_USB_PIDS, 0xC094), Some("G PRO X SUPERLIGHT"));
+        assert_eq!(g_pro_by_id(&G_PRO_USB_PIDS, 0xC09B), Some("G PRO X SUPERLIGHT 2"));
+        assert_eq!(g_pro_by_id(&G_PRO_USB_PIDS, 0xC088), Some("G PRO Wireless"));
+        assert_eq!(g_pro_by_id(&G_PRO_WPIDS, 0x40B1), None); // another LIGHTSPEED mouse
+        assert_eq!(g_pro_by_id(&G_PRO_USB_PIDS, 0xC547), None); // a receiver
+    }
+
+    #[test]
+    fn g_pro_mice_by_name() {
+        for (raw, shown) in [
+            ("PRO X SUPERLIGHT", "Logitech G PRO X SUPERLIGHT"),
+            ("PRO X SUPERLIGHT 2", "Logitech G PRO X SUPERLIGHT 2"),
+            ("PRO X SUPERLIGHT 2 DEX", "Logitech G PRO X SUPERLIGHT 2 DEX"),
+            ("PRO 2 LIGHTSPEED", "Logitech G PRO 2 LIGHTSPEED"),
+            ("Logitech PRO X SUPERLIGHT", "Logitech G PRO X SUPERLIGHT"),
+            ("G Pro Wireless Gaming Mouse", "Logitech G PRO Wireless Gaming Mouse"),
+            ("GPro Gaming Mouse", "Logitech G PRO Gaming Mouse"),
+            ("PRO", "Logitech G PRO"),
+        ] {
+            assert_eq!(g_pro_name(raw).as_deref(), Some(shown), "{raw}");
+        }
+        for other in [
+            "G502 Proteus Spectrum",
+            "Logitech G305",
+            "PRO X TKL LIGHTSPEED",
+            "PRO Gaming Keyboard",
+            "PRO X Wireless Gaming Headset",
+            "Logitech wireless device",
+            "MX Master 3S",
+            "",
+        ] {
+            assert_eq!(g_pro_name(other), None, "{other}");
+        }
     }
 
     #[test]

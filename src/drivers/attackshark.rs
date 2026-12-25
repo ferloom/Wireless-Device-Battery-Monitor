@@ -28,12 +28,18 @@
 //! charging with the last measured level frozen. Event 41 is also sent by the Attack Shark V6.
 //!
 //! Model bytes on FA60, from the original's model table (misc_mice.cpp): 55 X11, 4E X3 Max, E5 V3
-//! Pro, 24 V6, and 10 for the X6 / R1, which reports its level in tens (0..10: `03 10 40 01 09` is
-//! 90 %, issue #8). 47 is the IO Nova SE on its dongle (`03 47 40 01 64`, USB capture in #172).
+//! Pro, 24 V6, 0E G3 Pro, and 10 for the X6 / R1, which reports its level in tens (0..10:
+//! `03 10 40 01 09` is 90 %, issue #8). 47 is the IO Nova SE on its dongle (`03 47 40 01 64`, USB
+//! capture in #172). The DELL MS420DS (USB product string "MS420DS") also uses 1D57:FA60 with
+//! model byte 00 and reports its level in tens (0..10: `03 00 40 01 0A` is 100 %).
 //!
 //! On its USB cable the IO Nova SE is 1D57:2015 and sends the same frames itself, on interface 2
 //! (the same 000A:0000 collection, report 03) every 2 s: `03 47 40 03 64` while charging (USB
 //! capture with the dongle unplugged, #172).
+//!
+//! The Attack Shark G3 Pro uses `1D57:FA60` with model byte `0E` (direct 0..100 % level, ~4 s
+//! cadence) and `1D57:212C` on its USB cable (`03 0E 40 03 NN` every ~2 s). Its level byte stays
+//! frozen while charging on the cable, so no percentage is shown until unplugged.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 use crate::util::hex4;
@@ -44,6 +50,12 @@ const RECEIVER: u16 = 0xFA60;
 const RECEIVER_8K: u16 = 0xFA65;
 /// IO Nova SE on its USB cable.
 const CABLE_NOVA: u16 = 0x2015;
+/// Attack Shark G3 Pro on its USB cable.
+const CABLE_G3_PRO: u16 = 0x212C;
+
+fn is_cable(pid: u16) -> bool {
+    matches!(pid, CABLE_NOVA | CABLE_G3_PRO)
+}
 const ON_BATTERY: u8 = 0x01;
 const ON_POWER: u8 = 0x02;
 const CHARGING: u8 = 0x03;
@@ -51,6 +63,12 @@ const CHARGING: u8 = 0x03;
 const TENS_MODEL: u8 = 0x10;
 /// ARDOR GAMING Fury V2: its frames carry model byte 00.
 const FURY_MODEL: u8 = 0x00;
+/// The Fury V2 itself on its USB cable: it sends nothing there and its receiver falls silent (the
+/// owner's capture, #1302), so being there is what says it charges. The second id is what #1302 gave.
+const FURY_CABLES: [(u16, u16); 2] = [(VID, 0xFA61), FURY_CABLE];
+const FURY_CABLE: (u16, u16) = (0x1EA7, 0xFA17);
+/// The Fury V2's last level over its receiver.
+static FURY_LEVEL: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
 /// No frame heard, so no model byte.
 const NO_MODEL: u8 = 0xFF;
 /// Frames come about every 2 s; two matching ones are needed.
@@ -61,12 +79,15 @@ pub fn decode(r: &[u8]) -> Option<(i32, u8)> {
     // ARDOR GAMING Fury V2: `03 00 40 T3 NN`, T = quarter tier 1 / 3 / 7 / F, NN not the level
     // (captures in github.com/fuyue521/Wireless-Device-Battery-Monitor-CN, docs/ardor_fury_v2.md).
     // Another unit sends F7 at 100 % (Discord report, 03 00 40 F7 0A), so the low half may be 7.
-    if let &[0x03, FURY_MODEL, 0x40, tier @ (0x13 | 0x33 | 0x73 | 0xF3 | 0x17 | 0x37 | 0x77 | 0xF7), _, ..] = r {
+    // The low half is not part of the tier and may differ after charging (#792), so any is taken; a
+    // state byte (01..03) never reaches 10.
+    if let &[0x03, FURY_MODEL, 0x40, tier @ 0x10..=0xFF, _, ..] = r {
         let percent = match tier >> 4 {
             0x1 => 25,
             0x3 => 50,
             0x7 => 75,
-            _ => 100,
+            0xF => 100,
+            _ => return None,
         };
         return Some((percent, ON_BATTERY));
     }
@@ -90,19 +111,36 @@ pub fn model_name(pid: u16, model: u8) -> &'static str {
         (_, 0x02) => "Attack Shark X8 SE",
         (_, 0x06) => "Attack Shark X8 Plus",
         (_, 0x08) => "Attack Shark X8 Pro",
+        (_, 0x0E) => "Attack Shark G3 Pro",
         (_, 0x4E) => "Attack Shark X3 Max",
         (_, 0xE5) => "Attack Shark V3 Pro",
         (_, 0x24) => "Attack Shark V6",
         (_, TENS_MODEL) => "Attack Shark X6 / R1",
         (_, 0x47) => "IO Nova SE",
         (_, FURY_MODEL) => "ARDOR GAMING Fury V2",
+        (CABLE_G3_PRO, _) => "Attack Shark G3 Pro",
         _ => "Attack Shark mouse",
     }
 }
 
-/// The level in percent for a frame's level byte: the X6 / R1 on FA60 counts in tens.
+/// Whether the receiver's USB product string identifies the DELL MS420DS mouse.
+fn is_ms420ds(product: &str) -> bool {
+    product.trim().eq_ignore_ascii_case("MS420DS")
+}
+
+/// Display name for a receiver, frame model byte, and USB product string.
+pub fn display_name(pid: u16, model: u8, product: &str) -> &'static str {
+    if pid == RECEIVER && is_ms420ds(product) { "DELL MS420DS" } else { model_name(pid, model) }
+}
+
+/// The level in percent for a frame's level byte: the X6 / R1 and DELL MS420DS on FA60 count in tens.
 pub fn percent(pid: u16, model: u8, level: i32) -> i32 {
-    if pid == RECEIVER && model == TENS_MODEL && level <= 10 { level * 10 } else { level }
+    percent_for(pid, model, "", level)
+}
+
+pub fn percent_for(pid: u16, model: u8, product: &str, level: i32) -> i32 {
+    let tens = pid == RECEIVER && (model == TENS_MODEL || is_ms420ds(product));
+    if tens && level <= 10 { level * 10 } else { level }
 }
 
 /// Picks the reading from the frames seen during one poll: the first one confirmed by an equal
@@ -117,12 +155,12 @@ pub fn pick(frames: &[(i32, u8)]) -> Option<(i32, u8)> {
     }
 }
 
-fn base(pid: u16, model: Option<u8>) -> DeviceStatus {
+fn base(pid: u16, model: Option<u8>, product: &str) -> DeviceStatus {
     DeviceStatus {
         key: format!("attackshark:{}", hex4(pid)),
-        name: model_name(pid, model.unwrap_or(NO_MODEL)).into(),
+        name: display_name(pid, model.unwrap_or(NO_MODEL), product).into(),
         kind: DeviceKind::Mouse,
-        via: if pid == CABLE_NOVA { "USB cable" } else { "2.4 GHz receiver" }.into(),
+        via: if is_cable(pid) { "USB cable" } else { "2.4 GHz receiver" }.into(),
         hw: Some((VID, pid)),
         grace_sec: 60,
         ..Default::default()
@@ -150,9 +188,65 @@ fn read_frames(d: &HidDev) -> Option<((i32, u8), u8)> {
     }
 }
 
+fn status_for(pid: u16, product: &str, found: Option<((i32, u8), u8)>) -> Option<DeviceStatus> {
+    match found {
+        // KP 8K receiver: state 02 is "fully charged", shown as 100 %.
+        Some(((_, ON_POWER), model)) if pid == RECEIVER_8K => Some(DeviceStatus {
+            percent: 100,
+            full: true,
+            charging: true,
+            detail: "fully charged".into(),
+            ..base(pid, Some(model), product)
+        }),
+        // G3 Pro's wired cable freezes its level byte while charging, so omit the percentage.
+        Some(((_, CHARGING), model)) if pid == CABLE_G3_PRO => Some(DeviceStatus {
+            percent: -1,
+            level_text: "Charging".into(),
+            charging: true,
+            detail: "charging".into(),
+            ..base(pid, Some(model), product)
+        }),
+        Some(((level, state), model)) => Some(DeviceStatus {
+            percent: percent_for(pid, model, product, level),
+            charging: state == CHARGING,
+            detail: match state {
+                ON_BATTERY => String::new(),
+                ON_POWER => "on power".into(),
+                CHARGING => "charging".into(),
+                other => format!("state {other:02X}"),
+            },
+            ..base(pid, Some(model), product)
+        }),
+        // A cable with no frames is not a mouse that is off: leave it out.
+        None if is_cable(pid) => None,
+        None => Some(DeviceStatus { connected: false, ..base(pid, None, product) }),
+    }
+}
+
+/// The Fury V2 charging on `cable`, with its last level. FA61 is other mice's too: only once a Fury was heard.
+fn fury_on_cable(cable: (u16, u16), last: Option<i32>) -> Option<DeviceStatus> {
+    (last.is_some() || cable == FURY_CABLE).then(|| DeviceStatus {
+        percent: last.unwrap_or(-1),
+        level_text: if last.is_none() { "Charging".into() } else { String::new() },
+        charging: true,
+        detail: "charging".into(),
+        via: "USB cable".into(),
+        ..base(RECEIVER, Some(FURY_MODEL), "")
+    })
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    let level = *FURY_LEVEL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cable, mut s)) = FURY_CABLES.into_iter().filter(|c| ctx.products(c.0).contains(c)).find_map(|c| fury_on_cable(c, level).map(|s| (c, s))) {
+        s.hw = Some(cable);
+        ctx.add(s, cable.0, cable.1);
+        ctx.claim(VID, RECEIVER);
+    }
     for (vid, pid) in ctx.products(VID) {
-        if pid != RECEIVER && pid != RECEIVER_8K && pid != CABLE_NOVA {
+        if ctx.is_claimed(vid, pid) {
+            continue;
+        }
+        if pid != RECEIVER && pid != RECEIVER_8K && !is_cable(pid) && pid != 0xFA61 {
             continue;
         }
         // The battery collection: page 000A (or a vendor page) with a 5-byte input report.
@@ -161,34 +255,20 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         }
         colls.sort_by_key(|c| c.page() != 0x000A); // the status collection first
+        let mut product = crate::hid::product_string(&colls[0]);
         let mut found = None;
         for c in &colls {
             let Some(d) = HidDev::open_read_only(c) else { continue };
             found = read_frames(&d);
             if found.is_some() {
+                product = crate::hid::product_string(c);
                 break;
             }
         }
-        let s = match found {
-            // KP 8K receiver: state 02 is "fully charged", shown as 100 %.
-            Some(((_, ON_POWER), model)) if pid == RECEIVER_8K => {
-                DeviceStatus { percent: 100, full: true, charging: true, detail: "fully charged".into(), ..base(pid, Some(model)) }
-            }
-            Some(((level, state), model)) => DeviceStatus {
-                percent: percent(pid, model, level),
-                charging: state == CHARGING,
-                detail: match state {
-                    ON_BATTERY => String::new(),
-                    ON_POWER => "on power".into(),
-                    CHARGING => "charging".into(),
-                    other => format!("state {other:02X}"),
-                },
-                ..base(pid, Some(model))
-            },
-            // A cable with no frames is not a mouse that is off: leave it out.
-            None if pid == CABLE_NOVA => continue,
-            None => DeviceStatus { connected: false, ..base(pid, None) },
-        };
+        if let Some((_, FURY_MODEL)) = found && pid == RECEIVER {
+            *FURY_LEVEL.lock().unwrap_or_else(|e| e.into_inner()) = found.map(|f| f.0.0);
+        }
+        let Some(s) = status_for(pid, &product, found) else { continue };
         ctx.add(s, vid, pid);
     }
 }
@@ -221,17 +301,42 @@ mod tests {
     }
 
     #[test]
+    fn a_fury_v2_on_its_cable_charges() {
+        let s = fury_on_cable((VID, 0xFA61), Some(75)).unwrap();
+        assert_eq!((s.percent, s.charging, s.key.as_str()), (75, true, "attackshark:FA60"));
+        // Another mouse may have this id: nothing is said until a Fury was heard.
+        assert!(fury_on_cable((VID, 0xFA61), None).is_none());
+        assert_eq!(fury_on_cable(FURY_CABLE, None).map(|s| s.percent), Some(-1));
+    }
+
+    #[test]
     fn fury_v2_tiers() {
         assert_eq!(decode(&[0x03, 0x00, 0x40, 0x33, 0x07]), Some((50, ON_BATTERY)));
         assert_eq!(decode(&[0x03, 0x00, 0x40, 0x73, 0x08]), Some((75, ON_BATTERY)));
         assert_eq!(decode(&[0x03, 0x00, 0x40, 0x13, 0x01]).map(|f| f.0), Some(25));
         assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF3, 0x0A]).map(|f| f.0), Some(100));
         assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF7, 0x0A]), Some((100, ON_BATTERY)));
+        // Another low half is still a tier, never NN as the level; an unknown tier is no reading.
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0xF1, 0x0A]), Some((100, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x00, 0x40, 0x53, 0x0A]), None);
         // Another model, or an ordinary charging frame, is read as before.
         assert_eq!(decode(&[0x03, 0x55, 0x40, 0x33, 0x07]), Some((7, 0x33)));
         assert_eq!(decode(&[0x03, 0x00, 0x40, 0x03, 0x32]), Some((50, CHARGING)));
         assert_eq!(model_name(RECEIVER, FURY_MODEL), "ARDOR GAMING Fury V2");
-        assert_eq!(base(RECEIVER, None).name, "Attack Shark mouse");
+        assert_eq!(base(RECEIVER, None, "").name, "Attack Shark mouse");
+    }
+
+    #[test]
+    fn dell_ms420ds_counts_in_tens() {
+        let (level, state) = decode(&[0x03, 0x00, 0x40, 0x01, 0x0A]).unwrap();
+        assert_eq!(state, ON_BATTERY);
+        assert_eq!(percent_for(RECEIVER, 0x00, "MS420DS", level), 100);
+        assert_eq!(percent_for(RECEIVER, 0x00, "MS420DS", 9), 90);
+        assert_eq!(percent_for(RECEIVER, 0x00, "MS420DS", 1), 10);
+        assert_eq!(percent_for(RECEIVER, 0x00, "", level), 10);
+        assert_eq!(display_name(RECEIVER, 0x00, "MS420DS"), "DELL MS420DS");
+        assert_eq!(base(RECEIVER, None, "MS420DS").name, "DELL MS420DS");
+        assert_eq!(display_name(RECEIVER, 0x00, ""), "ARDOR GAMING Fury V2");
     }
 
     #[test]
@@ -252,7 +357,32 @@ mod tests {
         assert_eq!(decode(&[0x03, 0x47, 0x40, 0x03, 0x64]), Some((100, CHARGING)));
         assert_eq!(model_name(CABLE_NOVA, 0x47), "IO Nova SE");
         assert_eq!(percent(CABLE_NOVA, 0x47, 100), 100);
-        assert_eq!(base(CABLE_NOVA, Some(0x47)).via, "USB cable");
+        assert_eq!(base(CABLE_NOVA, Some(0x47), "").via, "USB cable");
+    }
+
+    #[test]
+    fn g3_pro_receiver_and_cable() {
+        assert_eq!(decode(&[0x03, 0x0E, 0x40, 0x01, 0x4F]), Some((79, ON_BATTERY)));
+        assert_eq!(decode(&[0x03, 0x0E, 0x40, 0x03, 0x51]), Some((81, CHARGING)));
+        assert_eq!(model_name(RECEIVER, 0x0E), "Attack Shark G3 Pro");
+        assert_eq!(model_name(CABLE_G3_PRO, 0x0E), "Attack Shark G3 Pro");
+        assert_eq!(percent(RECEIVER, 0x0E, 79), 79);
+
+        let rx = status_for(RECEIVER, "", Some(((79, ON_BATTERY), 0x0E))).unwrap();
+        assert_eq!(rx.name, "Attack Shark G3 Pro");
+        assert_eq!(rx.via, "2.4 GHz receiver");
+        assert_eq!(rx.percent, 79);
+        assert!(!rx.charging);
+
+        let wired = status_for(CABLE_G3_PRO, "", Some(((81, CHARGING), 0x0E))).unwrap();
+        assert_eq!(wired.name, "Attack Shark G3 Pro");
+        assert_eq!(wired.via, "USB cable");
+        assert_eq!(wired.percent, -1);
+        assert_eq!(wired.level_text, "Charging");
+        assert!(wired.charging);
+        assert_eq!(wired.detail, "charging");
+
+        assert!(status_for(CABLE_G3_PRO, "", None).is_none());
     }
 
     #[test]

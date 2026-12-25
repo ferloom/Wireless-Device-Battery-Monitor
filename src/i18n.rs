@@ -58,6 +58,21 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("zh-TW", include_str!("../lang/zh-TW.txt")),
 ];
 
+/// (language file code, country) for the flag shown in front of a built-in language. A user's own
+/// language is not listed and shows none.
+pub const FLAGS: [(&str, &str); 23] = [
+    ("bn", "BD"), ("cs", "CZ"), ("de", "DE"), ("en", "GB"), ("es", "ES"), ("fr", "FR"), ("hu", "HU"), ("id", "ID"),
+    ("it", "IT"), ("ja", "JP"), ("ko", "KR"), ("nl", "NL"), ("pl", "PL"), ("pt-br", "BR"), ("ro", "RO"), ("ru", "RU"),
+    ("sv", "SE"), ("th", "TH"), ("tr", "TR"), ("uk", "UA"), ("vi", "VN"), ("zh-cn", "CN"), ("zh-tw", "TW"),
+];
+
+/// The flag of the country of language `code` as an emoji (two regional indicator letters), for
+/// systems that draw them (macOS; Windows shows them as letters).
+pub fn flag_emoji(code: &str) -> Option<String> {
+    let (_, country) = FLAGS.iter().find(|(c, _)| c.eq_ignore_ascii_case(code))?;
+    country.bytes().map(|b| char::from_u32(0x1F1E6 + u32::from(b - b'A'))).collect()
+}
+
 /// One parsed language file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Language {
@@ -126,7 +141,7 @@ fn user_files(dir: &Path) -> Vec<Language> {
             Some(l)
         })
         .collect();
-    out.sort_by(|a, b| a.code.cmp(&b.code));
+    out.sort_by(|a, b| a.code.cmp(&b.code).then_with(|| a.file.cmp(&b.file)));
     out
 }
 
@@ -164,6 +179,33 @@ fn load_in(code: &str, dir: &Path) -> HashMap<String, String> {
         texts.extend(u.texts);
     }
     texts
+}
+
+/// Set by the program that runs the add-ons (the setup and the tools leave their code alone).
+pub static WITH_ADDONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the add-ons say in `code`: an official one brings its texts with it, another add-on may have `lang/<code>.txt` in its folder (the same
+/// format as BatteryHub's own files). The texts they report are translated like BatteryHub's own,
+/// and BatteryHub's wording wins where both have one.
+fn addon_texts(code: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if WITH_ADDONS.load(std::sync::atomic::Ordering::Relaxed) {
+        for text in crate::addons::words(code) {
+            out.extend(parse(&text).texts);
+        }
+    }
+    for folder in std::fs::read_dir(crate::addons::dir()).into_iter().flatten().flatten() {
+        let Ok(files) = std::fs::read_dir(folder.path().join("lang")) else { continue };
+        for f in files.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.strip_suffix(".txt").is_some_and(|c| c.eq_ignore_ascii_case(code))
+                && let Ok(src) = std::fs::read_to_string(f.path())
+            {
+                out.extend(parse(&src).texts);
+            }
+        }
+    }
+    out
 }
 
 /// The decimal separator of a language: the user's file with that code if it sets one, else the
@@ -223,7 +265,10 @@ pub fn set_language(choice: &str) -> String {
     } else {
         choice.to_string()
     };
-    let texts = load(&code);
+    let mut texts = load(&code);
+    for (key, text) in addon_texts(&code) {
+        texts.entry(key).or_insert(text);
+    }
     let decimal = decimal_in(&code, &user_dir());
     if let Ok(mut c) = CURRENT.write() {
         *c = Some(Current { code: code.clone(), texts, decimal });
@@ -262,11 +307,26 @@ fn with_separator(number: &str, separator: char) -> String {
 }
 
 pub fn fill(text: &str, args: &[(&str, &str)]) -> String {
-    let mut s = text.to_string();
-    for (k, v) in args {
-        s = s.replace(&format!("{{{k}}}"), v);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        if let Some(j) = after.find('}') {
+            let key = &after[..j];
+            if !key.contains('{')
+                && let Some((_, val)) = args.iter().find(|(k, _)| *k == key)
+            {
+                out.push_str(val);
+                rest = &after[j + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after;
     }
-    s
+    out.push_str(rest);
+    out
 }
 
 /// Writes a template for a new language (every text, with the current language's translation or
@@ -285,7 +345,7 @@ pub fn create_template() -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('\n', "\\n")
 }
 
@@ -322,7 +382,8 @@ mod tests {
     fn source_keys() -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut files = vec![PathBuf::from("src/bin/taskbar.rs")];
-        let dirs = ["src", "installer/src", "installer/src/bin"];
+        // src/bin/taskbar holds the taskbar's own modules (the hover cards among them).
+        let dirs = ["src", "src/lab", "src/addons", "src/bin/taskbar", "installer/src", "installer/src/bin"];
         for e in dirs.iter().flat_map(|d| std::fs::read_dir(d).unwrap().flatten()) {
             if e.path().extension().is_some_and(|x| x == "rs") && !e.path().ends_with("i18n.rs") {
                 files.push(e.path());
@@ -359,6 +420,13 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_flag_is_two_regional_indicator_letters() {
+        assert_eq!(flag_emoji("pl").as_deref(), Some("\u{1F1F5}\u{1F1F1}"));
+        assert_eq!(flag_emoji("PT-BR").as_deref(), Some("\u{1F1E7}\u{1F1F7}"));
+        assert_eq!(flag_emoji("xx"), None);
     }
 
     #[test]
@@ -406,7 +474,7 @@ mod tests {
     #[test]
     fn driver_connections_are_translatable() {
         // Names of products, protocols and standards: the same in every language.
-        const NAMES: [&str; 5] = ["Bluetooth", "HID", "Jabra Link 390", "Xbox Wireless", "Xbox Wireless / Bluetooth"];
+        const NAMES: [&str; 7] = ["Bluetooth", "HID", "Jabra Link 380", "Jabra Link 390", "NearLink receiver", "Xbox Wireless", "Xbox Wireless / Bluetooth"];
         let listed: BTreeSet<&str> = crate::device::CONNECTIONS.iter().copied().chain(NAMES).collect();
         let found = driver_connection_texts();
         assert!(found.contains("Logitech receiver") && found.contains("USB cable"), "{found:#?}");
@@ -451,6 +519,7 @@ mod tests {
         assert!(!l.texts.contains_key("Empty"));
         assert_eq!(l.texts.get("A\nB").map(String::as_str), Some("C\nD"));
         assert_eq!(fill("{name}: {level}%", &[("name", "Mouse"), ("level", "40")]), "Mouse: 40%");
+        assert_eq!(fill("{name}: {level}%", &[("name", "{level}"), ("level", "40")]), "{level}: 40%");
         assert_eq!(tr("Text that has no translation"), "Text that has no translation");
     }
 

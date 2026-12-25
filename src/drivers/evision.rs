@@ -1,6 +1,6 @@
 //! Evision keyboards on the shared 2.4 GHz receiver (320F:5088) or USB cable (320F:5055): the VGN /
 //! VXE keyboards VGN HUB drives this way (S99, V98 PRO, V98pro V2, N75 PRO, VXE75, VXE V87), the ATK
-//! V75X and keyboards sold on the same receiver as "Wireless Gaming Keyboard" (Feker Alice80).
+//! V75X, the AJAZZ AK966 and keyboards sold on the same receiver as "Wireless Gaming Keyboard" (Feker Alice80).
 //!
 //! Protocol as documented by the original C++ BatteryHub (GPL-3.0, src/drivers/atk_keyboard.cpp):
 //! taken from HaloBattery (MIT, github.com/HeyOkay/HaloBattery, providers/atk_keyboard.py, from ATK
@@ -33,9 +33,16 @@ const RECEIVER_EVERY: Duration = Duration::from_secs(10 * 60);
 const SILENT_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// Product strings (receiver and cable) and whether VGN HUB's variant of the request is used.
-const MODELS: [(&str, bool); 17] = [
+/// AJAZZ AK966: read by two owners over the receiver and, charging, over the cable (#451).
+const AK966: &str = "AJAZZ AK966";
+
+const MODELS: [(&str, bool); 20] = [
+    (AK966, false),
     ("ATK V75X 2.4G Dongle", false),
     ("ATK V75X", false),
+    // The same keyboard under the VXE name, as its owner's receiver calls itself.
+    ("VXE V75X 2.4G Dongle", false),
+    ("VXE V75X", false),
     ("VGN S99 2.4G Dongle", true),
     ("VGN S99", true),
     ("VGN V98pro V2 2.4G Dongle", true),
@@ -81,6 +88,10 @@ pub fn parse(r: &[u8], seq: u16) -> Option<Option<(i32, bool)>> {
     if r.len() < 10 || r[0] != REPORT || r[1] != lo || r[2] != hi || r[3] != CMD_BATTERY || r[5] != 0 || r[6] != 0 {
         return None;
     }
+    // The request echoed back: the Rainy75's receiver does that long before the answer (#1056).
+    if r[8] == 0 && r[9] == 0 {
+        return None;
+    }
     Some((r[8] <= 100 && r[9] <= 2).then(|| (r[8] as i32, r[9] != 0)))
 }
 
@@ -89,9 +100,19 @@ struct State {
     next_ask: Option<Instant>,
     last: Option<((i32, bool), u64)>,
     answered_once: bool,
+    /// `CABLE` or `RECEIVER`, whichever the last read was made over.
+    link: Option<u16>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { seq: 0, next_ask: None, last: None, answered_once: false });
+impl State {
+    /// Asked now: always on the cable, at once after changing links (the cable's "charging" says
+    /// nothing about the receiver), else at most every RECEIVER_EVERY.
+    fn due(&self, pid: u16, every_poll: bool, now: Instant) -> bool {
+        pid == CABLE || every_poll || self.link != Some(pid) || self.next_ask.is_none_or(|t| now >= t)
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State { seq: 0, next_ask: None, last: None, answered_once: false, link: None });
 
 fn read(c: &HidColl, seq: u16, vgn: bool) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
@@ -121,7 +142,7 @@ fn g3m_state(level: i32, state: u8, cable: bool) -> (i32, bool) {
     (level, state == 2 || state == 1 && cable && level < 100)
 }
 
-fn g3m_read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
+pub(crate) fn g3m_read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
     d.flush();
     let mut ask = [0u8; 64];
@@ -172,29 +193,51 @@ const CELERIS: (u16, u16) = (0x3738, 0x00BB);
 /// Other receivers on the same read, each with the request byte its software sends: AJAZZ AK992 and
 /// the Redragon M999's Evision receiver, as the original C++ BatteryHub reads them (GPL-3.0,
 /// src/drivers/ajazz_ak992.cpp and redragon_evision.cpp). Not confirmed here.
-const OTHERS: [(u16, u16, &str, DeviceKind, u8); 2] =
-    [(0x320F, 0x50C3, "AJAZZ AK992", DeviceKind::Keyboard, 0x00), (0x320F, 0x226F, "Redragon wireless mouse", DeviceKind::Mouse, 0x02)];
+/// The ATK Z87 dongle takes the VGN form (1A 06): measured by BrimDeck and verified on hardware by
+/// github.com/wachi35676/open-battery.
+/// The Z87's cable 1013, the V87 PRO 1186 (both VGN form) and the Thock V2 75%: the same collection and
+/// read in myfinder-device-battery (AGPL, facts only). Not confirmed here.
+const OTHERS: [(u16, u16, &str, DeviceKind, u8); 7] = [
+    (0x373B, 0x1013, "ATK Z87", DeviceKind::Keyboard, 0x06),
+    (0x373B, 0x1186, "ATK V87 PRO", DeviceKind::Keyboard, 0x06),
+    (0x3738, 0x00C5, "ENDORFY Thock V2 75% Wireless", DeviceKind::Keyboard, 0x00),
+    (0x373B, 0x305F, "ATK V100", DeviceKind::Keyboard, 0x06),
+    (0x320F, 0x50C3, "AJAZZ AK992", DeviceKind::Keyboard, 0x00),
+    (0x320F, 0x226F, "Redragon wireless mouse", DeviceKind::Mouse, 0x02),
+    (0x373B, 0x1012, "ATK Z87", DeviceKind::Keyboard, 0x06),
+];
+
+const Z87_CABLE: (u16, u16) = (0x373B, 0x1013);
+
+/// One battery query with the request byte 4 the device's own software sends.
+pub(crate) fn ask(c: &HidColl, variant: u8) -> Option<(i32, bool)> {
+    static SEQ: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+    let mut ask = request(seq, false);
+    ask[4] = variant;
+    HidDev::open(c)?.ask(&ask, 1000, |r| parse(r, seq)).flatten()
+}
 
 fn poll_others(ctx: &mut PollContext) {
     poll_g3m(ctx);
-    static SEQ: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
     for (vid, pid, name, kind, variant) in OTHERS {
         if ctx.is_claimed(vid, pid) {
             continue;
         }
+        let cable = (vid, pid) == Z87_CABLE;
+        let key = if cable { "evision:373b:1012".into() } else { format!("evision:{vid:04x}:{pid:04x}") };
+        if ctx.out.iter().any(|o| o.key == key) {
+            ctx.claim(vid, pid); // already read over the cable
+            continue;
+        }
         let colls = ctx.find(vid, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() >= 10 && c.in_len() >= 10);
-        let found = colls.iter().find_map(|c| {
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
-            let mut ask = request(seq, false);
-            ask[4] = variant;
-            HidDev::open(c)?.ask(&ask, 1000, |r| parse(r, seq)).flatten()
-        });
+        let found = colls.iter().find_map(|c| ask(c, variant));
         let Some((percent, charging)) = found else { continue };
         let s = DeviceStatus {
-            key: format!("evision:{vid:04x}:{pid:04x}"),
+            key,
             name: name.into(),
             kind,
-            via: "2.4 GHz receiver".into(),
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((vid, pid)),
             grace_sec: 1800,
             percent,
@@ -227,7 +270,79 @@ fn poll_celeris(ctx: &mut PollContext) {
     ctx.add(s, vid, pid);
 }
 
+/// WOBKEY Rainy75 (a "Wireless Gaming Keyboard" too) answers only the request whose sequence is the
+/// checksum, and over its receiver only after some 4-15 s of repeated requests (#1056, #1061, both
+/// owners' frames; also zzixxxx/Rainy75Desktop). Read on a thread of its own, and a request is sent
+/// only while no key was touched for a moment: one sent during a key-up can make the key repeat.
+const SLOW_MS: u64 = 20_000;
+const SLOW_RESEND: Duration = Duration::from_millis(1500);
+/// Failed slow reads before they stop until the next start. A receiver that never answers types
+/// every request as key presses into the focused window (#1272), so it is tried only a little.
+const SLOW_GIVE_UP: u8 = 2;
+static SLOW_FAILS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn slow_read(c: &HidColl) -> Option<(i32, bool)> {
+    let d = HidDev::open(c)?;
+    d.flush();
+    let mut ask = [0u8; 64];
+    ask[..32].copy_from_slice(&request(G3M_SUM, true));
+    let end = Deadline::in_ms(SLOW_MS);
+    let mut sent: Option<Instant> = None;
+    while !end.passed() {
+        if sent.is_none_or(|t| t.elapsed() >= SLOW_RESEND) && super::aula::idle() >= Duration::from_millis(500) {
+            if !d.write(&ask) {
+                return None;
+            }
+            sent = Some(Instant::now());
+        }
+        // A level of 0 is not an answer here (#1034).
+        if let Some(Some(reading @ (1.., _))) = d.read(200).and_then(|r| parse(&r, G3M_SUM)) {
+            return Some(reading);
+        }
+    }
+    None
+}
+
+/// IQUNIX F97 and the other keyboards on the "IQUNIX Receiver" 2.4 GHz receiver (320F:5048, #1318):
+/// the same Evision report 04 / command 1A request, but this firmware never echoes the sequence
+/// (bytes 1-2 are always 00 00) and never reports a charging state (byte 9 stays 1; ATK HUB's own
+/// parser treats only 2 as charging). Byte 8 is the percent, byte 7 the reply status (0x01).
+const IQUNIX: (u16, u16) = (0x320F, 0x5048);
+
+fn parse_iqunix(r: &[u8]) -> Option<Option<i32>> {
+    if r.len() < 10 || r[0] != REPORT || r[1] != 0 || r[2] != 0 || r[3] != CMD_BATTERY || r[4] != 0 || r[5] != 0 || r[6] != 0 || r[7] != 0x01 {
+        return None;
+    }
+    Some((r[8] <= 100).then_some(r[8] as i32))
+}
+
+fn poll_iqunix(ctx: &mut PollContext) {
+    let (vid, pid) = IQUNIX;
+    if ctx.is_claimed(vid, pid) {
+        return;
+    }
+    let colls = ctx.find(vid, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() == 64 && c.in_len() == 64);
+    let found = colls.iter().find_map(|c| {
+        let ask = request(0, false);
+        HidDev::open(c)?.ask(&ask, 1000, parse_iqunix).flatten()
+    });
+    let Some(percent) = found else { return };
+    let s = DeviceStatus {
+        key: "iqunix:320f:5048".into(),
+        name: "IQUNIX F97".into(),
+        kind: DeviceKind::Keyboard,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((vid, pid)),
+        grace_sec: 1800,
+        percent,
+        charging: false,
+        ..Default::default()
+    };
+    ctx.add(s, vid, pid);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_iqunix(ctx);
     poll_celeris(ctx);
     poll_others(ctx);
     for pid in [CABLE, RECEIVER] {
@@ -242,17 +357,33 @@ pub fn poll(ctx: &mut PollContext) {
         };
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if cable || st.next_ask.is_none_or(|t| now >= t) {
+        if st.due(pid, name == AK966, now) {
             st.seq = st.seq % 0xFFFF + 1;
             let got = read(c, st.seq, vgn);
-            st.next_ask = Some(now + if got.is_some() || cable { RECEIVER_EVERY } else { SILENT_EVERY });
+            st.link = Some(pid);
+            // A keyboard that was charging is asked again sooner, so unplugging the cable shows.
+            st.next_ask = Some(now + if got.is_some_and(|(_, charging)| !charging) || cable { RECEIVER_EVERY } else { SILENT_EVERY });
             if got.is_some() {
                 st.answered_once = true;
             }
             st.last = got.map(|reading| (reading, crate::history::now_secs()));
         }
-        let (reading, answered_once) = (st.last, st.answered_once);
+        let (mut reading, mut answered_once) = (st.last, st.answered_once);
         drop(st);
+        if reading.is_none() && name == GENERIC_NAME && (answered_once || SLOW_FAILS.load(std::sync::atomic::Ordering::Relaxed) < SLOW_GIVE_UP) {
+            let c = c.clone();
+            let slow = super::bt_link::cached(&format!("evision-slow:{pid:04x}"), RECEIVER_EVERY.as_secs(), 3600, false, move || {
+                let got = slow_read(&c);
+                if got.is_none() {
+                    SLOW_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                got.map(|(level, charging)| super::bt_link::Reading::level(level, charging))
+            });
+            if let Some(r) = slow {
+                reading = Some(((r.percent, r.charging), r.measured_at.unwrap_or_else(crate::history::now_secs)));
+                answered_once = true;
+            }
+        }
         let mut s = DeviceStatus {
             key: "evision:5088".into(), // one entry for the keyboard on either connection
             name,
@@ -292,6 +423,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn iqunix_reply() {
+        // 58 % on battery, the reply to 04 00 00 1A (320F:5048, #1318): the sequence is not echoed.
+        let mut r = [0u8; 64];
+        r[..10].copy_from_slice(&[0x04, 0x00, 0x00, 0x1A, 0x00, 0, 0, 0x01, 0x3A, 0x01]);
+        assert_eq!(parse_iqunix(&r), Some(Some(58)));
+        r[8] = 101;
+        assert_eq!(parse_iqunix(&r), Some(None));
+        let mut wrong = r;
+        wrong[8] = 58;
+        wrong[3] = 0x1B;
+        assert_eq!(parse_iqunix(&wrong), None);
+        let mut echoed = r;
+        echoed[8] = 58;
+        echoed[1] = 1;
+        assert_eq!(parse_iqunix(&echoed), None);
+        let mut no_status = r;
+        no_status[8] = 58;
+        no_status[7] = 0;
+        assert_eq!(parse_iqunix(&no_status), None);
+    }
+
+    #[test]
     fn g3m_pro_frames() {
         assert_eq!(request(G3M_SUM, true)[..5], [0x04, 0x20, 0x00, 0x1A, 0x06]);
         let reply = [0x04, 0x20, 0x00, 0x1A, 0x06, 0, 0, 0, 77, 1, 0];
@@ -300,6 +453,16 @@ mod tests {
         assert_eq!(g3m_state(77, 1, true), (77, true));
         assert_eq!(g3m_state(100, 1, true), (100, false));
         assert_eq!(g3m_state(40, 2, false), (40, true));
+    }
+
+    #[test]
+    fn a_keyboard_off_its_cable_is_asked_again_at_once() {
+        let now = Instant::now();
+        let mut st = State { seq: 1, next_ask: Some(now + RECEIVER_EVERY), last: Some(((62, true), 0)), answered_once: true, link: Some(CABLE) };
+        assert!(st.due(RECEIVER, false, now));
+        st.link = Some(RECEIVER);
+        assert!(!st.due(RECEIVER, false, now) && st.due(RECEIVER, false, now + RECEIVER_EVERY));
+        assert!(st.due(RECEIVER, true, now) && st.due(CABLE, false, now));
     }
 
     #[test]
@@ -331,6 +494,11 @@ mod tests {
         assert_eq!(parse(&r, 5), Some(Some((93, true))));
         r[8] = 101;
         assert_eq!(parse(&r, 5), Some(None));
+        // The Rainy75's receiver: its echo of the request, then the answer (#1056).
+        r[..10].copy_from_slice(&[0x04, 0x20, 0x00, 0x1A, 0x06, 0, 0, 0, 0, 0]);
+        assert_eq!(parse(&r, G3M_SUM), None);
+        r[8] = 100;
+        assert_eq!(parse(&r, G3M_SUM), Some(Some((100, false))));
     }
 
     #[test]

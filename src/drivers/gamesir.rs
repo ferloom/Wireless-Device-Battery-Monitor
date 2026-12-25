@@ -16,19 +16,29 @@
 //!  * the other editions of the G7 Pro in GameSir Connect's table, asked with 0F 0B, "read current
 //!    profile" (HaloBattery, MIT, providers/gamesir.py).
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{HidColl, HidDev};
+use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
 
 const VID: u16 = 0x3537;
 const CABLE: u16 = 0x10C5;
 const RECEIVER: u16 = 0x10C6;
-const STATUS_PAD: u16 = 0x1098;
+/// The pads that answer the vendor status request on FF7A:0001: the Nova 2 on 1098, and
+/// the Nova Vision receiver on 10BD (captured on hardware; the same dongle enumerates as
+/// 2106 while no pad is linked).
+const STATUS_PADS: [u16; 7] = [0x1098, 0x10BD, 0x100F, 0x1040, 0x1141, 0x105A, 0x10BE];
+/// Of those, the ones whose level byte has the charging flag in bit 7 (the original's gamesir.cpp).
+const BIT7_PADS: [u16; 3] = [0x1141, 0x105A, 0x10BE];
 /// The Cyclone 2 on its cable or dock; the idle G7 dongle shares the id, so the product name must
 /// say Cyclone (HaloBattery, providers/gamesir.py, its issue #221).
 const CYCLONE_CHARGING: u16 = 0x0575;
 
+/// A standard G7 Pro's receiver with the same collection in its owner's report: left to XInput until it answers.
+const G7_UNCONFIRMED: u16 = 0x100A;
+
 /// (product, on its cable, name, command byte after 0F) of the pads that send report 12.
-const PADS: [(u16, bool, &str, u8); 16] = [
+const PADS: [(u16, bool, &str, u8); 18] = [
+    // The standard edition's receiver: its owner's captures carry 97 % and 94 % in byte 36 of this report.
+    (0x1035, false, "GameSir G7 Pro 8K", 0xF2),
     (CABLE, true, "GameSir G7 Pro 8K", 0xF2),
     (RECEIVER, false, "GameSir G7 Pro 8K", 0xF2),
     (0x100B, false, "GameSir Cyclone 2", 0x03),
@@ -45,10 +55,15 @@ const PADS: [(u16, bool, &str, u8); 16] = [
     (0x10CE, false, "GameSir G7 Pro", 0x0B),
     (0x10FD, true, "GameSir G7 Pro", 0x0B),
     (0x10FE, false, "GameSir G7 Pro", 0x0B),
+    (G7_UNCONFIRMED, false, "GameSir G7 Pro", 0x0B),
 ];
 
 pub fn supports(vid: u16, pid: u16) -> bool {
-    vid == VID && (pid == STATUS_PAD || PADS.iter().any(|p| p.0 == pid))
+    vid == VID && (STATUS_PADS.contains(&pid) || PADS.iter().any(|p| p.0 == pid) || matches!(pid, 0x10ED | 0x10EF | 0x10E8 | 0x10E9))
+}
+
+fn is_cyclone_product(product: &str) -> bool {
+    product.to_ascii_lowercase().contains("cyclone")
 }
 
 fn battery(report: &[u8]) -> Option<(i32, bool)> {
@@ -90,34 +105,45 @@ fn status_reply(r: &[u8]) -> Option<(i32, bool)> {
     }
 }
 
-fn poll_status_pad(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, STATUS_PAD) {
+fn bit7_reply(r: &[u8]) -> Option<(i32, bool)> {
+    let level = *r.get(18)?;
+    let masked = [&r[..18], &[level & 0x7F]].concat();
+    status_reply(&masked).map(|(percent, _)| (percent, level & 0x80 != 0))
+}
+
+fn poll_status_pad(ctx: &mut PollContext, pid: u16) {
+    if ctx.is_claimed(VID, pid) {
         return;
     }
-    let colls = ctx.find(VID, STATUS_PAD, |c| c.page() == 0xFF7A && c.usage() == 0x0001 && c.in_len() == 65 && c.out_len() == 65);
+    let colls = ctx.find(VID, pid, |c| c.page() == 0xFF7A && c.usage() == 0x0001 && c.in_len() == 65 && c.out_len() == 65);
     let Some(d) = colls.first().and_then(HidDev::open) else { return };
     // No answer: the pad is left to XInput.
-    let Some((percent, charging)) = d.ask(&[0x00, 0x01, 0x01], 600, status_reply) else { return };
+    let Some((percent, charging)) = d.ask(&[0x00, 0x01, 0x01], 600, if BIT7_PADS.contains(&pid) { bit7_reply } else { status_reply }) else { return };
     let status = DeviceStatus {
-        key: format!("gamesir:{STATUS_PAD:04X}"),
+        key: format!("gamesir:{pid:04X}"),
         name: "GameSir controller".into(),
         kind: DeviceKind::Gamepad,
         via: "2.4 GHz receiver".into(),
-        hw: Some((VID, STATUS_PAD)),
+        hw: Some((VID, pid)),
         percent,
         charging,
         ..Default::default()
     };
-    ctx.add(status, VID, STATUS_PAD);
+    ctx.add(status, VID, pid);
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    poll_status_pad(ctx);
+    for &pid in &STATUS_PADS {
+        poll_status_pad(ctx, pid);
+    }
     for (pid, cable, name, command) in PADS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFF0 && c.usage() == 0x0040 && c.in_len() >= 64 && c.out_len() >= 64);
+        let mut colls = ctx.find(VID, pid, |c| c.page() == 0xFFF0 && c.usage() == 0x0040 && c.in_len() >= 64 && c.out_len() >= 64);
+        if pid == CYCLONE_CHARGING {
+            colls.retain(|c| is_cyclone_product(&hid::product_string(c)));
+        }
         if colls.is_empty() {
             continue;
         }
@@ -132,6 +158,8 @@ pub fn poll(ctx: &mut PollContext) {
         if let Some((percent, charging)) = colls.iter().find_map(|c| query(c, command)) {
             status.percent = percent;
             status.charging = charging;
+        } else if pid == G7_UNCONFIRMED {
+            continue;
         } else {
             status.connected = false;
         }
@@ -142,6 +170,15 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_usb_id_requires_a_cyclone_product_name() {
+        assert!(is_cyclone_product("GameSir Cyclone 2"));
+        assert!(is_cyclone_product("GAMESIR CYCLONE 2"));
+        assert!(!is_cyclone_product("GameSir G7 Pro 8K"));
+        assert!(!is_cyclone_product("Gamepad"));
+        assert!(!is_cyclone_product(""));
+    }
 
     #[test]
     fn reads_charge_from_a_populated_status_report() {
@@ -173,6 +210,8 @@ mod tests {
         let mut echo = [0u8; 64];
         echo[..2].copy_from_slice(&[0x01, 0x01]);
         assert_eq!(status_reply(&echo), None);
+        r[18] = 0x80 | 55;
+        assert_eq!(bit7_reply(&r), Some((55, true)));
         r[0] = 0xF4; // the streamed status frame
         assert_eq!(status_reply(&r), None);
     }

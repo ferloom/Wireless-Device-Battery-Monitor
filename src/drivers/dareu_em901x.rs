@@ -24,12 +24,30 @@ use crate::util::{Deadline, hex4};
 /// the original C++ BatteryHub reads it.
 /// iRocks M31R: the same pair of collections, on interfaces its report does not give (the original
 /// C++ BatteryHub 1.1.3; not tried on hardware).
-const ANY_INTERFACE: u16 = 0x14A5;
-const MODELS: [(u16, u16, u16, &str, bool); 4] = [
-    (ANY_INTERFACE, 0x0000, 0xC009, "iRocks M31R", false),
+const ANY_INTERFACE: [u16; 3] = [0x14A5, 0x3299, 0x292B];
+/// ENDORFY LIX Plus Onix and Studio Pro WHG03P: the same pair and exchange in myfinder-device-battery
+/// (AGPL, facts only), not confirmed.
+const MODELS: [(u16, u16, u16, &str, bool); 19] = [
+    (0x3299, 0x0000, 0x006C, "ENDORFY LIX Plus Onyx Wireless", true),
+    (0x292B, 0x0000, 0xF112, "Studio Pro WHG03P", true),
+    (ANY_INTERFACE[0], 0x0000, 0xC009, "iRocks M31R", false),
     (0x260D, 0x1090, 0x1074, "DAREU EM901X", true),
     (0x25A7, 0xFA7B, 0xFA7C, "Fantech Helios Go XD5", false),
     (0x260D, 0x0000, 0x1125, "Sharkoon Skiller SGM50W", true),
+    // Device requests in the original's list, with the same pair of collections; not tried on hardware.
+    (0x047D, 0x0000, 0x80D6, "Kensington SlimBlade Pro", true),
+    (0x3299, 0x0000, 0x006A, "ENDORFY LIX Plus", true),
+    (0x3299, 0x0000, 0x006E, "ENDORFY mouse", true),
+    (0x3299, 0x0000, 0x0074, "ENDORFY mouse", true),
+    (0x3299, 0x0000, 0x5406, "SPC Gear LIX Plus Wireless", true),
+    (0x260D, 0x0000, 0x1062, "DAREU mouse", true),
+    (0x260D, 0x0000, 0x1079, "DAREU mouse", true),
+    (0x260D, 0x0000, 0x1026, "DAREU mouse", true),
+    (0x33E4, 0x0000, 0x00AA, "G-Wolves Hati S", true),
+    (0x33E4, 0x0000, 0x001A, "G-Wolves HSK Plus ACE", true),
+    (0x3554, 0x0000, 0xFD01, "Lenovo Legion R360", true),
+    (0x3554, 0x0000, 0xFD13, "Carbon Wireless", true),
+    (0x260D, 0x0000, 0x2013, "DAREU EH755", true),
 ];
 const LEN: u16 = 17;
 const REPLY_MS: u64 = 1000;
@@ -63,8 +81,8 @@ fn poll_model(ctx: &mut PollContext, vid: u16, cable: u16, receiver: u16, name: 
         if ctx.is_claimed(vid, pid) || (cable_read && pid == receiver) {
             continue;
         }
-        let inputs = ctx.find(vid, pid, |c| (vid == ANY_INTERFACE || c.iface == 1) && c.page() == 0xFF01 && c.usage() == 0x0000 && c.in_len() == LEN);
-        let features = ctx.find(vid, pid, |c| (vid == ANY_INTERFACE || c.iface == 1) && c.page() == 0xFF02 && c.usage() == 0x0002 && c.feat_len() == LEN);
+        let inputs = ctx.find(vid, pid, |c| (ANY_INTERFACE.contains(&vid) || c.iface == 1) && c.page() == 0xFF01 && c.usage() == 0x0000 && c.in_len() == LEN);
+        let features = ctx.find(vid, pid, |c| (ANY_INTERFACE.contains(&vid) || c.iface == 1) && c.page() == 0xFF02 && c.usage() == 0x0002 && c.feat_len() == LEN);
         // Never pair collections of different devices that share the id.
         if inputs.len() != 1 || features.len() != 1 {
             continue;

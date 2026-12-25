@@ -18,11 +18,57 @@ use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 pub const PRODUCT: &str = "BatteryHub";
 /// App version from the VERSION file (set by build.rs; may have four parts, e.g. 1.0.1.1).
 pub const VERSION: &str = env!("BH_VERSION");
+/// The build's number: given to the build, or the number of its run on GitHub.
+pub const BUILD: Option<&str> = match option_env!("BH_BUILD") {
+    None => option_env!("GITHUB_RUN_NUMBER"),
+    given => given,
+};
+
+/// "3.0.0, build 128, x64".
+pub fn build_text() -> String {
+    let arch = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
+    let build = BUILD.map(|n| format!(", {}", crate::i18n::trf("build {number}", &[("number", n)]))).unwrap_or_default();
+    format!("{VERSION}{build}, {arch}")
+}
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
 pub const STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// Parent of the settings key (removed when empty).
 pub const ROOT_KEY: &str = r"Software\BatteryHub";
+
+/// Whether Windows will run this copy at sign-in, including Task Manager's disable switch.
+pub fn autostart_enabled(name: &str, exe: &std::path::Path) -> bool {
+    let Some(command) = crate::util::reg_get_string(RUN_KEY, name) else { return false };
+    let approval = crate::util::reg_get_binary(STARTUP_APPROVED_KEY, name);
+    run_entry_enabled(exe, &command, approval.as_deref())
+}
+
+/// Windows' per-program compatibility settings (the exe's Properties > Compatibility tab).
+pub const COMPAT_LAYERS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+
+/// Whether `exe` is set to "Run this program as an administrator" (for this user or all users).
+/// Windows does not start such a program at sign-in, because the UAC prompt cannot show there, so
+/// its autostart entry silently does nothing.
+pub fn marked_run_as_admin(exe: &std::path::Path) -> bool {
+    let path = exe.to_string_lossy();
+    [HKCU, HKLM].into_iter().any(|hive| open(hive, COMPAT_LAYERS_KEY, false).and_then(|k| k.get(&path)).is_some_and(|layers| layers_run_as_admin(&layers)))
+}
+
+/// A compatibility layers value such as "~ RUNASADMIN WIN8RTM" asks for elevation.
+fn layers_run_as_admin(layers: &str) -> bool {
+    layers.split_whitespace().any(|t| t.eq_ignore_ascii_case("RUNASADMIN"))
+}
+
+fn run_entry_enabled(exe: &std::path::Path, command: &str, approval: Option<&[u8]>) -> bool {
+    if matches!(approval.and_then(|a| a.first()), Some(3 | 7)) {
+        return false;
+    }
+    let command = command.trim().to_lowercase();
+    let path = exe.to_string_lossy().to_lowercase();
+    // Both setup and the widget quote the executable. Also accept unquoted paths and launch arguments.
+    command.strip_prefix(&format!("\"{path}\"")).or_else(|| command.strip_prefix(&path))
+        .is_some_and(|args| args.is_empty() || args.starts_with(char::is_whitespace))
+}
 
 /// "v1.0" for this build's version "1.0.0".
 pub fn version_label() -> String {
@@ -283,7 +329,17 @@ impl Key {
 }
 
 pub fn delete_tree(hive: HKEY, path: &str) -> bool {
-    unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) == ERROR_SUCCESS }
+    matches!(delete_tree_if_present(hive, path), Ok(true))
+}
+
+/// Returns false when the key was already absent, preserving I/O errors for the uninstaller.
+pub fn delete_tree_if_present(hive: HKEY, path: &str) -> std::io::Result<bool> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    match unsafe { RegDeleteTreeW(hive, &HSTRING::from(path)) } {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        err => Err(std::io::Error::from_raw_os_error(err.0 as i32)),
+    }
 }
 
 // ---- shortcut ----------------------------------------------------------------------------------
@@ -550,26 +606,12 @@ impl Key {
 
 /// Product version from an exe's version resource ("1.0.1" or "1.0.1.1"), if it has one.
 pub fn file_version(path: &std::path::Path) -> Option<String> {
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
-    let name = HSTRING::from(path.as_os_str());
-    unsafe {
-        let size = GetFileVersionInfoSizeW(&name, None);
-        if size == 0 {
-            return None;
-        }
-        let mut data = vec![0u8; size as usize];
-        GetFileVersionInfoW(&name, None, size, data.as_mut_ptr().cast()).ok()?;
-        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(data.as_ptr().cast(), windows::core::w!("\\"), &mut info, &mut len).as_bool() || info.is_null() {
-            return None;
-        }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        let v = format!("{}.{}.{}.{}", f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF);
-        // "1.0.1.0" -> "1.0.1"; a fourth part is kept when set ("1.0.1.1").
-        Some(v.strip_suffix(".0").map(str::to_string).unwrap_or(v))
-    }
+    let [major, minor, patch, build] = file_version::product_version(path)?;
+    Some(if build == 0 { format!("{major}.{minor}.{patch}") } else { format!("{major}.{minor}.{patch}.{build}") })
 }
+
+#[path = "../res/file_version.rs"]
+mod file_version;
 
 #[cfg(test)]
 mod tests {
@@ -585,6 +627,29 @@ mod tests {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn autostart_uses_the_run_target_and_task_manager_approval() {
+        let exe = std::path::Path::new(r"C:\Apps\BatteryHub Taskbar\BatteryHub.exe");
+        let command = r#""c:\apps\BatteryHub Taskbar\BatteryHub.exe" --quiet"#;
+        assert!(run_entry_enabled(exe, command, None));
+        assert!(run_entry_enabled(exe, command, Some(&[2, 0, 0, 0])));
+        assert!(run_entry_enabled(exe, exe.to_str().unwrap(), Some(&[6, 0, 0, 0])));
+        for state in [3, 7] {
+            assert!(!run_entry_enabled(exe, command, Some(&[state, 0, 0, 0])));
+        }
+        assert!(!run_entry_enabled(exe, r"C:\Apps\BatteryHub Taskbar\BatteryHub.exe.old", None));
+        assert!(!run_entry_enabled(exe, r#"other.exe "c:\apps\BatteryHub Taskbar\BatteryHub.exe""#, None));
+    }
+
+    #[test]
+    fn run_as_admin_layer_is_found_among_other_layers() {
+        assert!(layers_run_as_admin("~ RUNASADMIN"));
+        assert!(layers_run_as_admin("~ HIGHDPIAWARE runasadmin WIN8RTM"));
+        assert!(!layers_run_as_admin("~ HIGHDPIAWARE"));
+        assert!(!layers_run_as_admin("~ RUNASINVOKER"));
+        assert!(!layers_run_as_admin(""));
+    }
 
     #[test]
     fn create_write_read_delete() {

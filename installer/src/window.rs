@@ -43,6 +43,7 @@ const ID_AUTOSTART: u32 = 11;
 const ID_LAUNCH: u32 = 12;
 const ID_PURGE: u32 = 13;
 const ID_CONFIRM_UNINSTALL: u32 = 14;
+const ID_FOLDER: u32 = 15;
 const ID_RELEASE: u32 = 100; // + index
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -59,6 +60,7 @@ enum Work {
     Progress(f32, String),
     Log(Level, String),
     Releases(Result<Vec<Release>, String>),
+    HandedOff,
     Finished(Result<String, String>),
 }
 
@@ -167,11 +169,20 @@ impl Ui {
         std::thread::spawn(move || {
             let log = Log::new(&format!("{} {} - Setup", ed.name, inst::version_label()), Some(sink));
             let progress = |f: f32, t: &str| target.post(WM_WORK, Work::Progress(f, t.to_string()));
-            let r = match &release {
-                Some(r) => setup::install_release(&log, r, &c, &progress).map(|_| trf("BatteryHub {version} is installed.", &[("version", &format!("v{}", r.version))])),
-                None => setup::install(&ed, payload, &log, &st, &c, &progress).map(|_| trf("BatteryHub {version} is installed.", &[("version", &inst::version_label())])),
+            let result = match &release {
+                Some(r) => match setup::install_release(&log, r, &c, &st.dir.join(setup::SETUP_COPY), st.target.as_deref().filter(|_| !st.installed), &progress) {
+                    Ok(setup::ReleaseInstall::HandedOff) => Work::HandedOff,
+                    Ok(setup::ReleaseInstall::Finished) => {
+                        Work::Finished(Ok(trf("BatteryHub {version} is installed.", &[("version", &format!("v{}", r.version))])))
+                    }
+                    Err(e) => Work::Finished(Err(e)),
+                },
+                None => Work::Finished(
+                    setup::install(&ed, payload, &log, &st, &c, &progress)
+                        .map(|_| trf("BatteryHub {version} is installed.", &[("version", &inst::version_label())])),
+                ),
             };
-            target.post(WM_WORK, Work::Finished(r));
+            target.post(WM_WORK, result);
         });
     }
 
@@ -227,6 +238,12 @@ impl Ui {
                 }
             }
             Work::Releases(r) => self.releases = Some(r),
+            Work::HandedOff => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return;
+            }
             Work::Finished(r) => {
                 self.busy = false;
                 self.bar.go(1.0, 200.0);
@@ -260,7 +277,10 @@ impl Ui {
             (Page::Home, ID_UNINSTALL) => self.go(Page::Uninstall),
             (Page::Home, ID_VERSIONS) => self.load_releases(),
             (Page::Home, ID_DESKTOP) => self.choices.desktop = !self.choices.desktop,
-            (Page::Home, ID_AUTOSTART) => self.choices.autostart = !self.choices.autostart,
+            (Page::Home, ID_AUTOSTART) => {
+                self.choices.autostart = !self.choices.autostart;
+                self.choices.keep_autostart = false;
+            }
             (Page::Home, ID_LAUNCH) => self.choices.launch = !self.choices.launch,
             (Page::Versions | Page::Uninstall, ID_BACK) => self.go(Page::Home),
             (Page::Versions, id) if id >= ID_RELEASE => {
@@ -411,7 +431,7 @@ impl Ui {
         };
         b.text(&tr("On this PC"), lf, t.faint, rect(p + ip, y + ip - self.px(2.0), w, self.px(18.0)), DT_LEFT | DT_SINGLELINE);
         b.text(&status, vf, status_c, rect(p + ip, y + ip + self.px(16.0), w - 2 * p - 2 * ip, self.px(22.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let mut where_ = if st.installed { st.dir.display().to_string() } else { trf("Installs to {path}", &[("path", &self.ed.default_dir().display().to_string())]) };
+        let mut where_ = if st.installed { st.dir.display().to_string() } else { trf("Installs to {path}", &[("path", &st.install_dir(&self.ed).display().to_string())]) };
         if st.running {
             where_ += &format!("  ·  {}", tr("running now (it is restarted)"));
         }
@@ -437,6 +457,8 @@ impl Ui {
         x += self.link(b, x, fy, &tr("Other versions..."), ID_VERSIONS);
         if st.installed {
             self.link(b, x, fy, &tr("Uninstall..."), ID_UNINSTALL);
+        } else {
+            self.link(b, x, fy, &tr("Change folder..."), ID_FOLDER);
         }
         let label = match &plan {
             Plan::Install => tr("Install"),
@@ -511,8 +533,10 @@ impl Ui {
                         _ => (String::new(), t.dim),
                     };
                     let tag = if r.prerelease { format!("{tag} ({})", tr("pre-release")) } else { tag };
-                    b.text(&tag, nf, c, rect(rr.left + self.px(100.0), yy, self.px(300.0), row_h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    b.text(&tr("Install"), nf, t.accent, rect(rr.right - self.px(90.0), yy, self.px(78.0), row_h), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    let install_w = self.px(96.0);
+                    let tag_w = (rr.right - rr.left - self.px(116.0) - install_w).max(self.px(120.0));
+                    b.text(&tag, nf, c, rect(rr.left + self.px(100.0), yy, tag_w, row_h), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    b.text(&tr("Install"), nf, t.accent, rect(rr.right - install_w - self.px(12.0), yy, install_w, row_h), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     self.hits.add(rr, id);
                     yy += row_h;
                 }
@@ -560,13 +584,13 @@ impl Ui {
         y += self.px(30.0);
         let lf = self.fonts.get(self.px(12.0), 400, Face::Text);
         let note = if purge {
-            tr("Warning levels, device names, options and the 7-day history are deleted for good.")
+            tr("Warning levels, device names, options and the battery history are deleted for good.")
         } else {
-            tr("They stay, so a later install picks them up again (a few kilobytes).")
+            tr("They stay, so a later install picks them up again.")
         };
         b.text(&note, lf, if purge { t.orange } else { t.faint }, rect(p + self.px(34.0), y, w - 2 * p - self.px(40.0), self.px(36.0)), DT_LEFT | DT_WORDBREAK);
         let fy = self.footer_y(h) + dy;
-        let bw = self.px(120.0);
+        let bw = self.px(136.0);
         self.btn(b, rect(w - p - bw, fy, bw, self.px(32.0)), &tr("Uninstall"), true, ID_CONFIRM_UNINSTALL, true);
         self.btn(b, rect(w - p - bw - self.px(8.0) - self.px(96.0), fy, self.px(96.0), self.px(32.0)), &tr("Cancel"), false, ID_BACK, true);
     }
@@ -733,8 +757,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_LBUTTONUP => {
                 let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-                if let Some(id) = with(|u| u.hits.at(x, y)).flatten() {
-                    with(|u| u.click(id));
+                match with(|u| u.hits.at(x, y)).flatten() {
+                    // Outside `with`: the dialog runs a message loop, and the window paints meanwhile.
+                    Some(ID_FOLDER) => {
+                        if let Some(dir) = pick_folder(hwnd).as_deref().and_then(setup::own_folder) {
+                            with(|u| {
+                                u.st.target = Some(dir);
+                                u.invalidate();
+                            });
+                        }
+                    }
+                    Some(id) => {
+                        with(|u| u.click(id));
+                    }
+                    None => {}
                 }
                 LRESULT(0)
             }
@@ -788,6 +824,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// Windows' own folder dialog.
+fn pick_folder(owner: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        dialog.Show(Some(owner)).ok()?;
+        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(Into::into)
+    }
+}
+
 /// Runs the setup window. Returns the process exit code (0 = done or closed, 1 = failed).
 pub fn run(ed: Edition, payload: &'static [u8], o: &Opts) -> i32 {
     unsafe {
@@ -798,7 +850,7 @@ pub fn run(ed: Edition, payload: &'static [u8], o: &Opts) -> i32 {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>())).unwrap_or_default(),
+            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
             lpszClassName: CLASS,
             ..Default::default()
         };
@@ -823,7 +875,7 @@ pub fn run(ed: Edition, payload: &'static [u8], o: &Opts) -> i32 {
         };
         let theme = Theme::current();
         gui::style_frame(hwnd, &theme);
-        let st = setup::read_state(&ed);
+        let st = State { target: o.dir.clone(), ..setup::read_state(&ed) };
         let choices = setup::default_choices(&st, o);
         let ui = Ui {
             hwnd,

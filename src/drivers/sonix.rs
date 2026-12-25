@@ -21,6 +21,9 @@
 //!   request  AA 10 18 00 ...
 //!   reply    55 10 18 00 00 ... [25] = level %, [26] = 1 full on the cable, 2 charging
 //!
+//! It is asked the same way on 05AC:024F: a USB capture of the maker's software with a GANSS
+//! GS3104T-PRO shows `AA 10 18` on that collection answered with 77 % (#968).
+//!
 //! That is the first third of the vendors' 56-byte transfer. All of it is sent, as BatteryMonitor
 //! does (github.com/JKWTCN/BatteryMonitor, MIT, AulaHidProvider.cpp, tested there on an F87 Pro V2):
 //! `AA 10 18 18`, then `AA 10 08 30 00 00 01` (the last one flagged). It is also asked when 20 01
@@ -41,7 +44,7 @@ use crate::util::{Deadline, hex4};
 /// documented dongles; the others are the list of the original C++ BatteryHub 1.1.1 (GPL-3.0,
 /// src/drivers/sonix.cpp), most of them marked there as untested on hardware. 342D:E411 is not here:
 /// gsky.rs reads it.
-const DONGLES: [(u16, u16, i32); 40] = [
+const DONGLES: [(u16, u16, i32); 73] = [
     (0x05AC, 0x024F, 3),
     (0x0C45, 0xFEFE, 3),
     (0x0C45, 0xFDFD, 3),
@@ -82,13 +85,47 @@ const DONGLES: [(u16, u16, i32); 40] = [
     (0x342D, 0xEA80, -1), // IO Custom 68 (#658)
     (0x36B0, 0x2003, -1), // wireless 2.4G dongle
     (0x362D, 0xD107, -1), // JZM5
+    (0x342D, 0xE494, -1), // ILOVBEE B98 (#1205)
+    // Device requests in the original's list, with the same collection; not tried on hardware.
+    (0x362D, 0x1310, -1), // QingNiao 75
+    (0x362D, 0x1313, -1), // QingLong 4.0
+    (0x362D, 0x1316, -1), // Qingniao 75 HE
+    (0x362D, 0x1329, -1), // QingLong JT Ultra 8K
+    (0x362D, 0x132B, -1), // QingLong 4.0 Ultra 8K
+    (0x362D, 0x150C, -1), // JamesDonkey A3 HE
+    (0x36B0, 0x300E, -1), // EVO80
+    (0x36B0, 0x30A9, -1), // EVO75
+    (0x36B0, 0x30C3, -1), // ESSENTIAL75W
+    (0x36B0, 0x30CC, -1), // CIDOO QK75
+    (0x36B0, 0x30DB, -1), // Impact 80 JIS
+    (0x19F5, 0x3265, -1), // NuPhy Air96 V2
+    (0x342D, 0xE40B, -1), // Terra Nova 2.4G
+    (0x1EA7, 0xCED3, -1), // Zoom75 ireless
+    (0x222C, 0x111C, -1), // Jiffy 75 LP
+    (0x28E9, 0x3199, -1), // MMD KM40
+    (0x28E9, 0xCB0C, -1), // Bread65V2
+    (0x28E9, 0xCB66, -1), // HY64_V2_2.4G
+    (0x3869, 0x63E1, -1), // IQUNIX EV63
+    (0x3869, 0x7C18, -1), // IQUNIX EV63
+    (0x379A, 0x0303, -1), // Rockfall 3 Wireless
+    (0x514B, 0x4D02, -1), // QK80 MK2
+    (0xA1C3, 0xB0BB, -1), // ONIONITE87_2.4G
+    (0x342D, 0xE406, -1), // 87C 2.4G dongle
+    (0x342D, 0xE421, -1), // CHUNRI87
+    (0x342D, 0xE453, -1), // RK 2.4G dongle
+    (0x342D, 0xE4D2, -1), // MonsGeek M1 V5 VIA
+    (0x342D, 0xE4D3, -1), // MonsGeek M2 V5 VIA
+    (0x342D, 0xE4E3, -1), // Akko Gem 01 VIA
+    (0x342D, 0xE50A, -1), // 2.4G Wireless Rx
+    (0x342D, 0xE538, -1), // Lucky65 V3
+    (0x342D, 0xE543, -1), // S21
 ];
 const LEN: usize = 32;
 const REPLY_MS: u64 = 800;
 /// Only this receiver also gets the second read below.
-const INFO_DONGLE: (u16, u16) = (0x0C45, 0xFEFE);
+const INFO_DONGLES: [(u16, u16); 2] = [(0x0C45, 0xFEFE), (0x05AC, 0x024F)];
 /// The second read has answered since the start.
-static INFO_ANSWERS: AtomicBool = AtomicBool::new(false);
+static INFO_ANSWERS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// The output report, report id 0 first.
 pub fn request() -> [u8; LEN + 1] {
@@ -150,18 +187,16 @@ fn read_info(d: &HidDev) -> Option<(u8, bool)> {
 /// `(level, charging)`; level 0 = keyboard off, out of range or not in 2.4G mode.
 fn read(c: &HidColl) -> Option<(u8, bool)> {
     let d = HidDev::open(c)?;
-    let info = (c.vid, c.pid) == INFO_DONGLE;
-    if info && INFO_ANSWERS.load(Ordering::Relaxed) {
+    let info = INFO_DONGLES.iter().position(|&d| d == (c.vid, c.pid));
+    if info.is_some_and(|i| INFO_ANSWERS[i].load(Ordering::Relaxed)) {
         return read_info(&d);
     }
     // The first request can go unanswered while the 2.4 GHz link wakes up.
     let basic = query(&d).or_else(|| query(&d)).map(|level| (level, false));
-    if !info || basic.is_some_and(|b| b.0 > 0) {
-        return basic;
-    }
+    let Some(i) = info.filter(|_| !basic.is_some_and(|b| b.0 > 0)) else { return basic };
     let second = read_info(&d);
     if second.is_some() {
-        INFO_ANSWERS.store(true, Ordering::Relaxed);
+        INFO_ANSWERS[i].store(true, Ordering::Relaxed);
     }
     second.or(basic)
 }
@@ -262,6 +297,9 @@ mod tests {
         r[..3].copy_from_slice(&[0x55, 0x10, 0x18]);
         r[25] = 0x27; // the IO Type 84 Pro owner's 39 %
         assert_eq!(parse_info(&r), Some((39, false)));
+        // The GANSS GS3104T-PRO's reply on 05AC:024F (#968): 77 %.
+        let ganss = [0x55, 0x10, 0x18, 0, 0, 0, 0, 0, 0x40, 0, 0, 0x0C, 0xAC, 0x05, 0x4F, 0x02, 0x08, 0x01, 0xFF, 0xFF, 0x06, 0, 0x01, 0, 0x02, 0x4D, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_info(&ganss), Some((77, false)));
         r[26] = 2;
         assert_eq!(parse_info(&r), Some((39, true)));
         r[25] = 0;
