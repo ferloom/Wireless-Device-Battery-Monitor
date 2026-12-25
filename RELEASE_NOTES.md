@@ -54,7 +54,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **Ping**, a new official add-on by [KimberlyWay](https://github.com/KimberlyWay): the ping of up to eight servers on the taskbar, with a card that has a bar for every answer. It pings only the servers on your list; at first these are Cloudflare's, Google's and Quad9's. As a ring it fills up to 100 ms (or what you choose) and turns red above that.
 - **A finished add-on for a device to start from:** [addons/examples/logitech-g-pro-2-lightspeed](addons/examples/logitech-g-pro-2-lightspeed) is a driver for that mouse: battery, DPI levels and polling rate.
 - **Bars for every widget:** the disk, the other readings and the microphone can be shown with a bar like a battery, and in the style with the icon above the number all numbers stand on one line.
-- **Widgets as wide as what they show:** no empty place beside `0%` any more. A widget grows and shrinks smoothly with its number and the ones beside it move along; behind a full-screen program they wait until it is gone.
+- **Widgets as wide as what they show:** no empty place beside `0%` any more. A widget grows and shrinks smoothly with its number and the ones beside it move along; behind a full-screen program they wait until it is gone. A new icon beside the clock moves all of them together; one used to stay behind for a moment, under its neighbour.
 - **Add-ons:** *Check for updates* says what it found right in the list, with *Update* beside an add-on that has a new version.
 - **The ARM64 setup** no longer needs the Visual C++ Redistributable.
 - **Numbers for equal icons:** when two add-on widgets have the same icon, each gets a small number in it (#1307).

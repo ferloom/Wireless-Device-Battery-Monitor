@@ -6282,6 +6282,11 @@ impl App {
             }
             // Not enough room beside this taskbar's task buttons: rings, else hidden (see tick).
             let Some(room) = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay) else {
+                // The icons are being read anew (a tray icon came): it goes along with the widgets
+                // beside it, which would move onto it, unless something is known to be there.
+                if IsWindowVisible(strip).as_bool() && batteryhub::tray_probe::has_room(&self.icon_spans(bar, br), left, left + size.cx) {
+                    self.show_mirror_at(bar, strip, left, top, size);
+                }
                 return true;
             };
             if !sensor {
@@ -6692,7 +6697,13 @@ impl App {
             } else {
                 self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay)
             };
-            let Some(room) = room else { return };
+            let Some(room) = room else {
+                // Along with the widgets beside it, as in place_mirror.
+                if IsWindowVisible(self.strip).as_bool() && batteryhub::tray_probe::has_room(&self.icon_spans(self.taskbar, bar), left, left + self.mv.size.cx) {
+                    self.place_strip_at(left, top, (tr, bar, left));
+                }
+                return;
+            };
             self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
             if room {
                 self.no_room_since = None;
