@@ -296,6 +296,10 @@ These make a device. With them it has its card, history, charts, warnings and ti
 | `kind` | `"Mouse"`, `"Headset"`, `"Keyboard"`, ... |
 | `percent` | 0 to 100. **The time left is worked out from this alone**, so say the level the device gives, not a smoothed or guessed one |
 
+Write none of it down: ask the device for its name, type and serial number (the best `key`), and Windows for
+how it is connected and its VID/PID. Then the add-on also fits the next model, two of them at once, and the
+same one on its cable.
+
 ### 4. Choose what else it has
 
 Take the lines that your device can do, leave the others out. BatteryHub shows exactly what you say.
