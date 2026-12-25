@@ -3,12 +3,9 @@
 <h1 align="center">BatteryHub v3.1</h1>
 
 <p align="center">
-<b>An ultra-lightweight Rust implementation of BatteryHub for Windows.</b><br>
-Battery levels of your wireless mouse, headset, keyboard and controller, right on the taskbar,<br>
-in <b>about 1.5 MB of RAM</b> without add-ons.
+<b>Battery levels of your wireless mouse, headset, keyboard and controller, right on the Windows taskbar.</b><br>
+An ultra-lightweight Rust program: <b>about 1.5 MB of RAM</b> without add-ons.
 </p>
-
-<h3 align="center">🌐 <a href="https://ferloom.lol/batteryhub/">Website: ferloom.lol/batteryhub</a></h3>
 
 <p align="center">
 <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/ferloom/Wireless-Device-Battery-Monitor?label=download&logo=windows" alt="Latest release"></a>
@@ -20,18 +17,12 @@ in <b>about 1.5 MB of RAM</b> without add-ons.
 <a href="https://ferloom.lol/donate"><img src="https://img.shields.io/badge/support-donate-191C1F" alt="Support BatteryHub"></a>
 </p>
 
-<h3 align="center">Authors</h3>
-
-<table align="center">
-<tr>
-<td align="center" width="190"><a href="https://github.com/ferloom"><img src="https://github.com/ferloom.png?size=96" width="64" height="64" alt="ferloom"><br><b>ferloom</b></a><br><sub>Main creator and developer</sub></td>
-<td align="center" width="190"><a href="https://github.com/s1xrr"><img src="https://github.com/s1xrr.png?size=96" width="64" height="64" alt="s1xrr"><br><b>s1xrr</b></a><br><sub>UI creator, helps develop device support</sub></td>
-<td align="center" width="190"><a href="https://github.com/ner0nch"><img src="https://github.com/ner0nch.png?size=96" width="64" height="64" alt="ner0nch"><br><b>ner0nch</b></a><br><sub>UI creator, helps develop device support</sub></td>
-<td align="center" width="190"><b>Claude</b><br><sub>AI developer (Anthropic)</sub></td>
-</tr>
-</table>
-
-<p align="center">...and <a href="#contributors">everyone who helped</a> with code, devices and tests.</p>
+<h3 align="center">
+<a href="../../releases/latest">⬇ Download</a> &nbsp;·&nbsp;
+<a href="https://ferloom.lol/batteryhub/">🌐 Website</a> &nbsp;·&nbsp;
+<a href="https://ferloom.lol/batteryhub/devices-list">🖱 Supported devices</a> &nbsp;·&nbsp;
+<a href="https://discord.gg/aVp2E7a9tb">💬 Discord</a>
+</h3>
 
 <p align="center">
 <img src="res/screenshot-dashboard.png" width="760" alt="The dashboard: four devices with their levels and charts, the chosen mouse at 30%, 30 h left, and its last 24 hours"><br><br>
@@ -48,8 +39,6 @@ in <b>about 1.5 MB of RAM</b> without add-ons.
 </p>
 </details>
 
-<p align="center"><b>Questions, ideas or help: join the <a href="https://discord.gg/aVp2E7a9tb">BatteryHub Discord</a>.</b></p>
-
 > [!CAUTION]
 > ## BatteryHub is FREE. Never pay for it.
 > **BatteryHub is free and will always stay free. Nobody should ever pay for it.**
@@ -60,19 +49,16 @@ in <b>about 1.5 MB of RAM</b> without add-ons.
 >
 > The only official place to get it is this GitHub page: **[download the latest release](../../releases/latest)**. A [tip](https://ferloom.lol/donate) is always voluntary, never required.
 
-> [!IMPORTANT]
-> **This is a recode of krisgfx9/Wireless-Device-Battery-Monitor** (the C++ BatteryHub by krisgfx9), not a fork and not the original.
-> It rewrites the original in Rust. The idea, the look of the taskbar strip and the device protocols all come from the original project, and the credit for them goes to its authors.
->
-> **The original is back on GitHub:** [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). The krisgfx9 account, suspended on 22 November 2026, has been restored. The original author also has the [original C++ BatteryHub's Discord](https://discord.gg/NcjNt4yE3q).
->
-> This recode is still **not the original**, but it **is supported and will stay supported**: it keeps being developed and updated, with new devices added from [device requests](../../issues).
-
----
-
 ## Contents
 
-[Download](#download) · [Support the project](#support-the-project) · [Problem with a new version?](#problem-with-a-new-version-downgrade-and-report-it) · [Features](#features) · [Using it](#using-it) · [Your own language](#translations-create-your-own-language) · [Setup](#setup-install--update--uninstall) · [Resource usage vs. the original](#resource-usage-vs-the-original) · [Taskbar compatibility](#taskbar-compatibility) · [Supported devices](#supported-devices) · [Testing](#testing) · [Building](#building-from-source) · [Code signing policy](#code-signing-policy) · [Privacy](#privacy) · [Contributors](#contributors) · [License](#license)
+| Start here | More | For developers |
+|---|---|---|
+| [Download](#download) | [Your own language](#translations-create-your-own-language) | [Write an add-on](docs/ADDONS.md) |
+| [Features](#features) | [Setup and files](#setup-install--update--uninstall) | [Building](#building-from-source) |
+| [Using it](#using-it) | [Taskbar compatibility](#taskbar-compatibility) | [Testing](#testing) |
+| [Supported devices](#supported-devices) | [Resource usage](#resource-usage-vs-the-original) | [Code signing policy](#code-signing-policy) |
+| [Problem with a new version?](#problem-with-a-new-version-downgrade-and-report-it) | [Privacy](#privacy) | [License](#license) |
+| [Support the project](#support-the-project) | [Authors](#authors) | [Contributors](#contributors) |
 
 ## Download
 
@@ -84,92 +70,113 @@ Get **`BatteryHub-Taskbar-Setup-v3.1.exe`** (or the ARM64 one, see below) from t
 - It does not interfere with the original C++ BatteryHub if you have that installed too.
 - **Signed:** the program, the setup and the official add-ons are code-signed (see the [code signing policy](#code-signing-policy)). The certificate is new, so SmartScreen may still ask at first: *More info* → *Run anyway*.
 
-## Support the project
-
-BatteryHub is free and stays free. It is made by one person in their spare time, and every new device, fix and update takes hours of reading protocols and testing.
-
-If BatteryHub is useful to you, a small tip helps a lot: it **lets me spend more time on it, so new devices and updates come faster**, and it supports me directly. Any amount is appreciated, thank you!
-
-<p align="center">
-<a href="https://ferloom.lol/donate"><img src="https://img.shields.io/badge/Donate-Support%20BatteryHub-191C1F?style=for-the-badge" alt="Support BatteryHub" height="40"></a><br>
-<sub>Opens <a href="https://ferloom.lol/donate">ferloom.lol/donate</a></sub>
-</p>
-
-Not able to tip? Reporting a device, testing a new version or sharing BatteryHub helps just as much.
-
-## Problem with a new version? Downgrade and report it
-
-If something breaks after an update, you can always go back to an older version:
-
-- **From v1.6 on:** right-click BatteryHub → *Install another version...* (or *Other versions...* in the setup window) lists every release from GitHub; pick one and click **Go back to ...**. It is downloaded and checked against its SHA-256 checksum like an update.
-- **By hand:** open [**Releases**](../../releases), download the setup of an earlier version (e.g. `BatteryHub-Taskbar-Setup-v1.5.exe`) and run it. It finds the newer version you have installed and offers to reinstall with its own (older) version.
-
-Your warning levels, device names, options and battery history are kept either way.
-
-*Check for updates* never offers an older version, so the downgrade stays in place until you update again. Versions before v1.1 do not have *Check for updates*; to come back later, run the newer setup.
-
-**Please also report the problem** in [**Issues**](../../issues/new) so it can be fixed in the next version. It helps to include:
-
-- the version that has the problem and the one that works (both are shown at the top of the setup window);
-- Windows version and taskbar (Windows 11, Windows 10, ExplorerPatcher: normal or small taskbar);
-- your devices (e.g. "Logitech PRO 2 LIGHTSPEED on its receiver", "AirPods over Bluetooth");
-- what happened and what you expected, ideally with a screenshot of the taskbar.
-
 ## Features
 
+<table>
+<tr>
+<td width="50%" valign="top"><b>🔋 On the taskbar</b><br>Each device is a widget of its own: an icon with a percentage, a ring, a bar or two lines. Drag it anywhere, on any monitor.</td>
+<td width="50%" valign="top"><b>📈 Hover card and dashboard</b><br>Time left, the last 12 hours and a forecast of the next 12. A year of history, sessions and statistics.</td>
+</tr>
+<tr>
+<td valign="top"><b>🔔 Alerts</b><br>A warning level per device, a notification, a sound, and an evening reminder to charge.</td>
+<td valign="top"><b>🖱 Device settings</b><br>DPI, polling rate, lift-off and sleep for many mice, noise cancelling on Sony headphones, button and stick tests.</td>
+</tr>
+<tr>
+<td valign="top"><b>🧩 Add-ons</b><br>Music with lyrics, microphone, CPU / GPU / RAM / network / disk, ping, or <a href="docs/ADDONS.md">one of your own</a>.</td>
+<td valign="top"><b>🎨 Yours</b><br>28 colour themes, 23 languages, your own icons, and no telemetry, accounts or ads.</td>
+</tr>
+</table>
+
+**All of it, in detail:**
+
+<details>
+<summary><b>On the taskbar (19)</b></summary>
+
 - **On the taskbar, next to the clock:** one icon and percentage per device (`🎧 27%  🖱 96%`), in the original's look (Segoe Fluent Icons, Segoe UI Variable, ClearType), following light / dark mode and DPI; optionally a small **connection icon** on the corner of the ring, or right after the percentage in the other styles (Wi-Fi with a bolt for LIGHTSPEED, Wi-Fi for Wi-Fi / 2.4 GHz, the Bluetooth logo for BT, plus USB / HID icons); it fades in when switched on. You can also use **your own ICO / PNG icon** per device.
-- **Hover a device** for a card with its name, level, **estimated time left** (or time to full while charging), connection and a chart of the **last 12 hours with now in the middle and a forecast of the next 12** (dashed; charging in blue), fading in and cross-fading between devices like the taskbar's window previews; the widget lights up like the taskbar's own buttons. *Card on click* (#439) is a separate option: it pins the card with a left click whatever the hover setting is, and the hover highlight goes off while the card is pinned or the mouse leaves.
-- **Two connections of one device** (e.g. Bluetooth and 2.4 GHz of the same keyboard) can be joined from the device menu: one reading wins, and both connections share one history and statistics (#644). They can be separated again at any time, which brings back their settings and their history from before the join; joining two different kinds of device asks with a warning first. When two live connections show the same name, the app offers that join once per pair; the offer can be turned off in any device's right-click menu.
-- **Move the mouse onto the card** and it stays open: along the chart it shows the time to the minute with the level then and its change over the hour before (the mouse wheel steps one minute), measured in the past and forecast ahead. The estimate is made from what has been measured so far, from a 2% drop over half an hour on, and gets more exact over time; once there is an hour of data with a 5% drop, the average of all measured stretches on battery is used, in which a stretch counts half as much for every week it lies back, so the figure follows how the device is used now. Readings that disagree have rules too: a sudden jump of the level (over 10% at once on a device that moves in small steps) is not counted as use, with three stretches or more one that drains over three times faster or slower than usual is left out, and when the rest still differs a lot the dashboard gives the time left with its range.
-- **Earbuds** (AirPods, SteelSeries GameBuds): their own icon, with the bud that does not report (in its case, or off) greyed out; the taskbar shows both levels, or, from the device menu (*Earbuds battery layout*), left and right apart, with bars, in two lines (ring style: two rings) or only the lower percentage; the card shows each bud's level next to the name (`L 80%  R 75%`) and a chart per bud (left over right), and so does the dashboard. AirPods are re-read every 10 s, so a bud taken out of the case shows within seconds.
-- **Evening charging reminder** (off by default: *Settings* → *System* → *Evening charging reminder*): from the hour you choose (16:00–23:00) until 4 in the morning it tells you once which device is at or below your level (20–70%) and not charging. *Not while playing* and *Not while watching a video* (both **on**) hold it back until the game or the video is over, and it waits until you are at the computer; a voice call does not hold it back.
 - **Each device as its own widget**: the mouse, the headset and every other device get a widget of their own, to drag anywhere on its own. A widget you put somewhere by hand makes way for the taskbar's icons and comes back when they leave.
 - **Move several at once** (*Settings* → *Taskbar* → *Move several at once*): tick the widgets, then pick where they go (right, next to the icons, left, before the icons) or *Where I click*, which makes them follow the mouse side by side until you click. *Reset widget positions* in the same menu puts every widget back next to the clock.
-- **Device dashboard** (right-click a device → *Dashboard...*): a bar of all devices at the top to switch between them, level and state, a 24 h / 3-day / 7-day / 30-day / 1-year chart with charging marked, the charge and discharge sessions, and statistics (typical battery life, time left, charge and discharge rates per hour). Where there is too little data it says so instead of guessing.
-- **A year of battery history:** one point per change (in the last 30 days at least every 10 minutes), kept for a year, in `%LOCALAPPDATA%\BatteryHub\Taskbar\History.bin`. Times when BatteryHub was not running are crossed by a dashed line: nothing is filled in. Statistics and the time left come from the last 30 days. Times are stored in UTC and shown in the time zone Windows is set to, so moving to another country or a daylight-saving switch does not shift the history.
-- **Rename a device** (shown everywhere in BatteryHub only; the device itself is not changed).
-- **Battery alerts** let you choose a Windows notification threshold per device (5% by default) independently of the icon colour, or turn the notification off. XInput controllers can also use a configurable vibration alert with a test button.
 - **Charging at a glance:** green ⚡ while charging, blue ⚡ at 100%, red percentage at or below the device's warning level (earbuds: each bud on its own).
 - **Colour by level** (optional, *Settings* → *Widget* → *Colour by level*): the percentage and the ring's arc turn green, yellow or red with the level: red at or below the device's warning level, yellow up to twice it, green above (with the default 15%: 0–15 / 16–30 / 31–100%). The icon keeps its own colour and on power the bolt stays green / blue; earbuds: each bud on its own.
-- **Per-device warning level:** 50 / 40 / 30 / 20 / 15 / 10 / 5%.
-- **Reacts at once** when a receiver, cable or Bluetooth device connects or disconnects, and within ~10 s when a headset on a 2.4 GHz dongle is switched on or off.
-- **Refresh interval** of 1 / 5 / 10 / 30 minutes or 1 hour.
 - **More monitors:** show the widget on all monitors, the main one only, or only one other monitor; on every taskbar it sits right next to that taskbar's clock and appears at the same moment.
 - **Notification-area icons instead** (optional): one icon per device that Windows itself places, so it can be dragged between other tray icons and never overlaps other taskbar widgets.
+- **Widgets anywhere:** drag a widget off the taskbar onto the desktop, join several into one, lock them, show them on every monitor or hide them in full screen. Drag one back to the taskbar to return it.
+- **Next to other taskbar widgets:** when another program places its own widget in the taskbar (network or CPU meters...), BatteryHub sits left of it instead of on top of it. The same goes for the taskbar's own items next to the clock, such as the Windows widgets (weather) button when the taskbar icons are aligned left; it never moves past the task buttons.
+- **Keep a device on the taskbar when it disconnects** (device menu, off by default): it stays, dimmed, with its last level.
+- **Not enough room:** the widget first switches to the narrower ring style; only when that does not fit either does it hide, and with no room on any taskbar the levels become notification-area icons.
+- **Different widgets per monitor:** with *Mirror other widgets* off, each monitor's widget has its own place, order, style, background, connection icons, CPU / GPU / RAM and shown devices.
+- **Position and background:** move the widget further from the clock or up / down (presets, or in 10 px steps), and an optional plate behind it for transparent taskbars.
+- **Hide a device from the taskbar** (per device, from its menu): BatteryHub keeps monitoring it for battery alerts and history and lists it in the menu.
+- **Your order:** drag a device along the widget to another place (the others slide aside), or use *Move left / Move right* in its menu; every device keeps its place, and a device seen for the first time starts on the far left.
+- **Not enough room on the taskbar?** When the widget would cover task buttons, it hides on that taskbar (each monitor on its own); when no taskbar has room, the levels move to notification-area icons, said in a notification the first time only, and the widget comes back as soon as there is room.
+- **Windows 11 style menu:** the right-click menu is drawn like Windows 11's own context menus, dark or light like the taskbar.
+- **Left or right taskbar** (Windows 11): the widget becomes a column above the notification area, and the hover card opens beside the taskbar.
+- **Safe fallback** to notification-area icons on an unknown Explorer layout.
+
+</details>
+
+<details>
+<summary><b>Hover card, history and dashboard (6)</b></summary>
+
+- **Hover a device** for a card with its name, level, **estimated time left** (or time to full while charging), connection and a chart of the **last 12 hours with now in the middle and a forecast of the next 12** (dashed; charging in blue), fading in and cross-fading between devices like the taskbar's window previews; the widget lights up like the taskbar's own buttons. *Card on click* (#439) is a separate option: it pins the card with a left click whatever the hover setting is, and the hover highlight goes off while the card is pinned or the mouse leaves.
+- **Move the mouse onto the card** and it stays open: along the chart it shows the time to the minute with the level then and its change over the hour before (the mouse wheel steps one minute), measured in the past and forecast ahead. The estimate is made from what has been measured so far, from a 2% drop over half an hour on, and gets more exact over time; once there is an hour of data with a 5% drop, the average of all measured stretches on battery is used, in which a stretch counts half as much for every week it lies back, so the figure follows how the device is used now. Readings that disagree have rules too: a sudden jump of the level (over 10% at once on a device that moves in small steps) is not counted as use, with three stretches or more one that drains over three times faster or slower than usual is left out, and when the rest still differs a lot the dashboard gives the time left with its range.
+- **Earbuds** (AirPods, SteelSeries GameBuds): their own icon, with the bud that does not report (in its case, or off) greyed out; the taskbar shows both levels, or, from the device menu (*Earbuds battery layout*), left and right apart, with bars, in two lines (ring style: two rings) or only the lower percentage; the card shows each bud's level next to the name (`L 80%  R 75%`) and a chart per bud (left over right), and so does the dashboard. AirPods are re-read every 10 s, so a bud taken out of the case shows within seconds.
+- **Device dashboard** (right-click a device → *Dashboard...*): a bar of all devices at the top to switch between them, level and state, a 24 h / 3-day / 7-day / 30-day / 1-year chart with charging marked, the charge and discharge sessions, and statistics (typical battery life, time left, charge and discharge rates per hour). Where there is too little data it says so instead of guessing.
+- **A year of battery history:** one point per change (in the last 30 days at least every 10 minutes), kept for a year, in `%LOCALAPPDATA%\BatteryHub\Taskbar\History.bin`. Times when BatteryHub was not running are crossed by a dashed line: nothing is filled in. Statistics and the time left come from the last 30 days. Times are stored in UTC and shown in the time zone Windows is set to, so moving to another country or a daylight-saving switch does not shift the history.
+- **Reset measurements** of a device (its menu, or the dashboard): after a warning, its history and statistics are deleted and measuring starts again.
+
+</details>
+
+<details>
+<summary><b>Alerts (3)</b></summary>
+
+- **Evening charging reminder** (off by default: *Settings* → *System* → *Evening charging reminder*): from the hour you choose (16:00–23:00) until 4 in the morning it tells you once which device is at or below your level (20–70%) and not charging. *Not while playing* and *Not while watching a video* (both **on**) hold it back until the game or the video is over, and it waits until you are at the computer; a voice call does not hold it back.
+- **Battery alerts** let you choose a Windows notification threshold per device (5% by default) independently of the icon colour, or turn the notification off. XInput controllers can also use a configurable vibration alert with a test button.
+- **Per-device warning level:** 50 / 40 / 30 / 20 / 15 / 10 / 5%.
+
+</details>
+
+<details>
+<summary><b>Devices and their settings (12)</b></summary>
+
+- **Two connections of one device** (e.g. Bluetooth and 2.4 GHz of the same keyboard) can be joined from the device menu: one reading wins, and both connections share one history and statistics (#644). They can be separated again at any time, which brings back their settings and their history from before the join; joining two different kinds of device asks with a warning first. When two live connections show the same name, the app offers that join once per pair; the offer can be turned off in any device's right-click menu.
+- **Rename a device** (shown everywhere in BatteryHub only; the device itself is not changed).
+- **Reacts at once** when a receiver, cable or Bluetooth device connects or disconnects, and within ~10 s when a headset on a 2.4 GHz dongle is switched on or off.
+- **Refresh interval** of 1 / 5 / 10 / 30 minutes or 1 hour.
+- **Mouse settings** in the device's window, for mice whose protocol is known: DPI stages, polling rate, lift-off distance, auto sleep and the low battery threshold. Only what the mouse offers on its current connection is shown, and a value counts as changed once the mouse confirms it. Most models were not tried on hardware here.
+- **Keyboard settings:** key mapping and lighting on a PMO Wave 75 (over USB with its VIA firmware) and the MCHOSE G75 PRO V2.
+- **Sony headphones:** noise cancelling, ambient sound or off, from the device's window.
+- **Tests** for a mouse, a keyboard and a gamepad: buttons, scrolling, chatter, polling rate, stick drift. Input is read only while the window is in front.
+- **Gone devices are forgotten:** a device not connected for 7 days loses its history, place, name and settings, so a device plugged in once does not stay around.
+- **Delete device** (dashboard, disconnected devices): after a warning, BatteryHub forgets the device altogether: its history, statistics and settings. If it connects again, it shows up as new.
+- **Request support for a device** from the menu: pick a device that is not shown; the request is copied with what is needed to add it, and the device-requests forum on [Discord](https://discord.gg/ST5YWwcCxb) opens: make a new post for the device and paste it there.
+- **Mouse DPI** on the hover card (Razer, Logitech), shown when the mouse is awake; *Settings → System → Mouse DPI on the hover card* turns it off, and mice are then not asked for it; *Show DPI on the hover card* in a mouse's own menu hides it for that mouse only. Razer: the on-board stages as chips, the one in use highlighted; a left click switches to a stage, a right click → *Modify DPI* edits its value (100–20000, stored on the mouse); tried on a Viper Ultimate by its author. Logitech (HID++ `2201` / `2202`, as [Solaar](https://github.com/pwr-Solaar/Solaar) uses them): the DPI in use next to 400 / 800 / 1600 / 3200, as far as the mouse supports them; a click sets one, *Modify DPI* takes any value (the nearest supported one is used). New and not tried on a Logitech mouse here; a mouse running its on-board profile may refuse the change.
+
+</details>
+
+<details>
+<summary><b>Add-ons (2)</b></summary>
+
 - **Add-ons** (*Add-ons* in BatteryHub's window), each switched on, updated and removed on its own:
   - **Components:** CPU, GPU, RAM, temperatures, network speed and how busy the disk is, each a widget of its own with a card of the last five minutes. GPU load is the busiest engine of any graphics card, as Windows counts it for Task Manager; network speed counts active hardware adapters, without counting a VPN's virtual adapter twice.
   - **Music:** what is playing, with the player's buttons, in four looks off the taskbar or on the whole screen, and the song's lyrics if you switch them on.
   - **Microphone:** a click mutes and unmutes it.
   - **Ping:** the ping of up to eight servers of yours, the slowest or each, with a card that has a bar for every answer. The list of servers is in its menu. Made by [KimberlyWay](https://github.com/KimberlyWay).
   - **Your own:** an add-on is a small program in any language that tells BatteryHub what to show. The guide is [docs/ADDONS.md](docs/ADDONS.md). Unofficial add-ons are not checked by BatteryHub: use only those you trust.
-- **Widgets anywhere:** drag a widget off the taskbar onto the desktop, join several into one, lock them, show them on every monitor or hide them in full screen. Drag one back to the taskbar to return it.
-- **Mouse settings** in the device's window, for mice whose protocol is known: DPI stages, polling rate, lift-off distance, auto sleep and the low battery threshold. Only what the mouse offers on its current connection is shown, and a value counts as changed once the mouse confirms it. Most models were not tried on hardware here.
-- **Keyboard settings:** key mapping and lighting on a PMO Wave 75 (over USB with its VIA firmware) and the MCHOSE G75 PRO V2.
-- **Sony headphones:** noise cancelling, ambient sound or off, from the device's window.
-- **Tests** for a mouse, a keyboard and a gamepad: buttons, scrolling, chatter, polling rate, stick drift. Input is read only while the window is in front.
-- **28 colour themes**, 14 dark and 14 light, for the cards and windows.
-- **Next to other taskbar widgets:** when another program places its own widget in the taskbar (network or CPU meters...), BatteryHub sits left of it instead of on top of it. The same goes for the taskbar's own items next to the clock, such as the Windows widgets (weather) button when the taskbar icons are aligned left; it never moves past the task buttons.
 - **CPU and GPU temperatures** (in the *Components* add-on, off by default). The processor's temperature is not something Windows offers. Switching it on asks once for administrator rights: the add-on then installs the [PawnIO](https://pawnio.eu) driver with winget (unless you have it), in a window that shows the progress; if winget fails, it offers to open pawnio.eu so you can install the driver yourself, and a small helper in Program Files that only reads the temperature and runs only while the temperature is shown (AMD Zen and Intel; on ARM there is no driver to install: Windows' own thermal zones are read; *Remove the CPU temperature driver...* in the widget's menu or uninstalling BatteryHub removes both, PawnIO only if BatteryHub installed it). The graphics card's is read from Windows' graphics kernel, as Task Manager shows it, while the adapter is powered on and doing work.
-- **Keep a device on the taskbar when it disconnects** (device menu, off by default): it stays, dimmed, with its last level.
-- **Not enough room:** the widget first switches to the narrower ring style; only when that does not fit either does it hide, and with no room on any taskbar the levels become notification-area icons.
-- **Different widgets per monitor:** with *Mirror other widgets* off, each monitor's widget has its own place, order, style, background, connection icons, CPU / GPU / RAM and shown devices.
-- **Position and background:** move the widget further from the clock or up / down (presets, or in 10 px steps), and an optional plate behind it for transparent taskbars.
+
+</details>
+
+<details>
+<summary><b>The program itself (6)</b></summary>
+
+- **28 colour themes**, 14 dark and 14 light, for the cards and windows.
 - **Start with Windows** and **automatic update check** switched on or off right from the menu.
 - **Check for updates** from the menu, with a SHA-256-verified download.
 - **23 languages** (English, বাংলা, Polski, Deutsch, Français, Español, Português (Brasil), Română, Italiano, Nederlands, Čeština, Magyar, Svenska, Русский, Українська, Türkçe, 日本語, 한국어, 简体中文, 繁體中文, Tiếng Việt, Bahasa Indonesia, ไทย), following the Windows display language or chosen in the menu, and **your own**: *Language → Create your own language...* writes a file with every text to translate (see [Your own language](#translations-create-your-own-language)).
-- **Hide a device from the taskbar** (per device, from its menu): BatteryHub keeps monitoring it for battery alerts and history and lists it in the menu.
-- **Your order:** drag a device along the widget to another place (the others slide aside), or use *Move left / Move right* in its menu; every device keeps its place, and a device seen for the first time starts on the far left.
-- **Gone devices are forgotten:** a device not connected for 7 days loses its history, place, name and settings, so a device plugged in once does not stay around.
-- **Reset measurements** of a device (its menu, or the dashboard): after a warning, its history and statistics are deleted and measuring starts again.
-- **Delete device** (dashboard, disconnected devices): after a warning, BatteryHub forgets the device altogether: its history, statistics and settings. If it connects again, it shows up as new.
-- **Not enough room on the taskbar?** When the widget would cover task buttons, it hides on that taskbar (each monitor on its own); when no taskbar has room, the levels move to notification-area icons, said in a notification the first time only, and the widget comes back as soon as there is room.
-- **Windows 11 style menu:** the right-click menu is drawn like Windows 11's own context menus, dark or light like the taskbar.
-- **Request support for a device** from the menu: pick a device that is not shown; the request is copied with what is needed to add it, and the device-requests forum on [Discord](https://discord.gg/ST5YWwcCxb) opens: make a new post for the device and paste it there.
-- **Mouse DPI** on the hover card (Razer, Logitech), shown when the mouse is awake; *Settings → System → Mouse DPI on the hover card* turns it off, and mice are then not asked for it; *Show DPI on the hover card* in a mouse's own menu hides it for that mouse only. Razer: the on-board stages as chips, the one in use highlighted; a left click switches to a stage, a right click → *Modify DPI* edits its value (100–20000, stored on the mouse); tried on a Viper Ultimate by its author. Logitech (HID++ `2201` / `2202`, as [Solaar](https://github.com/pwr-Solaar/Solaar) uses them): the DPI in use next to 400 / 800 / 1600 / 3200, as far as the mouse supports them; a click sets one, *Modify DPI* takes any value (the nearest supported one is used). New and not tried on a Logitech mouse here; a mouse running its on-board profile may refuse the change.
 - **Small:** about 1.5 MB of RAM (Task Manager "Memory") and 1.3 s of CPU time per minute without add-ons ([measured](#resource-usage-vs-the-original)).
 - **One copy only:** starting BatteryHub again while it runs does nothing.
-- **Left or right taskbar** (Windows 11): the widget becomes a column above the notification area, and the hover card opens beside the taskbar.
-- **Safe fallback** to notification-area icons on an unknown Explorer layout.
+
+</details>
 
 ## Using it
 
@@ -181,7 +188,10 @@ Your warning levels, device names, options and battery history are kept either w
 | **Blue ⚡** | Plugged in and charged to 100% |
 | Dimmed | Asleep (receiver still plugged in), showing the last known value |
 
-Left click does nothing (on purpose: the strip stays out of the way). **Right click** opens the menu:
+Left click does nothing (on purpose: the strip stays out of the way). **Right click** opens the menu.
+
+<details>
+<summary><b>Every menu item, explained</b></summary>
 
 | Menu item | What it does |
 |---|---|
@@ -223,6 +233,8 @@ Left click does nothing (on purpose: the strip stays out of the way). **Right cl
 | *Help* ▸ | Also *Go to the GitHub page*, *Join the Discord server*, *BatteryHub is free and will stay free* (opens the page for a voluntary tip), and the latest five releases: each opens its release notes on GitHub |
 | *Exit* | Closes BatteryHub |
 
+</details>
+
 The hover card and the menu follow the taskbar theme (dark or light); the *Request support* window follows the Windows app theme.
 
 **When a device comes or goes** (with *Refresh when a device connects or disconnects* on):
@@ -234,6 +246,81 @@ The hover card and the menu follow the taskbar theme (dark or light); the *Reque
 | Headset on a 2.4 GHz dongle switched on or off | ~10 s (headset dongles are checked every 10 s) |
 | Mouse / keyboard asleep, receiver still plugged in | stays, dimmed, with its last level |
 | PC wakes up | a few seconds |
+
+## Supported devices
+
+<a id="unsupported-devices"></a>
+
+**[See the full list on the website: ferloom.lol/batteryhub/devices-list](https://ferloom.lol/batteryhub/devices-list)**
+
+Search it by name, brand or VID:PID. It also lists the devices that can't be supported for now, and why.
+
+Device not shown? Use *Request support for a device...* in the right-click menu (see above). More brands from the original project can be added as one file each in `src/drivers/`; pull requests are welcome (the ROCCAT, FNATIC BOLT and HyperX Cloud Flight drivers came from them). Devices can be excluded with *Don't read this device* in the same window, or with `HKCU\Software\WirelessBattery\IgnoreDevices` (`VID:PID` list, the same setting as the original).
+
+## Problem with a new version? Downgrade and report it
+
+If something breaks after an update, you can always go back to an older version:
+
+- **From v1.6 on:** right-click BatteryHub → *Install another version...* (or *Other versions...* in the setup window) lists every release from GitHub; pick one and click **Go back to ...**. It is downloaded and checked against its SHA-256 checksum like an update.
+- **By hand:** open [**Releases**](../../releases), download the setup of an earlier version (e.g. `BatteryHub-Taskbar-Setup-v1.5.exe`) and run it. It finds the newer version you have installed and offers to reinstall with its own (older) version.
+
+Your warning levels, device names, options and battery history are kept either way.
+
+*Check for updates* never offers an older version, so the downgrade stays in place until you update again. Versions before v1.1 do not have *Check for updates*; to come back later, run the newer setup.
+
+**Please also report the problem** in [**Issues**](../../issues/new) so it can be fixed in the next version. It helps to include:
+
+- the version that has the problem and the one that works (both are shown at the top of the setup window);
+- Windows version and taskbar (Windows 11, Windows 10, ExplorerPatcher: normal or small taskbar);
+- your devices (e.g. "Logitech PRO 2 LIGHTSPEED on its receiver", "AirPods over Bluetooth");
+- what happened and what you expected, ideally with a screenshot of the taskbar.
+
+## Support the project
+
+BatteryHub is free and stays free. It is made by one person in their spare time, and every new device, fix and update takes hours of reading protocols and testing.
+
+If BatteryHub is useful to you, a small tip helps a lot: it **lets me spend more time on it, so new devices and updates come faster**, and it supports me directly. Any amount is appreciated, thank you!
+
+<p align="center">
+<a href="https://ferloom.lol/donate"><img src="https://img.shields.io/badge/Donate-Support%20BatteryHub-191C1F?style=for-the-badge" alt="Support BatteryHub" height="40"></a><br>
+<sub>Opens <a href="https://ferloom.lol/donate">ferloom.lol/donate</a></sub>
+</p>
+
+Not able to tip? Reporting a device, testing a new version or sharing BatteryHub helps just as much.
+
+## Setup: Install / Update / Uninstall
+
+Since v1.6 the setup is a Windows 11 style window. It first checks what is on this PC (the installed version and where, whether it is running, the original C++ BatteryHub, which it never touches) and offers the one action that fits:
+
+| Button | When | What it does |
+|---|---|---|
+| **Install** | not installed | Installs, with a Start menu shortcut, and the choices *Desktop shortcut*, *Start automatically when I sign in to Windows* and *Start BatteryHub when setup is done* |
+| **Update to ...** | an older version is installed | Replaces the program and keeps your settings, history and autostart; restarts it if it was running |
+| **Reinstall** | the same version is installed | Writes the program again (repairs a damaged install) |
+| **Go back to ...** | a newer version is installed | Installs this setup's older version, keeping your settings |
+| **Other versions...** | always | Lists every release on GitHub; the chosen one is downloaded, checked against its SHA-256 checksum and installed |
+| **Uninstall...** | installed | Closes BatteryHub, removes its own per-user autostart entry, the shortcuts, files and the Settings → Apps entry. Your settings and battery history **stay** unless you tick *Also remove my settings and battery history* |
+
+The new program file is written next to the old one, read back and checked (SHA-256) before it replaces it, so a failed write never leaves a broken install. Only BatteryHub processes started from the install folder are closed. *Show details* shows the log, also saved to `%TEMP%\BatteryHub-Setup.log`.
+
+BatteryHub also appears in **Settings → Apps → Installed apps** (name, version, publisher, size), where *Uninstall* opens the same window.
+
+Command line for scripts: `/install`, `/update`, `/uninstall`, `/S` (silent), `/autostart=yes|no`, `/desktop=yes|no`, `/nolaunch`, `/nonotify` (no "Update finished" message afterwards), `/purge` (uninstall: also remove settings and history), `/versions` (open the version list).
+
+<details>
+<summary><b>Where the files and settings go</b></summary>
+
+| Where the files go | |
+|---|---|
+| Program | `%LOCALAPPDATA%\Programs\BatteryHub\Taskbar\batteryhub-taskbar.exe`, plus `BatteryHub-Setup.exe` (a copy of the setup that *Uninstall* in Settings runs; a running program cannot delete itself, so uninstalling moves it to `%TEMP%\BatteryHub-Setup-uninstalled.exe`) |
+| Settings → Apps entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BatteryHub Taskbar` |
+| Shortcuts | Desktop and `Start Menu\Programs\BatteryHub\BatteryHub Taskbar.lnk` |
+| Settings | `HKCU\Software\BatteryHub\Taskbar`: `Thresholds` (per device), `RefreshMinutes`, `RefreshOnDeviceChange`, `SameNameJoinPrompt` (DWORD, 0 = no same-name offer, default on), `TaskbarOffset` (DWORD, gap from the clock in pixels), `TaskbarOffsetY` (DWORD, up / down shift in pixels, + = down), `WidgetMonitor` (`all`, `main` or a monitor id), `WidgetBackground`, `AutoCheckUpdates`, `SilentUpdates`, `NotificationIcons`, `ConnectionIcons` (DWORD), `History` (binary, last 24 hours of levels); per device also `IconFile` (path of a custom icon) and the `Merged` subkey (joined connections); `SameNameAsked` remembers pairs whose one-time join offer was already shown, each under its own subkey |
+| Autostart | `HKCU\...\Run` → `BatteryHub Taskbar` (if you chose it) |
+
+</details>
+
+The original C++ BatteryHub uses different names (`Program Files\BatteryHub`, `HKCU\Software\WirelessBattery`, autostart `WirelessBattery`) and its files and settings are never touched. Only one of the two runs at a time: when both are started, BatteryHub asks which one to keep.
 
 ## Translations: create your own language
 
@@ -266,34 +353,30 @@ A finished or improved language can become part of BatteryHub for everyone:
 - **As an issue (no Git needed):** open a [**new issue**](../../issues/new) titled e.g. *Language: Română*, attach your `.txt` file (drag it into the text box) and write which language it is, so it can be added in a next version.
 - **As a pull request:** add the file to [`lang/`](lang) as `<code>.txt` (e.g. `lang/ro.txt`) and add it to the list of built-in languages in [`src/i18n.rs`](src/i18n.rs). `cargo test` checks that the file contains every text and keeps all placeholders.
 
-## Setup: Install / Update / Uninstall
+## Taskbar compatibility
 
-Since v1.6 the setup is a Windows 11 style window. It first checks what is on this PC (the installed version and where, whether it is running, the original C++ BatteryHub, which it never touches) and offers the one action that fits:
+The strip is a small layered window placed inside the taskbar, left of the notification area, the same technique the original uses. It depends on Explorer's window layout, so BatteryHub checks it every second and falls back safely:
 
-| Button | When | What it does |
-|---|---|---|
-| **Install** | not installed | Installs, with a Start menu shortcut, and the choices *Desktop shortcut*, *Start automatically when I sign in to Windows* and *Start BatteryHub when setup is done* |
-| **Update to ...** | an older version is installed | Replaces the program and keeps your settings, history and autostart; restarts it if it was running |
-| **Reinstall** | the same version is installed | Writes the program again (repairs a damaged install) |
-| **Go back to ...** | a newer version is installed | Installs this setup's older version, keeping your settings |
-| **Other versions...** | always | Lists every release on GitHub; the chosen one is downloaded, checked against its SHA-256 checksum and installed |
-| **Uninstall...** | installed | Closes BatteryHub, removes its own per-user autostart entry, the shortcuts, files and the Settings → Apps entry. Your settings and battery history **stay** unless you tick *Also remove my settings and battery history* |
-
-The new program file is written next to the old one, read back and checked (SHA-256) before it replaces it, so a failed write never leaves a broken install. Only BatteryHub processes started from the install folder are closed. *Show details* shows the log, also saved to `%TEMP%\BatteryHub-Setup.log`.
-
-BatteryHub also appears in **Settings → Apps → Installed apps** (name, version, publisher, size), where *Uninstall* opens the same window.
-
-Command line for scripts: `/install`, `/update`, `/uninstall`, `/S` (silent), `/autostart=yes|no`, `/desktop=yes|no`, `/nolaunch`, `/nonotify` (no "Update finished" message afterwards), `/purge` (uninstall: also remove settings and history), `/versions` (open the version list).
-
-| Where the files go | |
+| Situation | What BatteryHub does |
 |---|---|
-| Program | `%LOCALAPPDATA%\Programs\BatteryHub\Taskbar\batteryhub-taskbar.exe`, plus `BatteryHub-Setup.exe` (a copy of the setup that *Uninstall* in Settings runs; a running program cannot delete itself, so uninstalling moves it to `%TEMP%\BatteryHub-Setup-uninstalled.exe`) |
-| Settings → Apps entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BatteryHub Taskbar` |
-| Shortcuts | Desktop and `Start Menu\Programs\BatteryHub\BatteryHub Taskbar.lnk` |
-| Settings | `HKCU\Software\BatteryHub\Taskbar`: `Thresholds` (per device), `RefreshMinutes`, `RefreshOnDeviceChange`, `SameNameJoinPrompt` (DWORD, 0 = no same-name offer, default on), `TaskbarOffset` (DWORD, gap from the clock in pixels), `TaskbarOffsetY` (DWORD, up / down shift in pixels, + = down), `WidgetMonitor` (`all`, `main` or a monitor id), `WidgetBackground`, `AutoCheckUpdates`, `SilentUpdates`, `NotificationIcons`, `ConnectionIcons` (DWORD), `History` (binary, last 24 hours of levels); per device also `IconFile` (path of a custom icon) and the `Merged` subkey (joined connections); `SameNameAsked` remembers pairs whose one-time join offer was already shown, each under its own subkey |
-| Autostart | `HKCU\...\Run` → `BatteryHub Taskbar` (if you chose it) |
+| Windows 11, Windows 10, ExplorerPatcher (also the small Windows 10 taskbar) | Strip next to the clock; on the Windows 10 layout the task buttons are narrowed so they never slide under it |
+| Explorer restarts | Recreates exactly one strip on the new taskbar (stray strip windows are removed every second) |
+| Taskbar height, DPI or theme changes (e.g. after leaving full screen) | Re-renders the strip |
+| Vertical taskbar (left or right, Windows 11) | Strip as a column above the notification area; the hover card opens beside the taskbar |
+| Unknown Explorer layout, or the strip cannot be placed for 3 s | **One notification-area icon per device** (level drawn in the icon, a short tooltip and the same menu), back to the strip when possible |
 
-The original C++ BatteryHub uses different names (`Program Files\BatteryHub`, `HKCU\Software\WirelessBattery`, autostart `WirelessBattery`) and its files and settings are never touched. Only one of the two runs at a time: when both are started, BatteryHub asks which one to keep.
+<details>
+<summary><b>Place the interactive widget inside the notification area (Windows 11)</b></summary>
+
+On a horizontal primary taskbar, the strip can occupy up to eight adjacent notification-area slots while keeping its usual hover cards and right-click menu. It releases spare slots as the strip gets narrower and adds them back when needed. To try this placement:
+
+1. Turn off **Settings → Taskbar → Show as notification-area icons (Windows arranges them)**.
+2. Set the DWORD `WidgetInsideTray` to `1` under `HKEY_CURRENT_USER\Software\BatteryHub\Taskbar`, then restart BatteryHub.
+3. In Windows taskbar settings, enable the entries named `BatteryHub widget 1/8` through `8/8` as they appear. Keep the active slots together where you want the widget.
+
+If the slots are hidden, separated, or too narrow for the strip, BatteryHub uses its usual placement. To release the slots and return to that placement, set `WidgetInsideTray` to `0` and restart BatteryHub.
+
+</details>
 
 ## Resource usage vs. the original
 
@@ -313,6 +396,9 @@ Both programs running **side by side on the same PC** (Windows 11 build 26300, x
 
 The C++ version showed only the devices' batteries. Version 3.0 is heavier than 2.2 (0.44 MB and 0.44 s a minute on 30 November): it draws and moves the widgets itself on every monitor, and runs add-ons.
 
+<details>
+<summary><b>What keeps it small, and what changed since v2.0</b></summary>
+
 Since v2.0, on the same PC (a 12-thread processor):
 
 - v2.2 keeps *Memory* in Task Manager under 1 MB: a small thread looks every 10 ms and hands back to Windows whatever goes over 0.7 MB, from the first moment. The pages come back from Windows' standby list without touching the disk, which costs a little processor time. What the program has committed (4 MB) stays the same. For moments of a few milliseconds a read can still hold up to 2 MB.
@@ -323,46 +409,30 @@ Since v2.0, on the same PC (a 12-thread processor):
 
 What keeps it small: the taskbar is looked at only when it can have changed, and in one call; settings are cached; Bluetooth LE is listened to only while reading; the device list is cached and rescanned only when it changes; only Bluetooth device nodes are enumerated; the Xbox input APIs and WinHTTP are loaded only when needed; the release list and the automatic update check run in processes that end right after; memory over 0.7 MB is handed back at once; Windows' segment heap.
 
+</details>
+
 **To be fair:** the original has brand colours and options this version doesn't have. Part of the difference is less code doing less work, not only the language.
 
-## Taskbar compatibility
+## Privacy
 
-The strip is a small layered window placed inside the taskbar, left of the notification area, the same technique the original uses. It depends on Explorer's window layout, so BatteryHub checks it every second and falls back safely:
+BatteryHub has no telemetry, accounts or ads. Battery levels, history and settings stay on your PC.
 
-| Situation | What BatteryHub does |
-|---|---|
-| Windows 11, Windows 10, ExplorerPatcher (also the small Windows 10 taskbar) | Strip next to the clock; on the Windows 10 layout the task buttons are narrowed so they never slide under it |
-| Explorer restarts | Recreates exactly one strip on the new taskbar (stray strip windows are removed every second) |
-| Taskbar height, DPI or theme changes (e.g. after leaving full screen) | Re-renders the strip |
-| Vertical taskbar (left or right, Windows 11) | Strip as a column above the notification area; the hover card opens beside the taskbar |
-| Unknown Explorer layout, or the strip cannot be placed for 3 s | **One notification-area icon per device** (level drawn in the icon, a short tooltip and the same menu), back to the strip when possible |
+It sends nothing about you or your devices, only its own version number. These are all its connections:
 
-### Place the interactive widget inside the notification area (Windows 11)
+- **Release list for the *Help* menu**: read from GitHub when BatteryHub starts, and again when you open the menu, normally at most once an hour.
+- **Updates and *Other versions...***: the version list, checksums and setups come from GitHub (`api.github.com`, `github.com` and GitHub's download servers). The update check at startup is off until you turn it on. GitHub sees your IP address, as with any download: [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+- **CPU temperature** (in the Components add-on, off by default): switching it on installs the [PawnIO](https://pawnio.eu) driver with Microsoft's winget, unless you have it.
+- **Add-ons**: the official ones are downloaded from GitHub when you install them, and once after an update from 2.9 if you had the PC sensors on. With any installed, BatteryHub looks on GitHub for newer ones when it starts (*Update add-ons when BatteryHub starts*). The Music add-on has two switches that go online, both off until you turn them on. *Show song lyrics* sends the title, artist and length to [lrclib.net](https://lrclib.net). *Sharper covers in full screen* sends the title and artist to Apple's iTunes search, only when the player gives a small cover. An unofficial add-on is a program of its own and may use the internet: its page says so if its author declared it.
+- **Ping** (an add-on, only when you install it): it pings the servers on its list, at first Cloudflare's 1.1.1.1, Google's 8.8.8.8 and Quad9's 9.9.9.9, every second or as you choose.
+- **Links in the menu** (GitHub, Discord, tip page, speed test) open in your browser. A device request is only copied; you post it yourself.
 
-On a horizontal primary taskbar, the strip can occupy up to eight adjacent notification-area slots while keeping its usual hover cards and right-click menu. It releases spare slots as the strip gets narrower and adds them back when needed. To try this placement:
+## Code signing policy
 
-1. Turn off **Settings → Taskbar → Show as notification-area icons (Windows arranges them)**.
-2. Set the DWORD `WidgetInsideTray` to `1` under `HKEY_CURRENT_USER\Software\BatteryHub\Taskbar`, then restart BatteryHub.
-3. In Windows taskbar settings, enable the entries named `BatteryHub widget 1/8` through `8/8` as they appear. Keep the active slots together where you want the widget.
+**Version 3.0 is the first signed release;** 2.9 and older, and test builds, are not signed. From 3.0 on:
 
-If the slots are hidden, separated, or too narrow for the strip, BatteryHub uses its usual placement. To release the slots and return to that placement, set `WidgetInsideTray` to `0` and restart BatteryHub.
-
-## Supported devices
-
-<a id="unsupported-devices"></a>
-
-**[See the full list on the website: ferloom.lol/batteryhub/devices-list](https://ferloom.lol/batteryhub/devices-list)**
-
-Search it by name, brand or VID:PID. It also lists the devices that can't be supported for now, and why.
-
-Device not shown? Use *Request support for a device...* in the right-click menu (see above). More brands from the original project can be added as one file each in `src/drivers/`; pull requests are welcome (the ROCCAT, FNATIC BOLT and HyperX Cloud Flight drivers came from them). Devices can be excluded with *Don't read this device* in the same window, or with `HKCU\Software\WirelessBattery\IgnoreDevices` (`VID:PID` list, the same setting as the original).
-
-## Testing
-
-- **Unit tests** (`cargo test --lib`) decode recorded device reports without the hardware: SteelSeries Arctis Nova status blocks, DualSense / DualShock 4 input reports, AirPods proximity broadcasts, Google Fast Pair battery fields, Logitech voltage curves and receiver grouping, and the report decoders of every vendor driver (frames taken from the protocol sources). They also cover the 24-hour history, the card's blur, when a device is removed or shown as asleep, warning levels, colours, menu ids, the GitHub release parser, SHA-256 and version comparison.
-- The **setup** has its own tests (autostart matching never touches the original app, version handling).
-- **CI** ([GitHub Actions](.github/workflows/ci.yml)) runs all tests and builds the program and the setup on every push.
-- **Resource usage** is measured with [bench/compare.ps1](bench/compare.ps1) (two programs side by side) and [bench/measure.ps1](bench/measure.ps1).
+- **Committer, reviewer and approver:** [@ferloom](https://github.com/ferloom). Pull requests from anyone else are reviewed before they are merged, and every release is approved for signing by hand.
+- Only files built from this repository are signed: the program, its setup and the official add-ons.
+- Report a problem with a signed file in the [issues](../../issues).
 
 ## Building from source
 
@@ -398,30 +468,43 @@ cargo build --release --locked --bin batteryhub-json
 
 The program prints one JSON array and exits. Each device's `measuredAt` is the battery timestamp in Unix seconds, or `null` when BatteryHub has no timestamp for the reading. For cached data, this can be earlier than the CLI run. Use it alongside `connected` and `asleep` to decide whether to act on a reading.
 
-## Code signing policy
+## Testing
 
-**Version 3.0 is the first signed release;** 2.9 and older, and test builds, are not signed. From 3.0 on:
+- **Unit tests** (`cargo test --lib`) decode recorded device reports without the hardware: SteelSeries Arctis Nova status blocks, DualSense / DualShock 4 input reports, AirPods proximity broadcasts, Google Fast Pair battery fields, Logitech voltage curves and receiver grouping, and the report decoders of every vendor driver (frames taken from the protocol sources). They also cover the 24-hour history, the card's blur, when a device is removed or shown as asleep, warning levels, colours, menu ids, the GitHub release parser, SHA-256 and version comparison.
+- The **setup** has its own tests (autostart matching never touches the original app, version handling).
+- **CI** ([GitHub Actions](.github/workflows/ci.yml)) runs all tests and builds the program and the setup on every push.
+- **Resource usage** is measured with [bench/compare.ps1](bench/compare.ps1) (two programs side by side) and [bench/measure.ps1](bench/measure.ps1).
 
-- **Committer, reviewer and approver:** [@ferloom](https://github.com/ferloom). Pull requests from anyone else are reviewed before they are merged, and every release is approved for signing by hand.
-- Only files built from this repository are signed: the program, its setup and the official add-ons.
-- Report a problem with a signed file in the [issues](../../issues).
+## Authors
 
-## Privacy
+<table align="center">
+<tr>
+<td align="center" width="190"><a href="https://github.com/ferloom"><img src="https://github.com/ferloom.png?size=96" width="64" height="64" alt="ferloom"><br><b>ferloom</b></a><br><sub>Main creator and developer</sub></td>
+<td align="center" width="190"><a href="https://github.com/s1xrr"><img src="https://github.com/s1xrr.png?size=96" width="64" height="64" alt="s1xrr"><br><b>s1xrr</b></a><br><sub>UI creator, helps develop device support</sub></td>
+<td align="center" width="190"><a href="https://github.com/ner0nch"><img src="https://github.com/ner0nch.png?size=96" width="64" height="64" alt="ner0nch"><br><b>ner0nch</b></a><br><sub>UI creator, helps develop device support</sub></td>
+<td align="center" width="190"><b>Claude</b><br><sub>AI developer (Anthropic)</sub></td>
+</tr>
+<tr>
+<td align="center" colspan="4"><a href="https://github.com/KimberlyWay"><img src="https://github.com/KimberlyWay.png?size=96" width="64" height="64" alt="KimberlyWay"><br><b>KimberlyWay</b></a><br><sub>Author of the Ping add-on</sub></td>
+</tr>
+</table>
 
-BatteryHub has no telemetry, accounts or ads. Battery levels, history and settings stay on your PC.
+<p align="center">...and <a href="#contributors">everyone who helped</a> with code, devices and tests.</p>
 
-It sends nothing about you or your devices, only its own version number. These are all its connections:
-
-- **Release list for the *Help* menu**: read from GitHub when BatteryHub starts, and again when you open the menu, normally at most once an hour.
-- **Updates and *Other versions...***: the version list, checksums and setups come from GitHub (`api.github.com`, `github.com` and GitHub's download servers). The update check at startup is off until you turn it on. GitHub sees your IP address, as with any download: [GitHub's privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
-- **CPU temperature** (in the Components add-on, off by default): switching it on installs the [PawnIO](https://pawnio.eu) driver with Microsoft's winget, unless you have it.
-- **Add-ons**: the official ones are downloaded from GitHub when you install them, and once after an update from 2.9 if you had the PC sensors on. With any installed, BatteryHub looks on GitHub for newer ones when it starts (*Update add-ons when BatteryHub starts*). The Music add-on has two switches that go online, both off until you turn them on. *Show song lyrics* sends the title, artist and length to [lrclib.net](https://lrclib.net). *Sharper covers in full screen* sends the title and artist to Apple's iTunes search, only when the player gives a small cover. An unofficial add-on is a program of its own and may use the internet: its page says so if its author declared it.
-- **Ping** (an add-on, only when you install it): it pings the servers on its list, at first Cloudflare's 1.1.1.1, Google's 8.8.8.8 and Quad9's 9.9.9.9, every second or as you choose.
-- **Links in the menu** (GitHub, Discord, tip page, speed test) open in your browser. A device request is only copied; you post it yourself.
+> [!IMPORTANT]
+> **This is a recode of krisgfx9/Wireless-Device-Battery-Monitor** (the C++ BatteryHub by krisgfx9), not a fork and not the original.
+> It rewrites the original in Rust. The idea, the look of the taskbar strip and the device protocols all come from the original project, and the credit for them goes to its authors.
+>
+> **The original is back on GitHub:** [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). The krisgfx9 account, suspended on 22 November 2026, has been restored. The original author also has the [original C++ BatteryHub's Discord](https://discord.gg/NcjNt4yE3q).
+>
+> This recode is still **not the original**, but it **is supported and will stay supported**: it keeps being developed and updated, with new devices added from [device requests](../../issues).
 
 ## Contributors
 
 BatteryHub is not made by one person alone. Thank you to everyone who helped!
+
+<details>
+<summary><b>112 contributions to code, protocols and translations</b></summary>
 
 - **[@gjhwssg](https://github.com/gjhwssg)**: the DPI format of the ATK X1 Ultimate 2.0, measured on hardware (#1323).
 - **[@lilinng-163](https://github.com/lilinng-163)**: the DPI levels of the MCHOSE A7 Pro, measured on hardware (#1267).
@@ -536,9 +619,11 @@ BatteryHub is not made by one person alone. Thank you to everyone who helped!
 - **[@artxamer](https://github.com/artxamer)**: the strip with Stardock Start11's taskbar (#512), the menu in *Widget*, *Settings* and *Help* (#520); in v2.1: Corsair, HyperX Cloud III, MCHOSE charging and controller fixes (from #869).
 - **[@DyAvr](https://github.com/DyAvr)**: compact layout, icons above percentages (#456); the idea of moving to notification-area icons when the taskbar is full (#455).
 
+</details>
+
 **Device requests, dumps and testing.** Every new device comes from someone who asked for it, sent a dump or tested a version. Thank you to all of them:
 
-<details><summary>307 people (click to show)</summary>
+<details><summary>307 people</summary>
 
 [@0vsy4n](https://github.com/0vsy4n) · [@12545521](https://github.com/12545521) · [@33karolek](https://github.com/33karolek) · [@3khz913](https://github.com/3khz913) · [@489677891](https://github.com/489677891) · [@4evayung](https://github.com/4evayung) · [@6y6Jluk-p](https://github.com/6y6Jluk-p) · [@7portside](https://github.com/7portside) · [@aaeronwydoodt](https://github.com/aaeronwydoodt) · [@absana692](https://github.com/absana692) · [@ADapTer150945](https://github.com/ADapTer150945) · [@adskiykrik](https://github.com/adskiykrik) · [@agumusfu](https://github.com/agumusfu) · [@AlanRooMJ](https://github.com/AlanRooMJ) · [@Alaxonator](https://github.com/Alaxonator) · [@Alexey37rus](https://github.com/Alexey37rus) · [@amiantosss](https://github.com/amiantosss) · [@ANKAOS](https://github.com/ANKAOS) · [@antonypegaplantao-commits](https://github.com/antonypegaplantao-commits) · [@Artstup](https://github.com/Artstup) · [@ashlikesnow0](https://github.com/ashlikesnow0) · [@Azidy](https://github.com/Azidy) · [@AzukiPann](https://github.com/AzukiPann) · [@Bacurovisk](https://github.com/Bacurovisk) · [@BiggestGit98](https://github.com/BiggestGit98) · [@Blasuzati](https://github.com/Blasuzati) · [@Botzoi](https://github.com/Botzoi) · [@BUCH696](https://github.com/BUCH696) · [@Chanaphonpa](https://github.com/Chanaphonpa) · [@ChristopherJHS](https://github.com/ChristopherJHS) · [@ciscovti](https://github.com/ciscovti) · [@cockychen104-lab](https://github.com/cockychen104-lab) · [@Coin52](https://github.com/Coin52) · [@cuognguyen123hhkk-a11y](https://github.com/cuognguyen123hhkk-a11y) · [@d3z2](https://github.com/d3z2) · [@D4wiXD](https://github.com/D4wiXD) · [@DAFI2MuCH](https://github.com/DAFI2MuCH) · [@danceingby](https://github.com/danceingby) · [@daniilmotop97-netizen](https://github.com/daniilmotop97-netizen) · [@daniluwka](https://github.com/daniluwka) · [@daostltt-ops](https://github.com/daostltt-ops) · [@darlandk](https://github.com/darlandk) · [@De-Remi](https://github.com/De-Remi) · [@Delamier](https://github.com/Delamier) · [@delnarik0-alt](https://github.com/delnarik0-alt) · [@DelnarS](https://github.com/DelnarS) · [@Der228gt](https://github.com/Der228gt) · [@detyq](https://github.com/detyq) · [@deviloff123456-eng](https://github.com/deviloff123456-eng) · [@Devs1Gabriel](https://github.com/Devs1Gabriel) · [@dicock](https://github.com/dicock) · [@Dimonsky18](https://github.com/Dimonsky18) · [@djdweitz-netizen](https://github.com/djdweitz-netizen) · [@DKG486](https://github.com/DKG486) · [@DNAnoU](https://github.com/DNAnoU) · [@dom1konty-byte](https://github.com/dom1konty-byte) · [@Dorisnov](https://github.com/Dorisnov) · [@Draling2077](https://github.com/Draling2077) · [@drobs3](https://github.com/drobs3) · [@Eindominus](https://github.com/Eindominus) · [@elch4mpi](https://github.com/elch4mpi) · [@elcio96](https://github.com/elcio96) · [@EliteGoogle](https://github.com/EliteGoogle) · [@ensinlel](https://github.com/ensinlel) · [@ereklelabadze](https://github.com/ereklelabadze) · [@erlikkk1](https://github.com/erlikkk1) · [@estebannoemr](https://github.com/estebannoemr) · [@Estylowy](https://github.com/Estylowy) · [@fabianf4](https://github.com/fabianf4) · [@FantyTry](https://github.com/FantyTry) · [@FearSoul111](https://github.com/FearSoul111) · [@Ferrrrrit](https://github.com/Ferrrrrit) · [@FF44DD33](https://github.com/FF44DD33) · [@FiferYHD](https://github.com/FiferYHD) · [@foxdiggory](https://github.com/foxdiggory) · [@FremenCrow](https://github.com/FremenCrow) · [@Gabri1208w](https://github.com/Gabri1208w) · [@gamedez](https://github.com/gamedez) · [@ganz1k1488-debug](https://github.com/ganz1k1488-debug) · [@gegekekPro](https://github.com/gegekekPro) · [@GFMNX](https://github.com/GFMNX) · [@GhostStranger654](https://github.com/GhostStranger654) · [@github6777](https://github.com/github6777) · [@glebkurlevic-bot](https://github.com/glebkurlevic-bot) · [@glitchevyal-ui](https://github.com/glitchevyal-ui) · [@Gotodark](https://github.com/Gotodark) · [@gregstaruck-ops](https://github.com/gregstaruck-ops) · [@gresely12](https://github.com/gresely12) · [@GrustnyD](https://github.com/GrustnyD) · [@guangusq](https://github.com/guangusq) · [@guilhermerdownload-arch](https://github.com/guilhermerdownload-arch) · [@gurbichh](https://github.com/gurbichh) · [@Hale3201](https://github.com/Hale3201) · [@Handrei-2](https://github.com/Handrei-2) · [@hannibal16x98-debug](https://github.com/hannibal16x98-debug) · [@harikn2003](https://github.com/harikn2003) · [@heiseeen](https://github.com/heiseeen) · [@hgiang0808](https://github.com/hgiang0808) · [@Hgs0528](https://github.com/Hgs0528) · [@hiei133](https://github.com/hiei133) · [@Hirdik](https://github.com/Hirdik) · [@htomoya16](https://github.com/htomoya16) · [@huangtu502](https://github.com/huangtu502) · [@huypk10](https://github.com/huypk10) · [@hypnosise](https://github.com/hypnosise) · [@iaopier](https://github.com/iaopier) · [@iluvlean2604](https://github.com/iluvlean2604) · [@ilyateplykov](https://github.com/ilyateplykov) · [@im13347426-netizen](https://github.com/im13347426-netizen) · [@iMulo](https://github.com/iMulo) · [@Izznolu](https://github.com/Izznolu) · [@jakubmarek203-art](https://github.com/jakubmarek203-art) · [@janhuuu](https://github.com/janhuuu) · [@JanOdwazny](https://github.com/JanOdwazny) · [@jinmao88](https://github.com/jinmao88) · [@JM4110](https://github.com/JM4110) · [@joacoavilautn](https://github.com/joacoavilautn) · [@jonascpj22](https://github.com/jonascpj22) · [@JonathanDuvalV](https://github.com/JonathanDuvalV) · [@jotaeverton122-png](https://github.com/jotaeverton122-png) · [@judy2223](https://github.com/judy2223) · [@judypvx](https://github.com/judypvx) · [@judyrain7-tech](https://github.com/judyrain7-tech) · [@jujupack](https://github.com/jujupack) · [@kafder100](https://github.com/kafder100) · [@kamikaze221](https://github.com/kamikaze221) · [@kanar101](https://github.com/kanar101) · [@KaP1X0](https://github.com/KaP1X0) · [@karanshukla](https://github.com/karanshukla) · [@karsky2006-star](https://github.com/karsky2006-star) · [@KazamyXD](https://github.com/KazamyXD) · [@Kazerami](https://github.com/Kazerami) · [@keeg431](https://github.com/keeg431) · [@Khaybi](https://github.com/Khaybi) · [@killer202](https://github.com/killer202) · [@kirick0789-debug](https://github.com/kirick0789-debug) · [@kkz06038183-ui](https://github.com/kkz06038183-ui) · [@klimenok01-hash](https://github.com/klimenok01-hash) · [@komkrich2lo-cmd](https://github.com/komkrich2lo-cmd) · [@Konnowo](https://github.com/Konnowo) · [@kontofaceity-tech](https://github.com/kontofaceity-tech) · [@kostya02102000-afk](https://github.com/kostya02102000-afk) · [@KR-Yeon78](https://github.com/KR-Yeon78) · [@krysti777](https://github.com/krysti777) · [@labtan138](https://github.com/labtan138) · [@Ledinhvanh2405](https://github.com/Ledinhvanh2405) · [@Lee060217](https://github.com/Lee060217) · [@leminh17410-netizen](https://github.com/leminh17410-netizen) · [@leng6666](https://github.com/leng6666) · [@lilsedze-prog](https://github.com/lilsedze-prog) · [@Litestreet92](https://github.com/Litestreet92) · [@ljatoba](https://github.com/ljatoba) · [@Lourran2](https://github.com/Lourran2) · [@love-boys](https://github.com/love-boys) · [@lucas-nobrega](https://github.com/lucas-nobrega) · [@lucaslessi002-beep](https://github.com/lucaslessi002-beep) · [@luizbuscarini654-hub](https://github.com/luizbuscarini654-hub) · [@Luxitino](https://github.com/Luxitino) · [@M4theus-M4rtins](https://github.com/M4theus-M4rtins) · [@maciekpat2-netizen](https://github.com/maciekpat2-netizen) · [@Majkel-79](https://github.com/Majkel-79) · [@makson4321utub-rgb](https://github.com/makson4321utub-rgb) · [@Mamakanec625](https://github.com/Mamakanec625) · [@mariaeduardaalmeidabarbosa2-boop](https://github.com/mariaeduardaalmeidabarbosa2-boop) · [@marzzep](https://github.com/marzzep) · [@masciuch](https://github.com/masciuch) · [@MaslenaDude](https://github.com/MaslenaDude) · [@massanov90-svg](https://github.com/massanov90-svg) · [@mateo081324](https://github.com/mateo081324) · [@MatheusWastchukk](https://github.com/MatheusWastchukk) · [@Matig28](https://github.com/Matig28) · [@matteo4229](https://github.com/matteo4229) · [@Max-Vely](https://github.com/Max-Vely) · [@Merki118](https://github.com/Merki118) · [@Miko986123](https://github.com/Miko986123) · [@Milo0524](https://github.com/Milo0524) · [@MnL59](https://github.com/MnL59) · [@momoshiaoi](https://github.com/momoshiaoi) · [@MRieznik](https://github.com/MRieznik) · [@MthSat](https://github.com/MthSat) · [@muradmammedzada58](https://github.com/muradmammedzada58) · [@myhungry](https://github.com/myhungry) · [@n0vv10r](https://github.com/n0vv10r) · [@nadnite](https://github.com/nadnite) · [@NanoBitrin](https://github.com/NanoBitrin) · [@Nathanix51](https://github.com/Nathanix51) · [@ndang3110](https://github.com/ndang3110) · [@Neonlx](https://github.com/Neonlx) · [@nextsanek2-pixel](https://github.com/nextsanek2-pixel) · [@ninja28289898](https://github.com/ninja28289898) · [@nktogg](https://github.com/nktogg) · [@nomd346](https://github.com/nomd346) · [@None85](https://github.com/None85) · [@normanlim](https://github.com/normanlim) · [@NTZ-umfii](https://github.com/NTZ-umfii) · [@NucNover](https://github.com/NucNover) · [@Oddysson](https://github.com/Oddysson) · [@onodaHiroo](https://github.com/onodaHiroo) · [@orangegiaogiao](https://github.com/orangegiaogiao) · [@oWillario](https://github.com/oWillario) · [@p1nk1sjr](https://github.com/p1nk1sjr) · [@pablomarinmorales](https://github.com/pablomarinmorales) · [@Pantera10537](https://github.com/Pantera10537) · [@patreggo](https://github.com/patreggo) · [@PeacedoseDev](https://github.com/PeacedoseDev) · [@PhucDHTB](https://github.com/PhucDHTB) · [@phucnghia9a-ux](https://github.com/phucnghia9a-ux) · [@Player3960nh](https://github.com/Player3960nh) · [@Polyak132](https://github.com/Polyak132) · [@PromiseTzZ](https://github.com/PromiseTzZ) · [@prozethazine](https://github.com/prozethazine) · [@Pust1k](https://github.com/Pust1k) · [@quangminh119](https://github.com/quangminh119) · [@qw1xx12](https://github.com/qw1xx12) · [@r96unimagu](https://github.com/r96unimagu) · [@Rafaration](https://github.com/Rafaration) · [@Rafixele](https://github.com/Rafixele) · [@ravlikpavlik073-dot](https://github.com/ravlikpavlik073-dot) · [@reaktorx7-arch](https://github.com/reaktorx7-arch) · [@reallyearly](https://github.com/reallyearly) · [@RedJohnJS8](https://github.com/RedJohnJS8) · [@reinvvv](https://github.com/reinvvv) · [@ReisRx](https://github.com/ReisRx) · [@ReLifeTumNgan](https://github.com/ReLifeTumNgan) · [@richardy3333333333333](https://github.com/richardy3333333333333) · [@Ristols](https://github.com/Ristols) · [@River551231](https://github.com/River551231) · [@RostikProgrammer](https://github.com/RostikProgrammer) · [@rusiktuzik2003-design](https://github.com/rusiktuzik2003-design) · [@RustamxD](https://github.com/RustamxD) · [@s18672207603-web](https://github.com/s18672207603-web) · [@s359423](https://github.com/s359423) · [@Sadyuuu](https://github.com/Sadyuuu) · [@SakurajimaMx](https://github.com/SakurajimaMx) · [@Sakuya-San-Git](https://github.com/Sakuya-San-Git) · [@sashatkachenko20160805-hash](https://github.com/sashatkachenko20160805-hash) · [@sbs82](https://github.com/sbs82) · [@Schilipake](https://github.com/Schilipake) · [@ScullKing](https://github.com/ScullKing) · [@sebconn](https://github.com/sebconn) · [@sfeldmen](https://github.com/sfeldmen) · [@sgjcfg2009](https://github.com/sgjcfg2009) · [@shaaker-sudo](https://github.com/shaaker-sudo) · [@shtomo](https://github.com/shtomo) · [@sidu7](https://github.com/sidu7) · [@Siluminu](https://github.com/Siluminu) · [@Sk1vvy](https://github.com/Sk1vvy) · [@slugZ777](https://github.com/slugZ777) · [@Sm1l3y33](https://github.com/Sm1l3y33) · [@softuan411-cloud](https://github.com/softuan411-cloud) · [@soifdeflouss](https://github.com/soifdeflouss) · [@SpicyEnigma](https://github.com/SpicyEnigma) · [@srkuxng-tech](https://github.com/srkuxng-tech) · [@ssebxss](https://github.com/ssebxss) · [@Sugar-Leaf](https://github.com/Sugar-Leaf) · [@Supphanat-P](https://github.com/Supphanat-P) · [@syeshirsho](https://github.com/syeshirsho) · [@tam263-iu](https://github.com/tam263-iu) · [@tanakorn12-coder](https://github.com/tanakorn12-coder) · [@taykashtan-source](https://github.com/taykashtan-source) · [@teiichisora1-ops](https://github.com/teiichisora1-ops) · [@tekichaxxxx](https://github.com/tekichaxxxx) · [@thereds8](https://github.com/thereds8) · [@thesanlee](https://github.com/thesanlee) · [@TheZapic](https://github.com/TheZapic) · [@thomjofre25](https://github.com/thomjofre25) · [@TiaGod1994](https://github.com/TiaGod1994) · [@timinside](https://github.com/timinside) · [@tkacch](https://github.com/tkacch) · [@tomaski](https://github.com/tomaski) · [@truxxyt-code](https://github.com/truxxyt-code) · [@ttwintypink](https://github.com/ttwintypink) · [@twextel](https://github.com/twextel) · [@tyybest-coder](https://github.com/tyybest-coder) · [@vadimciuntu2013-oss](https://github.com/vadimciuntu2013-oss) · [@vanuha88kz-tech](https://github.com/vanuha88kz-tech) · [@VELMORRA](https://github.com/VELMORRA) · [@VenancioSantos](https://github.com/VenancioSantos) · [@VlaDik098765](https://github.com/VlaDik098765) · [@vohoainam112112-source](https://github.com/vohoainam112112-source) · [@volodya13180](https://github.com/volodya13180) · [@volunteer280-sys](https://github.com/volunteer280-sys) · [@vsewvs-beep](https://github.com/vsewvs-beep) · [@vukkashin](https://github.com/vukkashin) · [@vuongego-netizen](https://github.com/vuongego-netizen) · [@vvuhoainam94-afk](https://github.com/vvuhoainam94-afk) · [@wanerzin](https://github.com/wanerzin) · [@weunN](https://github.com/weunN) · [@WholeHorse](https://github.com/WholeHorse) · [@wranch03-creator](https://github.com/wranch03-creator) · [@WuDunyaka](https://github.com/WuDunyaka) · [@yanwend11](https://github.com/yanwend11) · [@Yaoffline](https://github.com/Yaoffline) · [@yazeed8-0](https://github.com/yazeed8-0) · [@Yichirro](https://github.com/Yichirro) · [@yomsue](https://github.com/yomsue) · [@YossarianBGD](https://github.com/YossarianBGD) · [@youSayHello1](https://github.com/youSayHello1) · [@yurakolesnikov1810-maker](https://github.com/yurakolesnikov1810-maker) · [@Z0dya](https://github.com/Z0dya) · [@zdu7740-cmd](https://github.com/zdu7740-cmd) · [@ZhangProj](https://github.com/ZhangProj) · [@ZHEEZL](https://github.com/ZHEEZL) · [@ZhengHu92](https://github.com/ZhengHu92) · [@zikuhi](https://github.com/zikuhi) · [@Zim1th](https://github.com/Zim1th) · [@ztoooooo](https://github.com/ztoooooo)
 
