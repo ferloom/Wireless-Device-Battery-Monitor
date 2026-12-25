@@ -59,6 +59,8 @@ foreach ($triple in $kind.Keys) {
     # The setup is its own cargo project, so it may build into a different target directory.
     $setupTarget = (cargo metadata --format-version 1 --no-deps --manifest-path installer\Cargo.toml | ConvertFrom-Json).target_directory
     $setups[$triple] = Join-Path $setupTarget "$triple\release\BatteryHub-Taskbar-Setup.exe"
+    # A PC without the Visual C++ Redistributable could not start it (3.0's ARM64 setup, refused by winget).
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($setups[$triple])) -match 'VCRUNTIME140') { throw "the setup needs VCRUNTIME140.dll ($triple)" }
     Add-Signature $setups[$triple]
 }
 
@@ -82,6 +84,20 @@ Get-ChildItem "$dist\*.dll" | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.Fu
     Set-Content "$dist\SHA256SUMS.txt" -Encoding ascii
 Get-ChildItem release\*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
     Set-Content release\SHA256SUMS.txt -Encoding ascii
+
+# The winget manifests of this version, for a pull request to microsoft/winget-pkgs once it is released.
+$from = 'winget\manifests\f\ferloom\BatteryHub\3.0'
+$number = $label.TrimStart('v')
+$to = "winget\manifests\f\ferloom\BatteryHub\$number"
+New-Item -ItemType Directory -Force $to | Out-Null
+$hashes = @{}
+foreach ($triple in $kind.Keys) { $hashes[$arch[$triple]] = (Get-FileHash "release\$($kind[$triple] -f $label)" -Algorithm SHA256).Hash }
+foreach ($file in Get-ChildItem $from) {
+    $text = [IO.File]::ReadAllText($file.FullName).Replace('PackageVersion: 3.0', "PackageVersion: $number").Replace('v3.0', $label)
+    $text = $text -replace 'ReleaseDate: .*', "ReleaseDate: $(Get-Date -Format yyyy-MM-dd)"
+    $text = $text -replace '(?s)(Architecture: x64.*?InstallerSha256: )\w+', "`${1}$($hashes['x64'])" -replace '(?s)(Architecture: arm64.*?InstallerSha256: )\w+', "`${1}$($hashes['aarch64'])"
+    [IO.File]::WriteAllText("$PWD\$to\$($file.Name)", $text)
+}
 
 # With a release-signing key (scripts\new-signing-key.ps1), SHA256SUMS.txt is signed: programs
 # built with release-signing.pub refuse updates whose checksums are not signed with this key.
