@@ -174,8 +174,9 @@ pub fn poll(ctx: &mut PollContext) {
         if product.is_some_and(|(vid, pid)| (super::gamesir::supports(vid, pid) || super::gamesir_sapjoy::supports(vid, pid)) && has_vendor_reading((vid, pid))) {
             continue;
         }
-        // Read over Bluetooth LE (gamesir_ble.rs, armorx.rs): XInput only ever says "Full" for these.
-        if product.is_some_and(|p| [super::gamesir_ble::DONGLE, super::armorx::DONGLE].contains(&p) && ctx.is_claimed(p.0, p.1)) {
+        // Read over Bluetooth LE (gamesir_ble.rs, armorx.rs) or HID (razer_wolverine.rs): XInput only ever says "Full" for these.
+        let read_elsewhere = [super::gamesir_ble::DONGLE, super::armorx::DONGLE, super::razer_wolverine::IDS[0], super::razer_wolverine::IDS[1]];
+        if product.is_some_and(|p| read_elsewhere.contains(&p) && ctx.is_claimed(p.0, p.1)) {
             continue;
         }
         let flydigi_hid = product.is_some_and(|(vid, pid)| super::flydigi::supports(vid, pid) && has_vendor_reading((vid, pid)));

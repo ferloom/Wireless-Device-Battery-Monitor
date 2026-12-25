@@ -1043,6 +1043,9 @@ pub fn poll(ctx: &mut PollContext) {
     forget_absent_receivers(&mut last_good, &ctx.colls);
     let first = ctx.out.len();
     for (vid, pid) in ctx.products(0x1532) {
+        if super::razer_wolverine::IDS.contains(&(vid, pid)) {
+            continue; // report id 4, and only while it is in use
+        }
         for c in ctx.find(vid, pid, |c| c.feat_len() == 91) {
             let Some(d) = HidDev::open_feature_only(&c) else { continue };
             let kb_tid = keyboard_battery_tid(pid);

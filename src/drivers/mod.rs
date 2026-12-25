@@ -156,6 +156,7 @@ pub mod rawm;
 pub mod razer;
 pub mod razer_blackshark_ps;
 pub mod razer_nari;
+pub mod razer_wolverine;
 pub mod requested;
 pub mod roccat;
 pub mod royal_kludge;

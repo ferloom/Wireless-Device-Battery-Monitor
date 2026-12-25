@@ -250,8 +250,36 @@ fn yealink_level(r: &[u8]) -> Option<Level> {
     ok.then_some((level(r[13])?, r[14] == 1))
 }
 
+/// What USB Connect sends to a BH72 behind the dongle, as its owner captured it (#1286): message 0010 in
+/// two reports, the last byte the xor of the whole message from byte 6 on.
+fn yealink_headset_request() -> [[u8; 64]; 2] {
+    let mut r = [[0u8; 64]; 2];
+    r[0][..22].copy_from_slice(&[0xC8, 0x01, 0x3C, 0, 0x2E, 0x4A, 0, 0, 0, 0, 0xDA, 0xDA, 0xDA, 0xDA, 0, 0x43, 0x21, 0x44, 0x2C, 0xC8, 0x03, 0x06]);
+    r[0][23] = 0x10;
+    r[1][..4].copy_from_slice(&[0xC8, 0x02, 0x14, 0x04]);
+    r[1][23] = r[0][6..].iter().fold(0, |a, b| a ^ b);
+    r
+}
+
+/// The answer to it, or the same block as a notification (0008): the level, two running times and the
+/// voltage. 90 and 89 % in the capture, 88 % in the app a little later. No charging flag is known.
+fn yealink_headset_level(r: &[u8]) -> Option<Level> {
+    let ok = r.len() >= 43 && r[..2] == [0xC8, 0x39] && r[4..7] == [0x3F, 0x00, 0x4A] && r[8..12] == [0xDA; 4] && r[17] == 0xC8;
+    let at = match (r.get(18)?, r.get(21..24)?) {
+        (0x03, [0x10, 0x0E, 0x00]) => 27,
+        (0x3B, [0x08, 0x00, 0x0E]) => 25,
+        _ => return None,
+    };
+    (ok && r[at + 1..at + 4] == [0; 3]).then_some((level(r[at])?, false))
+}
+
 fn yealink(c: &HidColl) -> Option<Level> {
-    HidDev::open(c)?.ask(&[0xC8, 0x13, 0x10, 0x00, 0x31, 0x02, 0x01, 0, 0, 0, 0, 0, 0x02], 2000, yealink_level)
+    let d = HidDev::open(c)?;
+    let [first, last] = yealink_headset_request();
+    if let Some(found) = d.write(&first).then(|| d.ask(&last, 1000, yealink_headset_level)).flatten() {
+        return Some(found);
+    }
+    d.ask(&[0xC8, 0x13, 0x10, 0x00, 0x31, 0x02, 0x01, 0, 0, 0, 0, 0, 0x02], 2000, yealink_level)
 }
 
 /// Pushed every ~2 s while the mouse is awake: `11 10 48 01 LL`, matched against EWEADN's app at 99 and
@@ -525,6 +553,19 @@ mod tests {
         off[10] = 0x01; // the receiver repeats the last level without the mouse
         assert_eq!(telink_level(&off), None);
         assert_eq!(yealink_level(&[0xC8, 0x39, 0x20, 0, 0x0A, 0, 0, 0, 2, 0, 0, 0, 0, 80, 1]), Some((80, true)));
+        let [first, last] = yealink_headset_request();
+        assert_eq!((first[16], first[23], last[23]), (0x21, 0x10, 0xD7)); // as captured
+        let answer = [
+            0xC8, 0x39, 0x3C, 0, 0x3F, 0, 0x4A, 0, 0xDA, 0xDA, 0xDA, 0xDA, 0, 0x43, 0x21, 0x54, 0x2C, 0xC8, 0x03, 0x14, 0, 0x10, 0x0E, 0, 0, 0, 0, 0x5A, 0, 0,
+            0, 0x18, 0x06, 0, 0, 0xF0, 0x3C, 0, 0, 0x46, 0x10,
+        ];
+        assert_eq!(yealink_headset_level(&frame(64, &answer)), Some((90, false)));
+        let pushed = [
+            0xC8, 0x39, 0x3C, 0, 0x3F, 0, 0x4A, 0, 0xDA, 0xDA, 0xDA, 0xDA, 0, 0x43, 0x46, 0x54, 0x2C, 0xC8, 0x3B, 0x12, 0, 0x08, 0, 0x0E, 0, 0x59, 0, 0, 0,
+            0xDC, 0x05, 0, 0, 0x98, 0x3A, 0, 0, 0x3C, 0x10,
+        ];
+        assert_eq!(yealink_headset_level(&frame(64, &pushed)), Some((89, false)));
+        assert_eq!(yealink_headset_level(&frame(64, &[0xC8, 0x39, 0x3C, 0, 0x1F, 0, 0x97])), None); // its log
         let p = burst_packet(0x82, &[0x40]);
         assert_eq!((p[0], p[1], p[2], p[3], p[5], p[6]), (3, 0x82 + 1 + 1 + 0x40, 0x82, 1, 1, 0x40));
         assert_eq!(burst_body(&[3, 0x82, 0, 2, 0, 0xC0, 2], 0x82), None);

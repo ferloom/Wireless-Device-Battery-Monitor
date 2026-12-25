@@ -36,6 +36,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **SCYROX V12M Ultra** was never shown: its receiver answers with another frame, found by [iDea-u](https://github.com/iDea-u) (#1045).
 - **Pulsar X2 V3 / X2H v3:** the mouse stays in the list, dimmed with its last level, when the dongle says it cannot reach it.
 - **Rapoo VT mice:** a third charging state was not understood, so the level could go missing on the charger. May help with #1371.
+- **Yealink BH72** on the BT51 dongle never answered. It is now asked the way Yealink USB Connect does it, from a capture by [erjep11](https://github.com/erjep11) (#1286). Not confirmed yet.
 - **EWEADN mice** on their 8K receiver are called "EWEADN mouse", not "Wireless mouse".
 - **Hide the % sign** no longer leaves a gap where the sign was, so the number stands centred (#1255).
 - **ATK X1 Ultimate 2.0:** its DPI was shown five times too high and would have been written wrong, with *Try to read unknown devices* on. Measured by [gjhwssg](https://github.com/gjhwssg) (#1323).
@@ -63,7 +64,7 @@ Read as their owners' captures or other open projects describe. Most were not tr
 - **Mice:** VGN Dragonfly F1 V2 Pro+ (#1237), HECATE G3M Pro (#1079), MpandaMouse, EWEADN Z7 on its cable (#548), EWEADN G2 SE, GAMEBOOSTER GB-WM18W, OMW950 (#1232), AULA SC580 EVO, Fantech KANATA WG9RD (#496), FURYCUBE G11 and three more on the same receivers, Rapoo VT3 Max Master V2 (#1372) and 23 more Rapoo VT models, AJAZZ AJ179 and AJ159 on NearLink, RAWM Leviathan V4 and other RAWM mice on their cable, ZONE 51 Sage Pro.
 - **Keyboards:** VK87 Max V2 (#1035), CHERRY MX 2.0S (#1271), ILOVBEE B98 (#1205), DAREU keyboards on `260D:0037` (#1257), ASUS TX75 Analog by [2233329-cyber](https://github.com/2233329-cyber) (#1369), ROG Strix Morph 96 on its cable (#1284).
 - **More than 400 receivers and cables** from other open projects: ATK / VXE NearLink mice on their cables, HECATE mice and headsets, VGN mice on their cables, SCYROX, CROCIRIS, Delux, DAREU, Lenovo Legion, Darmoshark, Machenike and Thunderobot mice, ENDORFY, Ducky, KZZI and SONiX keyboards, XIBERIA headsets, 20 more Rapoo VT models and the Jabra Link 380. The whole list is in [DEVICES.md](DEVICES.md).
-- **Controller:** BEITONG KP40B2 (#1227).
+- **Controllers:** BEITONG KP40B2 (#1227), Razer Wolverine V3 Pro in PC mode. It is asked only while you use it, so that it can go to sleep.
 - **Mice on the HS6209 receiver** `32C2:0018`, by [LinineTy](https://github.com/LinineTy) (#1364).
 - **VK M5 EVO** (#1361).
 - **ARDOR GAMING Fury V2** shows that it is charging on its cable (#1302).
