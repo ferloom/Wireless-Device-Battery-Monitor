@@ -70,6 +70,10 @@ fn wake(colls: &[HidColl]) -> Option<(i32, bool)> {
     })
 }
 
+pub(crate) fn read(c: &HidColl, report: u8) -> Option<(i32, bool)> {
+    HidDev::open(c)?.ask(&[report, 0x35, 0xBB, 0x01], REPLY_MS, |r| parse(r, report))
+}
+
 pub fn poll(ctx: &mut PollContext) {
     // A connection that is there but silent, listed only when no other one answers.
     let mut silent = None;
@@ -97,7 +101,7 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 600,
             ..Default::default()
         };
-        let mut reply = colls.iter().find_map(|c| HidDev::open(c)?.ask(&[report, 0x35, 0xBB, 0x01], REPLY_MS, |r| parse(r, report)));
+        let mut reply = colls.iter().find_map(|c| read(c, report));
         if reply.is_none() && report == 0xD0 && first_time(&mut WOKEN.lock().unwrap_or_else(|e| e.into_inner()), pid, &colls[0].path) {
             reply = wake(&colls);
         }

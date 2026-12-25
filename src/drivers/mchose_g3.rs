@@ -32,7 +32,7 @@ pub fn decode(r: &[u8]) -> Option<(i32, bool)> {
     (r.len() >= 10 && r[0] == 0xAA && r[1] == 0x30 && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[9] == 1))
 }
 
-fn read(c: &HidColl) -> Option<(i32, bool)> {
+pub(crate) fn read(c: &HidColl) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
     d.flush();
     if !d.write(&request()) {

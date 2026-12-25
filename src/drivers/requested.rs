@@ -350,7 +350,7 @@ fn telink_level(r: &[u8]) -> Option<Level> {
     ok.then_some((level(r[11])?, r[12] == 1))
 }
 
-fn telink(c: &HidColl) -> Option<Level> {
+pub(crate) fn telink(c: &HidColl) -> Option<Level> {
     let d = HidDev::open_feature_only(c)?;
     let mut request = [0u8; 21];
     request[..2].copy_from_slice(&[0x51, 0x06]);

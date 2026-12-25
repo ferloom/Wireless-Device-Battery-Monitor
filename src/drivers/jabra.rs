@@ -27,6 +27,9 @@ use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x0B0E;
 const LINK_390: [u16; 4] = [0x2E50, 0x2E51, 0x2E56, 0x2E57];
+/// The Link 380 takes the same query on FF00:0001, as the original C++ BatteryHub asks it (GPL-3.0,
+/// src/drivers/jabra.cpp); not tried on hardware here.
+const LINK_380: [u16; 5] = [0x24C7, 0x24C8, 0x24C9, 0x24CA, 0x24E9];
 const REPORT: u8 = 0x05;
 const HOST: u8 = 0x00;
 /// GNP address of the headset paired to a Link dongle.
@@ -125,10 +128,11 @@ fn read(c: &HidColl) -> Option<Reading> {
 
 pub fn poll(ctx: &mut PollContext) {
     for (vid, pid) in ctx.products(VID) {
-        if !LINK_390.contains(&pid) {
+        let link_380 = LINK_380.contains(&pid);
+        if !link_380 && !LINK_390.contains(&pid) {
             continue;
         }
-        let colls = ctx.find(vid, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0005 && c.in_len() >= 64 && c.out_len() >= 64);
+        let colls = ctx.find(vid, pid, |c| c.page() == 0xFF00 && c.usage() == if link_380 { 0x0001 } else { 0x0005 } && c.in_len() >= 64 && c.out_len() >= 64);
         if colls.is_empty() {
             continue;
         }
@@ -138,7 +142,7 @@ pub fn poll(ctx: &mut PollContext) {
         let base = DeviceStatus {
             key: format!("jabra:{}", hex4(pid)),
             kind: DeviceKind::Headset,
-            via: "Jabra Link 390".into(),
+            via: if link_380 { "Jabra Link 380" } else { "Jabra Link 390" }.into(),
             hw: Some((vid, pid)),
             grace_sec: 120,
             ..Default::default()

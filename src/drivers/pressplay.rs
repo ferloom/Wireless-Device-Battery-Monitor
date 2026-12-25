@@ -12,7 +12,7 @@
 //!
 //! The original replays the vendor app's setup commands first; that is left out here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::HidDev;
+use crate::hid::{HidColl, HidDev};
 
 const VID: u16 = 0x7768;
 const PRODUCTS: [(u16, &str, &str); 8] = [
@@ -34,13 +34,17 @@ pub fn parse(r: &[u8]) -> Option<(i32, bool)> {
     (r.len() > 13 && r[..2] == REQUEST && matches!(r[2], 0x24 | 0x26) && r[13] <= 100).then(|| (i32::from(r[13]), false))
 }
 
+pub(crate) fn read(c: &HidColl) -> Option<(i32, bool)> {
+    HidDev::open(c)?.set_output_and_read(&REQUEST, 500).and_then(|r| parse(&r))
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for (pid, key, name) in PRODUCTS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
         let colls = ctx.find(VID, pid, |c| c.page() == 0xFFB2 && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
-        let found = colls.iter().find_map(|c| HidDev::open(c)?.set_output_and_read(&REQUEST, 500).and_then(|r| parse(&r)));
+        let found = colls.iter().find_map(read);
         let Some((percent, charging)) = found else { continue };
         let s = DeviceStatus {
             key: key.into(),

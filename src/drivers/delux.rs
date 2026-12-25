@@ -76,7 +76,7 @@ fn ask(d: &HidDev) -> Option<Reading> {
     d.get_feature(REPORT).and_then(|r| parse(&r))
 }
 
-fn query(c: &HidColl) -> Option<Reading> {
+pub(crate) fn query(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open_feature_only(c)?;
     let mut last = None;
     for _ in 0..ATTEMPTS {

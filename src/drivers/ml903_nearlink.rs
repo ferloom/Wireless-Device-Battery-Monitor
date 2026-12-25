@@ -4,7 +4,7 @@
 //! there on a real ML903: a read-only 64-byte query on FFA0:0002, `A0 02` and zeros, answered by
 //! `A1 02 ...` with the marker `02 25` at bytes 20-21 and the level at byte 22. Not tried here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::HidDev;
+use crate::hid::{HidColl, HidDev};
 
 const VID: u16 = 0x369B;
 const PID: u16 = 0x0024;
@@ -14,6 +14,10 @@ const REPLY_MS: u64 = 1000;
 /// The level from a reply (report id included).
 pub fn parse(r: &[u8]) -> Option<i32> {
     (r.len() == LEN && r[..2] == [0xA1, 0x02] && r[20..22] == [0x02, 0x25] && r[22] <= 100).then(|| i32::from(r[22]))
+}
+
+pub(crate) fn read(c: &HidColl) -> Option<i32> {
+    HidDev::open(c)?.ask(&[0xA0, 0x02], REPLY_MS, parse)
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -34,7 +38,7 @@ pub fn poll(ctx: &mut PollContext) {
         ..Default::default()
     };
     // The receiver stays listed while the mouse sleeps; the last reading is kept for the grace time.
-    let status = match colls.iter().find_map(|c| HidDev::open(c)?.ask(&[0xA0, 0x02], REPLY_MS, parse)) {
+    let status = match colls.iter().find_map(read) {
         Some(percent) => DeviceStatus { percent, ..base },
         None => DeviceStatus { connected: false, ..base },
     };

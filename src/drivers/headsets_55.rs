@@ -9,7 +9,7 @@
 //! The VGN collection has no interrupt OUT pipe, so its request goes as a HID output report. Not
 //! confirmed on hardware here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{self, HidDev};
+use crate::hid::{self, HidColl, HidDev};
 use crate::util::hex4;
 
 const VGN: (u16, u16) = (0x372E, 0x10BB);
@@ -54,6 +54,11 @@ pub fn vgn_parse(r: &[u8]) -> Option<i32> {
 /// `(level, on external power)` from the A7Pro's reply.
 pub fn aula_parse(r: &[u8]) -> Option<(i32, bool)> {
     (r.len() >= 4 && r[..2] == REQUEST[..2] && r[2] <= 100 && matches!(r[3], 0x00 | 0x02)).then(|| (i32::from(r[2]), r[3] == 0x00))
+}
+
+/// The same read without the "full" state.
+pub(crate) fn stated_read(c: &HidColl) -> Option<(i32, bool)> {
+    HidDev::open(c)?.ask(&REQUEST, 1000, stated_parse).map(|(level, charging, _)| (level, charging))
 }
 
 fn add(ctx: &mut PollContext, (vid, pid): (u16, u16), key: &str, name: &str, percent: i32, charging: bool, full: bool) {

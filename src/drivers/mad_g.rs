@@ -39,7 +39,7 @@ pub fn parse(r: &[u8]) -> Option<Option<(i32, bool)>> {
     Some(Some((level, (r[8] & 0x80) != 0)))
 }
 
-fn read(c: &HidColl) -> Option<Option<(i32, bool)>> {
+pub(crate) fn read(c: &HidColl) -> Option<Option<(i32, bool)>> {
     let d = HidDev::open(c)?;
     d.flush();
     if !d.set_feature(&[0x00, 0x82]) {

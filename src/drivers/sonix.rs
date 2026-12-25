@@ -44,7 +44,7 @@ use crate::util::{Deadline, hex4};
 /// documented dongles; the others are the list of the original C++ BatteryHub 1.1.1 (GPL-3.0,
 /// src/drivers/sonix.cpp), most of them marked there as untested on hardware. 342D:E411 is not here:
 /// gsky.rs reads it.
-const DONGLES: [(u16, u16, i32); 41] = [
+const DONGLES: [(u16, u16, i32); 73] = [
     (0x05AC, 0x024F, 3),
     (0x0C45, 0xFEFE, 3),
     (0x0C45, 0xFDFD, 3),
@@ -86,6 +86,39 @@ const DONGLES: [(u16, u16, i32); 41] = [
     (0x36B0, 0x2003, -1), // wireless 2.4G dongle
     (0x362D, 0xD107, -1), // JZM5
     (0x342D, 0xE494, -1), // ILOVBEE B98 (#1205)
+    // Device requests in the original's list, with the same collection; not tried on hardware.
+    (0x362D, 0x1310, -1), // QingNiao 75
+    (0x362D, 0x1313, -1), // QingLong 4.0
+    (0x362D, 0x1316, -1), // Qingniao 75 HE
+    (0x362D, 0x1329, -1), // QingLong JT Ultra 8K
+    (0x362D, 0x132B, -1), // QingLong 4.0 Ultra 8K
+    (0x362D, 0x150C, -1), // JamesDonkey A3 HE
+    (0x36B0, 0x300E, -1), // EVO80
+    (0x36B0, 0x30A9, -1), // EVO75
+    (0x36B0, 0x30C3, -1), // ESSENTIAL75W
+    (0x36B0, 0x30CC, -1), // CIDOO QK75
+    (0x36B0, 0x30DB, -1), // Impact 80 JIS
+    (0x19F5, 0x3265, -1), // NuPhy Air96 V2
+    (0x342D, 0xE40B, -1), // Terra Nova 2.4G
+    (0x1EA7, 0xCED3, -1), // Zoom75 ireless
+    (0x222C, 0x111C, -1), // Jiffy 75 LP
+    (0x28E9, 0x3199, -1), // MMD KM40
+    (0x28E9, 0xCB0C, -1), // Bread65V2
+    (0x28E9, 0xCB66, -1), // HY64_V2_2.4G
+    (0x3869, 0x63E1, -1), // IQUNIX EV63
+    (0x3869, 0x7C18, -1), // IQUNIX EV63
+    (0x379A, 0x0303, -1), // Rockfall 3 Wireless
+    (0x514B, 0x4D02, -1), // QK80 MK2
+    (0xA1C3, 0xB0BB, -1), // ONIONITE87_2.4G
+    (0x342D, 0xE406, -1), // 87C 2.4G dongle
+    (0x342D, 0xE421, -1), // CHUNRI87
+    (0x342D, 0xE453, -1), // RK 2.4G dongle
+    (0x342D, 0xE4D2, -1), // MonsGeek M1 V5 VIA
+    (0x342D, 0xE4D3, -1), // MonsGeek M2 V5 VIA
+    (0x342D, 0xE4E3, -1), // Akko Gem 01 VIA
+    (0x342D, 0xE50A, -1), // 2.4G Wireless Rx
+    (0x342D, 0xE538, -1), // Lucky65 V3
+    (0x342D, 0xE543, -1), // S21
 ];
 const LEN: usize = 32;
 const REPLY_MS: u64 = 800;

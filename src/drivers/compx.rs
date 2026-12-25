@@ -50,7 +50,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 114] = [
+const PRODUCTS: [Product; 132] = [
     // Dark Project Novus, as listed by Joule (github.com/DillanCidral/Joule); not tried on hardware here.
     p(0x3554, 0xFB0A, "Dark Project Novus", "darkproject-novus", false),
     // A receiver MCHOSE's web hub lists for its first A5 mice, also used by other brands (a Kysona
@@ -229,6 +229,26 @@ const PRODUCTS: [Product; 114] = [
     p(0x3554, 0xF5A9, "MpandaMouse", "f5a9", false),
     // The same collections in its owner's report (#1079), and listed by the original.
     p(0x35BB, 0xD3FB, "HECATE G3M Pro", "hecate-d3fb", false),
+    // The mice of these receivers on their cables, from VGN's own client (as SETTMetter lists it) and the
+    // original's kysona.cpp; not tried on hardware.
+    p(0x3554, 0xF502, "VGN / ATK Dragonfly F1", "f503", true),
+    p(0x3554, 0xF50A, "VGN mouse", "vgn-f50b", true),
+    p(0x3554, 0xFB3D, "VGN Y2 Ultra", "vgn-fb3e", true),
+    p(0x3554, 0xFB51, "VGN DragonFly F1 SE", "fb50", true),
+    p(0x3554, 0xFB53, "VGN Y2 Master", "vgn-fb53", true),
+    p(0x3554, 0xFB55, "VGN Y2 Pro Max", "vgn-fb54", true),
+    p(0x3554, 0xFB59, "VGN Dragonfly 3 Master", "vgn-fb58", true),
+    p(0x391D, 0x1005, "VGN Dragonfly 3 Master", "vgn-1a05", true),
+    p(0x391D, 0x101D, "VGN Dragonfly 3 MasterGT", "vgn-1a1a", true),
+    p(0x391D, 0x1032, "VGN Dragonfly F2 MasterGT", "vgn-102d", true),
+    p(0x391D, 0x1034, "VGN Dragonfly Y2 V2 MasterGT", "vgn-1a2f", true),
+    p(0x391D, 0x1035, "VGN Dragonfly F2 Turbo", "vgn-1a30", true),
+    p(0x391D, 0x1036, "VGN Dragonfly F2 Turbo+", "vgn-1a31", true),
+    p(0x391D, 0x1038, "VGN Dragonfly F1 V2 SE+", "vgn-1a32", true),
+    p(0x391D, 0x1A33, "VGN Dragonfly 3 MINI SE+", "vgn-1039", true),
+    p(0x35BB, 0xD3FA, "HECATE G3M Pro", "hecate-d3fb", true),
+    p(0x35BB, 0xD3FC, "HECATE G3M Pro", "hecate-d3fb", true),
+    p(0x35BB, 0xD3FD, "HECATE G3M Pro", "hecate-d3fb", true),
 ];
 
 pub fn checksum(b: &[u8]) -> u8 {

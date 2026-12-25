@@ -142,7 +142,7 @@ fn g3m_state(level: i32, state: u8, cable: bool) -> (i32, bool) {
     (level, state == 2 || state == 1 && cable && level < 100)
 }
 
-fn g3m_read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
+pub(crate) fn g3m_read(c: &HidColl, cable: bool) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
     d.flush();
     let mut ask = [0u8; 64];
@@ -209,9 +209,17 @@ const OTHERS: [(u16, u16, &str, DeviceKind, u8); 7] = [
 
 const Z87_CABLE: (u16, u16) = (0x373B, 0x1013);
 
+/// One battery query with the request byte 4 the device's own software sends.
+pub(crate) fn ask(c: &HidColl, variant: u8) -> Option<(i32, bool)> {
+    static SEQ: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+    let mut ask = request(seq, false);
+    ask[4] = variant;
+    HidDev::open(c)?.ask(&ask, 1000, |r| parse(r, seq)).flatten()
+}
+
 fn poll_others(ctx: &mut PollContext) {
     poll_g3m(ctx);
-    static SEQ: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
     for (vid, pid, name, kind, variant) in OTHERS {
         if ctx.is_claimed(vid, pid) {
             continue;
@@ -223,12 +231,7 @@ fn poll_others(ctx: &mut PollContext) {
             continue;
         }
         let colls = ctx.find(vid, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() >= 10 && c.in_len() >= 10);
-        let found = colls.iter().find_map(|c| {
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
-            let mut ask = request(seq, false);
-            ask[4] = variant;
-            HidDev::open(c)?.ask(&ask, 1000, |r| parse(r, seq)).flatten()
-        });
+        let found = colls.iter().find_map(|c| ask(c, variant));
         let Some((percent, charging)) = found else { continue };
         let s = DeviceStatus {
             key,

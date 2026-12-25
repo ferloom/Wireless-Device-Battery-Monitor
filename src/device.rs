@@ -808,6 +808,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::hecate::poll(&mut ctx);
     drivers::ml903_nearlink::poll(&mut ctx);
     drivers::eightbitdo::poll(&mut ctx);
+    drivers::known_receivers::poll(&mut ctx); // after every driver of its own
     drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::generic::poll(&mut ctx);
@@ -1084,6 +1085,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::hecate::poll(&mut ctx);
     drivers::ml903_nearlink::poll(&mut ctx);
     drivers::eightbitdo::poll(&mut ctx);
+    drivers::known_receivers::poll(&mut ctx); // after every driver of its own
     drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
     drivers::steam::poll(&mut ctx); // listen-only; up to 5 s per live puck slot on a full read

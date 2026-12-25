@@ -75,7 +75,7 @@ fn poll_c001(ctx: &mut PollContext) {
     ctx.add(s, VID, K03S_C001);
 }
 
-fn read(c: &HidColl, pid: u16) -> Option<i32> {
+pub(crate) fn read(c: &HidColl, pid: u16) -> Option<i32> {
     let d = HidDev::open(c)?;
     if pid == K06S {
         // `55 10 01` carries the same level in about 70 ms; the `55 10 09 01` report takes 6 to 9 s.

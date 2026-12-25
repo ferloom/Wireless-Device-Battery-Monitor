@@ -103,6 +103,7 @@ pub mod jbl_hidv3;
 pub mod jbl_quantum800;
 pub mod keychron;
 pub mod keychron_nape;
+pub mod known_receivers;
 pub mod kraken_v3pro;
 pub mod kraken_v4;
 pub mod legion_go;

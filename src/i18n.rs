@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn driver_connections_are_translatable() {
         // Names of products, protocols and standards: the same in every language.
-        const NAMES: [&str; 6] = ["Bluetooth", "HID", "Jabra Link 390", "NearLink receiver", "Xbox Wireless", "Xbox Wireless / Bluetooth"];
+        const NAMES: [&str; 7] = ["Bluetooth", "HID", "Jabra Link 380", "Jabra Link 390", "NearLink receiver", "Xbox Wireless", "Xbox Wireless / Bluetooth"];
         let listed: BTreeSet<&str> = crate::device::CONNECTIONS.iter().copied().chain(NAMES).collect();
         let found = driver_connection_texts();
         assert!(found.contains("Logitech receiver") && found.contains("USB cable"), "{found:#?}");

@@ -127,7 +127,7 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
 /// battery, 2 or 3 charging (0 too on battery, as the VT3 Max Gen2 sends: a VT3S Max, #1288), byte 8 =
 /// level. Only listened to.
-const NORDIC: [(u16, u16, &str); 48] = [
+const NORDIC: [(u16, u16, &str); 68] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -160,7 +160,7 @@ const NORDIC: [(u16, u16, &str); 48] = [
     (0x14A1, 0x46A1, "Rapoo VT0 Air MAX"),
     // Device requests with the same 19-byte FF00:0002 collection; not tried on hardware.
     (0x1B0C, 0x4B0C, "Rapoo VT3 Air MAX V2"),
-    (0x1B20, 0x0000, "Rapoo VT2 RT V2"),
+    (0x1B20, 0x4B20, "Rapoo VT2 RT V2"),
     // The first by its owner's captures (#1372). The rest are the other models of Rapoo Hub's own list, as
     // BatteryTray (MIT, passive_mice.rs) and HaloBattery (MIT) have them; not tried on hardware.
     (0x146D, 0x466D, "Rapoo VT3 Max Master V2"),
@@ -187,6 +187,27 @@ const NORDIC: [(u16, u16, &str); 48] = [
     (0x145B, 0x465B, "Rapoo VT4 V2"),
     (0x1451, 0x4651, "Rapoo VT6"),
     (0x1452, 0x4652, "Rapoo VT6 Max"),
+    // More of the same list, from Octans' table (facts only); not tried on hardware.
+    (0x14A7, 0x46A7, "Rapoo VT7 Pro V2"),
+    (0x14A8, 0x46A8, "Rapoo VT7S Pro V2"),
+    (0x1B0E, 0x4B0E, "Rapoo VT7 Air MAX V2"),
+    (0x1B02, 0x4B02, "Rapoo VT7S Max V2"),
+    (0x1B05, 0x4B05, "Rapoo VT7 Max V2"),
+    (0x1470, 0x4670, "Rapoo VT7 Max Master V2"),
+    (0x1B08, 0x4B08, "Rapoo VT9 Max V2"),
+    (0x1473, 0x4673, "Rapoo VT9 Max Master V2"),
+    (0x1459, 0x4659, "Rapoo VT7S V2"),
+    (0x1B15, 0x4B15, "Rapoo VT8 Air MAX V2"),
+    (0x1B10, 0x4B10, "Rapoo VT9 Air MAX V2"),
+    (0x1B0F, 0x4B0F, "Rapoo VT7S Air MAX V2"),
+    (0x1B11, 0x4B11, "Rapoo VT9S Air MAX V2"),
+    (0x1471, 0x4671, "Rapoo VT7S Max Master V2"),
+    (0x146C, 0x466C, "Rapoo VT8 V2"),
+    (0x1B0B, 0x4B0B, "Rapoo VT8 Max V2"),
+    (0x1478, 0x4678, "Rapoo VT8 Max Master V2"),
+    (0x1453, 0x4653, "Rapoo VT9S V2"),
+    (0x14AA, 0x46AA, "Rapoo VT9S Pro V2"),
+    (0x1B01, 0x4B01, "Rapoo VT9S Max V2"),
 ];
 
 /// `(percent, charging)` from a VT_nrf54L status report.

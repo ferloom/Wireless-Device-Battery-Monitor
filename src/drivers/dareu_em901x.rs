@@ -27,13 +27,27 @@ use crate::util::{Deadline, hex4};
 const ANY_INTERFACE: [u16; 3] = [0x14A5, 0x3299, 0x292B];
 /// ENDORFY LIX Plus Onix and Studio Pro WHG03P: the same pair and exchange in myfinder-device-battery
 /// (AGPL, facts only), not confirmed.
-const MODELS: [(u16, u16, u16, &str, bool); 6] = [
+const MODELS: [(u16, u16, u16, &str, bool); 19] = [
     (0x3299, 0x0000, 0x006C, "ENDORFY LIX Plus Onyx Wireless", true),
     (0x292B, 0x0000, 0xF112, "Studio Pro WHG03P", true),
     (ANY_INTERFACE[0], 0x0000, 0xC009, "iRocks M31R", false),
     (0x260D, 0x1090, 0x1074, "DAREU EM901X", true),
     (0x25A7, 0xFA7B, 0xFA7C, "Fantech Helios Go XD5", false),
     (0x260D, 0x0000, 0x1125, "Sharkoon Skiller SGM50W", true),
+    // Device requests in the original's list, with the same pair of collections; not tried on hardware.
+    (0x047D, 0x0000, 0x80D6, "Kensington SlimBlade Pro", true),
+    (0x3299, 0x0000, 0x006A, "ENDORFY LIX Plus", true),
+    (0x3299, 0x0000, 0x006E, "ENDORFY mouse", true),
+    (0x3299, 0x0000, 0x0074, "ENDORFY mouse", true),
+    (0x3299, 0x0000, 0x5406, "SPC Gear LIX Plus Wireless", true),
+    (0x260D, 0x0000, 0x1062, "DAREU mouse", true),
+    (0x260D, 0x0000, 0x1079, "DAREU mouse", true),
+    (0x260D, 0x0000, 0x1026, "DAREU mouse", true),
+    (0x33E4, 0x0000, 0x00AA, "G-Wolves Hati S", true),
+    (0x33E4, 0x0000, 0x001A, "G-Wolves HSK Plus ACE", true),
+    (0x3554, 0x0000, 0xFD01, "Lenovo Legion R360", true),
+    (0x3554, 0x0000, 0xFD13, "Carbon Wireless", true),
+    (0x260D, 0x0000, 0x2013, "DAREU EH755", true),
 ];
 const LEN: u16 = 17;
 const REPLY_MS: u64 = 1000;

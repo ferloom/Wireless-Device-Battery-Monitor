@@ -7,7 +7,7 @@
 //! Protocol captured from the web driver and checked on hardware by the reporter (#1045).
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::HidDev;
+use crate::hid::{HidColl, HidDev};
 
 const VID: u16 = 0x395A;
 const PID: u16 = 0x000A;
@@ -27,13 +27,16 @@ fn parse_battery(report: &[u8]) -> Option<(i32, bool)> {
     (matches!((kind, linked), (0x0E, _) | (0x2E, 1)) && level <= 100).then_some((i32::from(level), charging == 1))
 }
 
+pub(crate) fn read(c: &HidColl) -> Option<(i32, bool)> {
+    HidDev::open(c)?.ask(&request(), 600, parse_battery)
+}
+
 pub fn poll(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID) {
         return;
     }
     let receivers = ctx.find(VID, PID, |c| c.page() == 0xFF00 && c.usage() == 0x0002 && c.in_len() == REPORT_LEN && c.out_len() == REPORT_LEN);
-    let request = request();
-    let Some((percent, charging)) = receivers.iter().find_map(|c| HidDev::open(c)?.ask(&request, 600, parse_battery)) else { return };
+    let Some((percent, charging)) = receivers.iter().find_map(read) else { return };
     ctx.add(
         DeviceStatus {
             key: "scyrox:395a:000a".into(),
