@@ -999,6 +999,9 @@ struct App {
     digits: HashMap<String, Change<String>>,
     rings: HashMap<String, Change<f32>>,
     digit_values: HashMap<String, i32>,
+    /// The number in the icon of an add-on's widget (key -> number, and whether it has one now:
+    /// one that goes is still drawn while it shrinks away). See `alike`.
+    numbers: HashMap<String, (usize, bool)>,
     /// The sensors' widgets, one per taskbar that shows them: (taskbar, popup).
     sensor_strips: Vec<(HWND, HWND)>,
     /// Their places (registry key -> layout), read once.
@@ -2330,6 +2333,15 @@ fn item_captions(items: &[Item]) -> HashMap<usize, String> {
         .collect()
 }
 
+/// Which of the widgets (key, icon) look the same as another one: each gets a number, from 1, always
+/// the same whatever order they stand in.
+fn alike<T: PartialEq>(mut icons: Vec<(String, T)>) -> HashMap<String, usize> {
+    icons.sort_by(|a, b| a.0.cmp(&b.0));
+    icons.dedup_by(|a, b| a.0 == b.0);
+    let same = |i: usize, upto: usize| icons[..upto].iter().filter(|o| o.1 == icons[i].1).count();
+    (0..icons.len()).filter(|&i| same(i, icons.len()) > 1).map(|i| (icons[i].0.clone(), same(i, i) + 1)).collect()
+}
+
 /// `text` in the lower right corner of `icon`, the icon cleared 1 px around it so both stay readable
 /// on any taskbar. As tall as the icon; wider only for a caption wider than it.
 fn captioned(icon: &Mask, text: &Mask) -> Mask {
@@ -3028,13 +3040,43 @@ impl App {
         if self.is_sensor(strip) { self.sensor_list_of(strip).into_iter().nth(i) } else { self.visible_at(i).cloned() }
     }
 
+    /// Counts the add-ons' widgets that are shown with the same icon, whichever add-ons they are of.
+    fn number_alike<'a>(&mut self, shown: impl Iterator<Item = &'a DeviceStatus>) {
+        let mut icons = Vec::new();
+        for d in shown {
+            let slot = drawn::slot_of(d);
+            let glyph = if d.is_system() { Some(drawn::glyph(slot)) } else { addon_host::device_said(&d.key).map(|s| s.icon.map_or(' ', |i| i.0)) };
+            // Not one it draws whole, nor one with a picture of the user's.
+            let Some(glyph) = glyph.filter(|_| !drawn::draws(slot) && self.dev_look(&d.key).icon.is_none()) else { continue };
+            icons.push((d.key.clone(), drawn::icon(slot, drawn::ICON, 16).map_or(Err(glyph), |m| Ok(m.a))));
+        }
+        for (key, _) in &icons {
+            self.numbers.entry(key.clone()).or_default().1 = false;
+        }
+        self.numbers.extend(alike(icons).into_iter().map(|(key, n)| (key, (n, true))));
+    }
+
+    /// `icon` of `d` with its number in the corner: it grows in, rolls over to another and shrinks away.
+    fn numbered(&mut self, d: &DeviceStatus, icon: Mask, font: HFONT, light: bool) -> Mask {
+        let Some(&(n, on)) = self.numbers.get(&d.key) else { return icon };
+        let key = format!("{}#", d.key);
+        let size = ring_step(&mut self.rings, &key, on as u8 as f32, Instant::now());
+        if n == 0 || size < 0.1 {
+            return icon;
+        }
+        let number = self.level_mask(&key, &n.to_string(), n as i32, font, light);
+        captioned(&icon, &if size < 1.0 { scale_mask(&number, size) } else { number })
+    }
+
     /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
     fn paint_sensors(&mut self) {
         let mut grown = false;
         let mut leaving: Vec<HWND> = Vec::new();
-        for (bar, strip) in self.sensor_strips.clone() {
-            // A widget switched off in "My taskbar" has nothing to show, so it pops out and stays out.
-            let want = if float::switched_off(self, strip) { Vec::new() } else { self.sensor_list_of(strip) }.into_iter().map(|d| (d.key.clone(), Some(d))).collect::<Vec<_>>();
+        // A widget switched off in "My taskbar" has nothing to show, so it pops out and stays out.
+        let lists: Vec<(HWND, HWND, Vec<DeviceStatus>)> = self.sensor_strips.iter().map(|&(bar, strip)| (bar, strip, if float::switched_off(self, strip) { Vec::new() } else { self.sensor_list_of(strip) })).collect();
+        self.number_alike(lists.iter().flat_map(|l| &l.2));
+        for (bar, strip, list) in lists {
+            let want = list.into_iter().map(|d| (d.key.clone(), Some(d))).collect::<Vec<_>>();
             let key = strip.0 as isize;
             let mut v = self.views.remove(&key).unwrap_or_default();
             let went = want.is_empty() && !v.gone && v.size.cx > 0;
@@ -3619,7 +3661,7 @@ impl App {
                 let Some(fill) = r.fill.filter(|_| self.ring) else {
                     let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), own, alpha, px(5.0)) {
                         Some(p) => p,
-                        None => Piece::new(Some(i), device_icon(d, icons, light), own, alpha, px(5.0)),
+                        None => Piece::new(Some(i), self.numbered(d, device_icon(d, icons, light), caption_font, light), own, alpha, px(5.0)),
                     };
                     icon_piece.glow = glow;
                     pieces.push(icon_piece);
@@ -3629,7 +3671,7 @@ impl App {
                 // In ring style the ring shows how far it is; the reading and its label stand beside it.
                 let color = if r.hot { red } else { own };
                 let view = if r.label.is_empty() { drawn::ICON } else { drawn::BARE };
-                let (base, arc) = ring_masks_with(&reading_icon(d, view, ring_font, light), px(28.0), (2.5 * s).max(2.0), fill as f32 / 100.0, 0.0, 1.0);
+                let (base, arc) = ring_masks_with(&self.numbered(d, reading_icon(d, view, ring_font, light), caption_font, light), px(28.0), (2.5 * s).max(2.0), fill as f32 / 100.0, 0.0, 1.0);
                 let mut p = Piece::new(Some(i), base, icon_tint(r.hot), alpha, px(4.0));
                 p.second = Some((arc, color));
                 p.glow = glow;
@@ -3666,6 +3708,7 @@ impl App {
                         *a = (*a as f32 * shown).round() as u8;
                     }
                 }
+                let icon = self.numbered(d, icon, caption_font, light);
                 let volume_text = said.fill.filter(|_| !self.percent_off && !self.ring);
                 let mut p = if self.ring {
                     let volume = said.fill.map_or(1.0, |v| v as f32 / 100.0);
@@ -3698,7 +3741,7 @@ impl App {
                 let dpx = px(28.0);
                 let thick = (2.5 * s).max(2.0);
                 let ring_gap_after = if has_right { px(4.0) } else { 0 };
-                let icon = device_icon(d, ring_font, light);
+                let icon = self.numbered(d, device_icon(d, ring_font, light), caption_font, light);
                 let p = custom_ring_piece(Some(i), kept.icon.as_deref(), dpx, thick, 0.0, 0.0, 1.0, 0.0, own, own, alpha, ring_gap_after)
                     .unwrap_or_else(|| {
                         let (base, _) = ring_masks_with(&icon, dpx, thick, 0.0, 0.0, 1.0);
@@ -3730,7 +3773,7 @@ impl App {
                 let ring_gap_after = if has_right { px(if show_bar { 6.0 } else { 5.0 }) } else { px(4.0) };
                 let fill = ring_step(&mut self.rings, &d.key, fill, now);
                 let draw_frac = ring_fill_fraction(fill, gap);
-                let icon = device_icon(d, ring_font, light);
+                let icon = self.numbered(d, device_icon(d, ring_font, light), caption_font, light);
                 let p = custom_ring_piece(Some(i), kept.icon.as_deref(), dpx, thick, draw_frac, gap, 1.0, open, icon_tint(low), ring_color, alpha, ring_gap_after)
                     .unwrap_or_else(|| {
                         let (base, mut arc) = ring_masks_with(&icon, dpx, thick, draw_frac, gap, 1.0);
@@ -3751,7 +3794,7 @@ impl App {
                 let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), icon_tint(low), alpha, icon_gap) {
                     Some(p) => p,
                     None => {
-                        let mut icon = device_icon(d, icons, light);
+                        let mut icon = self.numbered(d, device_icon(d, icons, light), caption_font, light);
                         if let Some(c) = captions.get(&i) {
                             icon = captioned(&icon, &mask(c, caption_font, light));
                         }
@@ -10957,7 +11000,7 @@ unsafe fn show_menu_once(
                 }
                 // What can be changed from here, as the add-on's manifest lists it: BatteryHub makes the items.
                 let manifest = addons::widget::manifest(&id);
-                for (k, set) in manifest.iter().flat_map(|m| m.settings.iter()).enumerate().filter(|(k, s)| *k < 16 && s.kind != "choose") {
+                for (k, set) in manifest.iter().flat_map(|m| m.settings.iter()).enumerate().filter(|(k, s)| *k < 16 && !["choose", "several"].contains(&s.kind.as_str())) {
                     let (text, on) = match set.kind.as_str() {
                         "toggle" => (tr(&set.name), addons::option(&id, &set.key, set.default != 0)),
                         "cycle" => (format!("{}: {}", tr(&set.name), set.shown(addons::setting(&id, &set.key, set.default))), false),
@@ -15648,6 +15691,38 @@ mod tests {
             let (arc, _) = p[0].second.as_ref().unwrap();
             assert!(arc.a[14 * 28 + 25] > 128);
         }
+    }
+
+    #[test]
+    fn widgets_with_the_same_icon_get_numbers() {
+        let of = |v: &[(&str, u8)]| {
+            let mut n: Vec<_> = alike(v.iter().map(|(k, i)| (k.to_string(), *i)).collect()).into_iter().collect();
+            n.sort();
+            n
+        };
+        assert!(of(&[("a", 1), ("b", 2)]).is_empty());
+        // On two monitors it is one widget still.
+        assert!(of(&[("a", 1), ("a", 1)]).is_empty());
+        let two = [("a".to_string(), 1), ("a#x".to_string(), 2)];
+        assert_eq!((of(&[("a#x", 1), ("b", 2), ("a", 1)]), of(&[("a", 1), ("a#x", 1)])), (two.to_vec(), two.to_vec()));
+
+        // A second one comes: the first one's number grows in, and shrinks away when it goes.
+        let mut app = App::default();
+        let (d, icon) = (speaker(50), Mask { w: 20, h: 20, a: vec![255; 400] });
+        let font = make_font(12, 400, "Segoe UI", "Segoe UI", 0);
+        let drawn = |app: &mut App, n: (usize, bool), later: bool| {
+            app.numbers.insert(d.key.clone(), n);
+            app.numbered(&d, icon.clone(), font, false);
+            if later {
+                app.rings.values_mut().for_each(|c| c.at = Instant::now().checked_sub(std::time::Duration::from_secs(2)).unwrap());
+            }
+            app.numbered(&d, icon.clone(), font, false).a != icon.a
+        };
+        assert!(!drawn(&mut app, (0, false), true));
+        assert!(!drawn(&mut app, (1, true), false) && app.levels_changing());
+        assert!(drawn(&mut app, (1, true), true) && !app.levels_changing());
+        assert!(drawn(&mut app, (1, false), false) && app.levels_changing());
+        assert!(!drawn(&mut app, (1, false), true));
     }
 
     #[test]

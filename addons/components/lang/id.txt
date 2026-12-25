@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, su
 Disk = Disk
 Load and temperature in one widget = Beban dan suhu dalam satu widget
 New values every = Nilai baru setiap
+Disks to show = Disk yang ditampilkan

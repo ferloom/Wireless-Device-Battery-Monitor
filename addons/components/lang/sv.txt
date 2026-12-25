@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, te
 Disk = Disk
 Load and temperature in one widget = Belastning och temperatur i en widget
 New values every = Nya värden var
+Disks to show = Diskar som visas

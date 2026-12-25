@@ -1,6 +1,6 @@
 //! The hover cards: the reading, the five minutes behind it, the memory and the programs using the
 //! most. BatteryHub says the theme's colours and the size; the rest is drawn here.
-use crate::draw::{Mask, draw_mask, line_mask, make_font, mask};
+use crate::draw::{Mask, line_mask, make_font, mask};
 use crate::icon::{Icon, arrow, icon};
 use crate::net::{LOG_LEN, speed_text, traffic_text};
 use crate::top;
@@ -86,22 +86,6 @@ pub struct Card {
     pub w: i32,
     pub h: i32,
     pub px: Vec<u32>,
-}
-
-/// `icon` (`n` x `n`) with `number` in its lower right corner, as BatteryHub marks two mice: the icon
-/// is cleared 1 px around it, so both stay readable.
-pub fn numbered(mut icon: Vec<u8>, n: i32, number: usize) -> Vec<u8> {
-    let font = make_font((n as f32 * 0.55).round().max(8.0) as i32, 700, "Segoe UI Variable Small", "Segoe UI", 0);
-    let m = draw_mask(&number.to_string(), font, false, false);
-    let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
-    let (x0, y0) = (n - m.w, n - m.h);
-    for y in (y0 - 1).max(0)..n {
-        for x in (x0 - 1).max(0)..n {
-            let inside = x >= x0 && y >= y0;
-            icon[(y * n + x) as usize] = if inside { m.a[((y - y0) * m.w + x - x0) as usize] } else { 0 };
-        }
-    }
-    icon
 }
 
 // ---- text ----------------------------------------------------------------------------------------

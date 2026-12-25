@@ -162,16 +162,34 @@ fn file_dialog(hwnd: HWND, filter: &str) -> Option<std::path::PathBuf> {
 /// The row of the open tab whose list is shown in the page's place; 0: none.
 static CHOOSING: AtomicU32 = AtomicU32::new(0);
 
-/// The list of a row: its title, what it offers and the id of what is set now.
-fn list_of(id: &str, row: u32) -> Option<(String, Vec<addons::Pick>, String)> {
+/// The list of a row: its title, what it offers and the ids of what is set now.
+fn list_of(id: &str, row: u32) -> Option<(String, Vec<addons::Pick>, Vec<String>)> {
     let settings = addons::widget::manifest(id)?.settings;
     if row == CHOOSE {
         let set = settings.into_iter().find(|s| s.kind == "choose")?;
-        return Some((tr(&set.name), offered(id), addons::store::text(id, &set.key)));
+        return Some((tr(&set.name), offered(id), vec![addons::store::text(id, &set.key)]));
     }
     let set = settings.into_iter().nth(row.checked_sub(SETTING)? as usize)?;
+    if set.kind == "several" {
+        return Some((tr(&set.name), addons::choices(id), several(id, &set.key)));
+    }
     let now = addons::setting(id, &set.key, set.default);
-    Some((tr(&set.name), values_of(&set)?, now.to_string()))
+    Some((tr(&set.name), values_of(&set)?, vec![now.to_string()]))
+}
+
+/// The ids a `several` setting holds.
+fn several(id: &str, key: &str) -> Vec<String> {
+    addons::store::text(id, key).split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect()
+}
+
+/// `now` with `id` in it, or without it when it was; the last one stays.
+fn with_or_without(mut now: Vec<String>, id: &str) -> Vec<String> {
+    match now.iter().position(|n| n == id) {
+        Some(_) if now.len() == 1 => {}
+        Some(at) => drop(now.remove(at)),
+        None => now.push(id.to_owned()),
+    }
+    now
 }
 
 /// What a `cycle` or `wheel` setting can be set to.
@@ -276,6 +294,10 @@ impl Dash {
                 let control = match set.kind.as_str() {
                     "choose" => Control::Value(chosen_name(id)),
                     "toggle" => Control::Switch(addons::option(id, &set.key, set.default != 0)),
+                    "several" => {
+                        let now = several(id, &set.key);
+                        Control::Value(addons::choices(id).into_iter().filter(|c| now.contains(&c.id)).map(|c| c.name).collect::<Vec<_>>().join(", "))
+                    }
                     "cycle" => Control::Value(set.shown(addons::setting(id, &set.key, set.default))),
                     _ => Control::Value(key_name(addons::scroll_choice(id, &set.key, set.default))),
                 };
@@ -696,9 +718,14 @@ pub(super) fn click(hwnd: HWND, id: u32) {
                         kept(addons::store::set(&id, &setting, &value));
                     }
                 } else if let Some(set) = addons::widget::manifest(&id).and_then(|m| m.settings.into_iter().nth((choosing - SETTING) as usize))
-                    && let Ok(v) = value.parse()
                 {
-                    kept(addons::set_setting(&id, &set.key, v));
+                    if set.kind == "several" {
+                        kept(addons::store::set(&id, &set.key, &with_or_without(several(&id, &set.key), &value).join(",")));
+                        // The list stays open: there may be more to choose.
+                        CHOOSING.store(choosing, Ordering::Relaxed);
+                    } else if let Ok(v) = value.parse() {
+                        kept(addons::set_setting(&id, &set.key, v));
+                    }
                     // What it changed can change where its widgets stand.
                     with(|d| d.prefs.ask_again());
                 }
@@ -773,7 +800,7 @@ pub(super) fn click(hwnd: HWND, id: u32) {
             {
                 match set.kind.as_str() {
                     "toggle" => kept(addons::set_option(&id, &set.key, !addons::option(&id, &set.key, set.default != 0))),
-                    "cycle" | "wheel" => choose(i),
+                    "cycle" | "wheel" | "several" => choose(i),
                     _ => {}
                 }
                 // What it changed can change where its widgets stand.
@@ -1054,7 +1081,7 @@ impl Dash {
                         break;
                     }
                     let id = PICK + k as u32;
-                    let chosen = *value == now;
+                    let chosen = now.contains(value);
                     let fill = if chosen { crate::gui::mix(t.panel, t.accent, 0.16) } else if self.hover == Some(id) { t.button_hover } else { crate::gui::mix(t.panel, t.text, 0.025) };
                     b.card(cx as f32, cy as f32, cw as f32, item_h as f32, 12.0 * s, fill, if chosen { t.accent } else { t.stroke });
                     let mut x = cx + px(18.0);
@@ -1155,6 +1182,10 @@ mod shortcut_tests {
         assert_eq!(of("cycle").map(|l| l[1..].to_vec()), Some(vec![("30".into(), "30 FPS".into()), ("60".into(), "60 FPS".into())]));
         assert_eq!(of("wheel").map(|l| (l.len(), l[1].clone())), Some((4, ("1".into(), "Ctrl".into()))));
         assert_eq!(of("toggle"), None);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_or_without(ids(&["a"]), "b"), ["a", "b"]);
+        assert_eq!(with_or_without(ids(&["a", "b"]), "a"), ["b"]);
+        assert_eq!(with_or_without(ids(&["b"]), "b"), ["b"]);
     }
 
     #[test]

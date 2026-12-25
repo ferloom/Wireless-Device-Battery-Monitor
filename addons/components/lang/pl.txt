@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, te
 Disk = Dysk
 Load and temperature in one widget = Obciążenie i temperatura w jednym widżecie
 New values every = Nowe wartości co
+Disks to show = Pokazywane dyski

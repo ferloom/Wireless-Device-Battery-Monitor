@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, �
 Disk = ดิสก์
 Load and temperature in one widget = โหลดและอุณหภูมิในวิดเจ็ตเดียว
 New values every = ค่าใหม่ทุก
+Disks to show = ดิสก์ที่จะแสดง

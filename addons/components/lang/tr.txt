@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = Görev çubuğund
 Disk = Disk
 Load and temperature in one widget = Yük ve sıcaklık tek widget'ta
 New values every = Yeni değer aralığı
+Disks to show = Gösterilecek diskler

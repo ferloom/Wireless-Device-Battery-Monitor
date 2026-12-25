@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, nh
 Disk = Ổ đĩa
 Load and temperature in one widget = Mức tải và nhiệt độ trong một widget
 New values every = Giá trị mới mỗi
+Disks to show = Ổ đĩa hiển thị

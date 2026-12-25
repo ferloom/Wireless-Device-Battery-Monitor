@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, te
 Disk = Schijf
 Load and temperature in one widget = Belasting en temperatuur in één widget
 New values every = Nieuwe waarden elke
+Disks to show = Weergegeven schijven

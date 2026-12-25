@@ -45,7 +45,8 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **Choose the install folder:** *Change folder...* in the setup, or `/DIR=D:\Apps` on the command line (#1291). An installed BatteryHub stays where it is when it updates.
 - **Don't read this device:** a button in *Help* → *Request support for a device...* that makes BatteryHub leave a device alone, e.g. a keyboard that wakes up or drops keys each time it is asked (#1151). The same button brings it back.
 - **MCHOSE A7 Pro:** DPI levels on the card and in *Mouse*, from the measurements of [lilinng-163](https://github.com/lilinng-163) (#1267).
-- **Disk** in the *Components* add-on: how busy your disks are, off until you switch it on. With more than one, each has its own widget with a number, called e.g. *Disk (D:)* (#1307).
+- **Disk** in the *Components* add-on: how busy a disk is, off until you switch it on. It shows the disk Windows is on, and any other you pick under *Disks to show*, each as a widget of its own called e.g. *Disk (Lexar SSD NM620 1TB)* (#1307).
+- **Numbers for equal icons:** when two add-on widgets have the same icon, each gets a small number in it (#1307).
 - **Add-ons can support devices:** an add-on that reads a battery only says its level, and BatteryHub shows the device like its own, with a card, history and warnings. The [guide](docs/ADDONS.md) has a whole example.
 - **Load and temperature in one widget:** `6% 44 °C` behind one icon, for the CPU and the GPU (*Components* settings, #1367).
 - **New values every** 2, 5, 10 or 30 seconds for a calmer taskbar (*Components* settings, #1095).

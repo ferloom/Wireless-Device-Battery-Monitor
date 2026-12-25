@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = টাস্ক�
 Disk = ডিস্ক
 Load and temperature in one widget = লোড ও তাপমাত্রা একটি উইজেটে
 New values every = নতুন মান প্রতি
+Disks to show = যে ডিস্কগুলো দেখানো হবে

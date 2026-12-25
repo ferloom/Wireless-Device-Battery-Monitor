@@ -9,6 +9,7 @@ mod shared;
 mod words;
 mod card;
 mod cputemp;
+mod disks;
 mod helper;
 mod icon;
 mod lang;
@@ -17,6 +18,7 @@ mod net;
 mod sdi;
 mod sysread;
 mod top;
+use disks::Drive;
 use draw::{Ask, Take};
 use icon::Icon;
 use shared::{Got, Host};
@@ -66,6 +68,8 @@ const CPU_TEMP: &str = "cpu-temp";
 const GPU_TEMP: &str = "gpu-temp";
 const NET: &str = "net";
 const DISK: &str = "disk";
+/// The setting with the disks that are shown.
+const DISKS: &str = "Disks";
 
 fn wanted() -> Wanted {
     let on = |key| shared::flag(key, false);
@@ -81,7 +85,7 @@ struct Seen {
     gpu: VecDeque<i32>,
     cpu_temp: VecDeque<i32>,
     gpu_temp: VecDeque<i32>,
-    /// By the disk's letters.
+    /// By the disk's id.
     disks: HashMap<String, VecDeque<i32>>,
     net: net::History,
     /// When a hover card was drawn last: while one is open, every reading is said.
@@ -117,9 +121,9 @@ impl Seen {
         log(&mut self.cpu_temp, now.cpu_temp, want.cpu_temp);
         log(&mut self.gpu_temp, now.gpu_temp, want.gpu_temp);
         // One that was pulled out is forgotten with its log.
-        self.disks.retain(|name, _| now.disks.iter().any(|d| d.0 == *name));
-        for (name, busy) in &now.disks {
-            log(self.disks.entry(name.clone()).or_default(), Some(*busy), true);
+        self.disks.retain(|id, _| now.disks.iter().any(|d| d.0.id == *id));
+        for (disk, busy) in &now.disks {
+            log(self.disks.entry(disk.id.clone()).or_default(), Some(*busy), true);
         }
         let at = Instant::now();
         match now.net {
@@ -149,22 +153,15 @@ fn hot(celsius: i32) -> bool {
     hot_from().is_some_and(|from| celsius >= from)
 }
 
-/// What tells the widgets of several disks apart: the letters on each. The first keeps the plain widget.
-fn item(disk: &str) -> String {
-    disk.chars().filter(char::is_ascii_alphanumeric).collect()
-}
-
-/// Which of the disks the widget shows ("disk", or "disk#D" of another one).
-fn disk_of(widget: &str, disks: &[(String, i32)]) -> Option<usize> {
-    match widget.split_once('#') {
-        None => (!disks.is_empty()).then_some(0),
-        Some((_, of)) => disks.iter().position(|d| item(&d.0) == of),
-    }
+/// The disk of the widget: Windows' own is "disk", another one "disk#<its id>".
+fn disk_of<'a>(widget: &str, disks: &'a [(Drive, i32)]) -> Option<&'a (Drive, i32)> {
+    let of = widget.split_once('#').map(|w| w.1);
+    disks.iter().find(|d| of.map_or(d.0.system, |id| d.0.id == id))
 }
 
 /// The readings as BatteryHub takes them (docs/ADDONS.md, "Readings"). `joined`: a load and its
-/// temperature are one widget, the load's (#1367).
-fn readings(s: &Sample, joined: bool) -> String {
+/// temperature are one widget, the load's (#1367). `chosen`: the disks to show.
+fn readings(s: &Sample, joined: bool, chosen: &str) -> String {
     let mut all = Vec::new();
     let heat = |widget: &str, label: &str, c: i32| {
         format!(r#"{{"widget":"{widget}","text":"{}","label":"{label}","fill":{},"hot":{},"beside":{}}}"#, degrees(c.into()), c.clamp(0, 100), hot(c), true)
@@ -179,13 +176,10 @@ fn readings(s: &Sample, joined: bool) -> String {
     part(CPU, CPU_TEMP, "CPU", s.cpu, s.cpu_temp);
     part(GPU, GPU_TEMP, "GPU", s.gpu.map(|g| g.0), s.gpu_temp);
     all.extend(s.mem.map(|m| format!(r#"{{"widget":"{MEM}","percent":{}}}"#, m.0)));
-    match s.disks.as_slice() {
-        [(_, p)] => all.push(format!(r#"{{"widget":"{DISK}","percent":{p}}}"#)),
-        // Several: a widget for each, called by its letters.
-        several => all.extend(several.iter().enumerate().map(|(n, (name, p))| {
-            let item = if n == 0 { String::new() } else { item(name) };
-            format!(r#"{{"widget":"{DISK}","item":"{item}","name":"{} ({name})","percent":{p}}}"#, tr("Disk"))
-        })),
+    let drives: Vec<Drive> = s.disks.iter().map(|d| d.0.clone()).collect();
+    for ((d, p), _) in s.disks.iter().zip(disks::wanted(&drives, chosen)).filter(|d| d.1) {
+        let item = if d.system { "" } else { &d.id };
+        all.push(format!(r#"{{"widget":"{DISK}","item":"{item}","name":"{} ({})","percent":{p}}}"#, tr("Disk"), d.name));
     }
     if let Some((took, (down, up))) = s.net.filter(|n| !n.0.is_zero()) {
         let speed = |bytes: u64| net::speed_text((bytes as f64 / took.as_secs_f64()).round() as u64);
@@ -250,8 +244,9 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
     let mut want = Wanted::default();
     let mut due = Instant::now();
     let (mut said, mut offered) = (String::new(), String::new());
+    let (mut looked, mut listed) = (None, String::new());
     // How the readings are said, when they were said last, and whether the next one waits for nothing.
-    let look = || (shared::flag("Joined", false), shared::number("UpdateEvery", 2), shared::number("TemperatureUnit", 0), shared::number("HotTemperature", HOT));
+    let look = || (shared::flag("Joined", false), shared::number("UpdateEvery", 2), shared::number("TemperatureUnit", 0), shared::number("HotTemperature", HOT), shared::setting(DISKS));
     let (mut looks, mut told, mut fresh) = (look(), Instant::now(), true);
     loop {
         let now = wanted();
@@ -283,10 +278,21 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
                 s.take(sample, want);
             }
         }
+        // The settings list the disks also while none is shown.
+        if !want.disk && looked.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(30)) {
+            reader.drives = disks::look();
+            looked = Some(Instant::now());
+        }
+        if shared::setting(DISKS).is_empty()
+            && let Some(d) = reader.drives.iter().find(|d| d.system)
+        {
+            shared::keep(DISKS, &d.id);
+        }
+        shared::offer(&shared::home(), &reader.drives.iter().map(|d| (d.id.clone(), d.name.clone(), String::new())).collect::<Vec<_>>(), &mut listed);
         if look() != looks {
             (looks, fresh) = (look(), true);
         }
-        let (line, open) = seen().as_ref().map_or_else(Default::default, |s| (readings(&s.now, looks.0), s.looked.is_some_and(|t| t.elapsed() < EVERY * 3)));
+        let (line, open) = seen().as_ref().map_or_else(Default::default, |s| (readings(&s.now, looks.0, &looks.4), s.looked.is_some_and(|t| t.elapsed() < EVERY * 3)));
         // A card that is open shows more than the reading: it is drawn again with every one.
         // Said less often when the user wants it calmer (#1095); half a reading of slack.
         let calm = !fresh && !open && told.elapsed() + EVERY / 2 < Duration::from_secs(looks.1.into());
@@ -414,14 +420,7 @@ pub unsafe extern "C" fn bh_addon_draw(ask: *const Ask, ctx: *mut c_void, take: 
             draw::hand(ctx, take, &card.px, (card.w, card.h), 0, 0, &[], false)
         }
         3 | 4 if a.h > 0 && a.h <= 256 => {
-            let mut icon = icon::icon(icon_of(a.key(), a.view == 4), a.h);
-            // With several disks each has its number.
-            if icon_of(a.key(), false) == Icon::Disk
-                && let Some(disks) = seen().as_ref().map(|s| &s.now.disks).filter(|d| d.len() > 1)
-                && let Some(n) = disk_of(a.key(), disks)
-            {
-                icon = card::numbered(icon, a.h, n + 1);
-            }
+            let icon = icon::icon(icon_of(a.key(), a.view == 4), a.h);
             let px: Vec<u32> = icon.iter().map(|&a| a as u32 * 0x0101_0101).collect();
             draw::hand(ctx, take, &px, (a.h, a.h), 0, 0, &[], false)
         }
@@ -470,8 +469,8 @@ fn hover(widget: &str, name: &str, look: &card::Look) -> Option<card::Card> {
             card(card::Reading { big: percent(p), memory: vram, vram: vram.is_some(), log: s.gpu.make_contiguous(), top: top(What::Gpu), ..plain })
         }
         w if w.split('#').next() == Some(DISK) => {
-            let (disk, busy) = &s.now.disks[disk_of(w, &s.now.disks)?];
-            card(card::Reading { big: percent(*busy), log: s.disks.get_mut(disk)?.make_contiguous(), ..plain })
+            let (disk, busy) = disk_of(w, &s.now.disks)?;
+            card(card::Reading { big: percent(*busy), log: s.disks.get_mut(&disk.id)?.make_contiguous(), ..plain })
         }
         _ => {
             let (c, log) = if widget == CPU_TEMP { (s.now.cpu_temp?, &mut s.cpu_temp) } else { (s.now.gpu_temp?, &mut s.gpu_temp) };
@@ -494,7 +493,8 @@ pub unsafe extern "C" fn bh_addon_manifest(buf: *mut u8, cap: usize) -> usize {
   {"kind":"cycle","key":"TemperatureUnit","glyph":"E9CA","name":"Temperature unit","values":[0,1],"names":["°C","°F"],"default":0},
   {"kind":"cycle","key":"HotTemperature","glyph":"E7BA","name":"Turn red from","values":[0,60,65,70,75,80,85,90],"names":["Never"],"suffix":" °C","default":80},
   {"kind":"toggle","key":"Joined","glyph":"E71B","name":"Load and temperature in one widget","default":0},
-  {"kind":"cycle","key":"UpdateEvery","glyph":"E916","name":"New values every","values":[2,5,10,30],"suffix":" s","default":2}],
+  {"kind":"cycle","key":"UpdateEvery","glyph":"E916","name":"New values every","values":[2,5,10,30],"suffix":" s","default":2},
+  {"kind":"several","key":"Disks","glyph":"EDA2","name":"Disks to show"}],
  "note":"These widgets read the sensors of this PC: processor, graphics card, memory and network. Switch each one on here or in My taskbar.",
  "widgets":[
  {"key":"cpu","name":"CPU","glyph":"E950","section":"Components","card":"sys:cpu","setting":"ShowCpu"},
@@ -513,31 +513,35 @@ pub unsafe extern "C" fn bh_addon_manifest(buf: *mut u8, cap: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn drive(id: &str, system: bool) -> Drive {
+        Drive { number: 0, id: id.into(), name: format!("Drive {id}"), system }
+    }
+
     #[test]
     fn a_reading_is_said_in_batteryhubs_protocol() {
         let s = Sample { cpu: Some(12), cpu_temp: Some(85), net: Some((Duration::from_secs(2), (4096, 0))), ..Default::default() };
         assert_eq!(
-            readings(&s, false),
+            readings(&s, false, ""),
             concat!(
                 r#"{"readings":[{"widget":"cpu","percent":12},{"widget":"cpu-temp","text":"85 °C","label":"CPU","fill":85,"hot":true,"beside":true},"#,
                 r#"{"widget":"net","text":"↑ 0B/s\n↓ 2.0K/s","room":["888M/s","88.8M/s","88,8M/s"]}]}"#
             )
         );
-        assert_eq!(readings(&Sample::default(), true), r#"{"readings":[]}"#);
-        let s = Sample { gpu: Some((2, 1, 4)), gpu_temp: Some(42), cpu: Some(6), disks: vec![("C:".into(), 37)], ..Default::default() };
+        assert_eq!(readings(&Sample::default(), true, ""), r#"{"readings":[]}"#);
+        let s = Sample { gpu: Some((2, 1, 4)), gpu_temp: Some(42), cpu: Some(6), disks: vec![(drive("a", true), 37)], ..Default::default() };
         assert_eq!(
-            readings(&s, true),
+            readings(&s, true, ""),
             concat!(
                 r#"{"readings":[{"widget":"cpu","percent":6},{"widget":"gpu","text":"2% 42 °C","fill":2,"hot":false,"beside":true},"#,
-                r#"{"widget":"disk","percent":37}]}"#
+                r#"{"widget":"disk","item":"","name":"Disk (Drive a)","percent":37}]}"#
             )
         );
-        let s = Sample { disks: vec![("C:".into(), 1), ("D: E:".into(), 2)], ..Default::default() };
-        assert_eq!(
-            readings(&s, false),
-            concat!(r#"{"readings":[{"widget":"disk","item":"","name":"Disk (C:)","percent":1},"#, r#"{"widget":"disk","item":"DE","name":"Disk (D: E:)","percent":2}]}"#)
-        );
-        assert_eq!(["disk", "disk#DE", "disk#X"].map(|w| disk_of(w, &s.disks)), [Some(0), Some(1), None]);
+        let s = Sample { disks: vec![(drive("a", true), 1), (drive("b", false), 2)], ..Default::default() };
+        let (one, two) = (r#"{"widget":"disk","item":"","name":"Disk (Drive a)","percent":1}"#, r#"{"widget":"disk","item":"b","name":"Disk (Drive b)","percent":2}"#);
+        assert_eq!(readings(&s, false, ""), format!(r#"{{"readings":[{one}]}}"#));
+        assert_eq!(readings(&s, false, "b"), format!(r#"{{"readings":[{two}]}}"#));
+        assert_eq!(readings(&s, false, "b,a"), format!(r#"{{"readings":[{one},{two}]}}"#));
+        assert_eq!(["disk", "disk#b", "disk#X"].map(|w| disk_of(w, &s.disks).map(|d| d.1)), [Some(1), Some(2), None]);
     }
 
     #[test]
@@ -557,15 +561,11 @@ mod tests {
         assert_eq!(icon_of(CPU_TEMP, true), Icon::Thermometer);
         assert_eq!(icon_of(CPU_TEMP, false), Icon::Cpu);
         let look = card::Look::new(&[0x202020, 0xffffff, 0x808080, 0x303030, 0x00ff00, 0xff0000, 0x0000ff, 0x404040], false, 1.0).unwrap();
-        *seen() = Some(Seen { now: Sample { cpu: Some(4), mem: Some((5, 1 << 30, 8 << 30)), gpu: Some((6, 0, 0)), cpu_temp: Some(50), gpu_temp: Some(51), net: None, disks: vec![("C:".into(), 7), ("D:".into(), 8)] }, disks: ["C:", "D:"].map(|d| (d.to_owned(), VecDeque::from([7]))).into(), ..Default::default() });
+        *seen() = Some(Seen { now: Sample { cpu: Some(4), mem: Some((5, 1 << 30, 8 << 30)), gpu: Some((6, 0, 0)), cpu_temp: Some(50), gpu_temp: Some(51), net: None, disks: vec![(drive("a", true), 7), (drive("D", false), 8)] }, disks: ["a", "D"].map(|d| (d.to_owned(), VecDeque::from([7]))).into(), ..Default::default() });
         for w in [CPU, MEM, GPU, CPU_TEMP, GPU_TEMP, NET, DISK, "disk#D"] {
             assert!(hover(w, "name", &look).is_some_and(|c| c.w > 300 && c.h > 80), "{w}");
         }
         assert!(hover("other", "name", &look).is_some() && hover("disk#X", "name", &look).is_none());
-        // The numbers stand in the icons, each another.
-        let plain = icon::icon(Icon::Disk, 16);
-        let [one, two] = [1, 2].map(|n| card::numbered(plain.clone(), 16, n));
-        assert!(one != plain && two != plain && one != two && two.iter().any(|&a| a > 150));
         *seen() = None;
         assert!(hover(CPU, "name", &look).is_none());
     }

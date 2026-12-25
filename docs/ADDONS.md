@@ -322,8 +322,8 @@ The add-on's page shows the code. The whole story is in its log (see **The log**
 
 A setting is `{"kind", "key", "name", "default"}`, with `"glyph": "E768"` for its icon on the page. `kind` is `toggle` (0 or 1), `cycle` (one of
 `"values": [15, 30, 60]`, chosen from a list, shown with `"suffix"`; `"names": ["Never"]` are words for the
-first of the values), `wheel` (the key held for the wheel) or
-`choose` (one of the lines of `choices.txt` in the add-on's folder: `id<TAB>name`, or
+first of the values), `wheel` (the key held for the wheel),
+`several` (some of the lines of `choices.txt`: their ids with commas between, at least one) or `choose` (one of the lines of `choices.txt` in the add-on's folder: `id<TAB>name`, or
 `id<TAB>name<TAB>icons/one.png` with a picture from that folder; `"auto"` is what no choice is
 called). The value is sent with `set`, see **The add-on's own file**.
 
@@ -414,9 +414,10 @@ reading. The widgets without one are drawn by the program, as below.
 
 - `widget`: which of the widgets of the manifest. `name`: what it is called now, if not as there.
 - `item`: for several readings in one widget of the manifest (two disks, say), what tells them apart,
-  letters and digits: `{"widget": "load", "item": "D", "name": "Disk (D:)", "percent": 5}`. Each stands on the
+  letters and digits: `{"widget": "load", "item": "D", "name": "Disk (Lexar NM620)", "percent": 5}`. Each stands on the
   taskbar as a widget with a place of its own, and is drawn under the key `load#D`. The first one goes
   without an `item`. The switch in the settings is for all of them.
+- Widgets with the same icon, of one add-on or of several, get a number in it from BatteryHub.
 - `percent`: 0 to 100, drawn as a level. Or `text`: up to two lines; a line may start with an arrow.
 - `label`: beside the ring. `fill`: how far the ring goes round. `beside`: the text stands beside
   the ring, not only in the hover card. `hot`: in red.

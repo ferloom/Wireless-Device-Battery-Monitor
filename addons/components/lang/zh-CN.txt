@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = 任务栏上的 C
 Disk = 磁盘
 Load and temperature in one widget = 占用率和温度合并为一个小组件
 New values every = 数值更新间隔
+Disks to show = 要显示的磁盘

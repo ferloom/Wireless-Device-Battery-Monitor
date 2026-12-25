@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, h�
 Disk = Lemez
 Load and temperature in one widget = Terhelés és hőmérséklet egy widgetben
 New values every = Új értékek ennyi időnként
+Disks to show = Megjelenített lemezek

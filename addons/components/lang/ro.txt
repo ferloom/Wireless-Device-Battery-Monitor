@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, te
 Disk = Disc
 Load and temperature in one widget = Încărcarea și temperatura într-un singur widget
 New values every = Valori noi la fiecare
+Disks to show = Discuri afișate

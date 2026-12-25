@@ -31,3 +31,4 @@ CPU, GPU, RAM, temperatures and network speed on the taskbar = CPU, GPU, RAM, te
 Disk = Disk
 Load and temperature in one widget = Zatížení a teplota v jednom widgetu
 New values every = Nové hodnoty každých
+Disks to show = Zobrazené disky
