@@ -139,11 +139,16 @@ fn query(c: &HidColl) -> Option<Reading> {
     None
 }
 
+/// FF00:0001 on most dongles, FF90:FF00 on a Haste 2 Mini's (from its owner's device report).
+fn mouse_channel(page: u16, usage: u16) -> bool {
+    matches!((page, usage), (0xFF00, 0x0001) | (0xFF90, 0xFF00))
+}
+
 pub fn poll(ctx: &mut PollContext) {
     poll_station(ctx);
     for (vid, pid) in ctx.products(VID) {
         let Some(name) = model(pid) else { continue };
-        let colls = ctx.find(vid, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.out_len() >= LEN && c.in_len() >= 8);
+        let colls = ctx.find(vid, pid, |c| mouse_channel(c.page(), c.usage()) && c.out_len() >= LEN && c.in_len() >= 8);
         if colls.is_empty() {
             continue;
         }
