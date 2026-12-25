@@ -13,6 +13,10 @@
 //!                                                             (LL = level, CC = 1 on the cable)
 //!
 //! No reply means the mouse is off, asleep or out of range.
+//!
+//! On its USB cable the mouse is asked itself, without the C0, and only sends while the PC keeps writing,
+//! so it is pinged (`84 0E 04 00 00`), as RAWM HUB does. From the original C++ BatteryHub (GPL-3.0,
+//! docs/rawm.md); not tried on hardware.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
@@ -22,7 +26,13 @@ const VID: u16 = 0x1915;
 /// original C++ BatteryHub treats alike (GPL-3.0, src/drivers/rawm.cpp; #550). Only 2346 was tried
 /// with this program.
 const RECEIVERS: [u16; 9] = [0x2346, 0x232A, 0x232B, 0x2335, 0x2336, 0x233B, 0x233C, 0x2347, 0x234B];
+/// The mice themselves, on their cable, from the same table; 234A is the Leviathan V4.
+const CABLES: [u16; 25] = [
+    0x2328, 0x2329, 0x232C, 0x232D, 0x232E, 0x232F, 0x2330, 0x2331, 0x2332, 0x2333, 0x2334, 0x2337, 0x2338, 0x2339, 0x233A, 0x233E, 0x233F, 0x2340,
+    0x2341, 0x2343, 0x2344, 0x2348, 0x2349, 0x234A, 0x2352,
+];
 const REPLY_MS: u64 = 1500;
+const PING_MS: u64 = 80;
 
 /// Output reports, report ID 0 first.
 pub fn info_request(unix: u32) -> [u8; 65] {
@@ -45,6 +55,27 @@ pub fn from_mouse(r: &[u8]) -> &[u8] {
     }
     let n = (r[1] & 0x7F) as usize;
     &r[2..(2 + n).min(r.len())]
+}
+
+/// Asks the mouse on its cable: the request to the receiver's mouse without the C0.
+fn cable_request(unix: u32) -> [u8; 65] {
+    let mut r = info_request(unix);
+    r.copy_within(2.., 1);
+    r
+}
+
+fn ping() -> [u8; 65] {
+    let mut r = [0u8; 65];
+    r[1..6].copy_from_slice(&[0x84, 0x0E, 0x04, 0x00, 0x00]);
+    r
+}
+
+/// Payload of a report the mouse sends over its cable (8L ...), else empty.
+fn from_cable(r: &[u8]) -> &[u8] {
+    match r.first() {
+        Some(head) if head & 0xC0 == 0x80 => &r[1..(1 + usize::from(head & 0x3F)).min(r.len())],
+        _ => &[],
+    }
 }
 
 fn json_num(s: &str, key: &str) -> Option<i32> {
@@ -73,10 +104,38 @@ pub fn decode(stream: &[u8]) -> Option<(i32, bool, Option<String>)> {
         .map(|w| (w[7] as i32, w[8] == 1, None))
 }
 
+fn unix_now() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs() as u32).unwrap_or(0)
+}
+
+fn read_cable(c: &HidColl) -> Option<(i32, bool, Option<String>)> {
+    let d = HidDev::open(c)?;
+    d.flush();
+    if !d.write(&cable_request(unix_now())) {
+        return None;
+    }
+    let mut stream = Vec::new();
+    let end = Deadline::in_ms(REPLY_MS);
+    while !end.passed() {
+        if !d.write(&ping()) {
+            return None;
+        }
+        let next = Deadline::in_ms(PING_MS);
+        while !next.passed() {
+            let Some(r) = d.read(next.left_ms()) else { continue };
+            stream.extend_from_slice(from_cable(&r));
+            if let Some(v) = decode(&stream) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 fn read(c: &HidColl) -> Option<(i32, bool, Option<String>)> {
     let d = HidDev::open(c)?;
     d.flush();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs() as u32).unwrap_or(0);
+    let now = unix_now();
     if !d.write(&info_request(now)) || !d.write(&status_request()) {
         return None;
     }
@@ -92,7 +151,44 @@ fn read(c: &HidColl) -> Option<(i32, bool, Option<String>)> {
     None
 }
 
+fn shown_name(name: Option<String>) -> String {
+    match name.filter(|n| !n.is_empty()) {
+        Some(n) if n.contains("RAWM") || n.contains("SADES") => n,
+        Some(n) => format!("RAWM {n}"),
+        None => "RAWM mouse".into(),
+    }
+}
+
+fn poll_cable(ctx: &mut PollContext, pid: u16) {
+    if ctx.is_claimed(VID, pid) {
+        return;
+    }
+    let colls = ctx.find(VID, pid, |c| c.page() == 0xFF00 && c.usage() == 0x0001 && c.out_len() == 65 && c.in_len() == 65);
+    let Some((percent, charging, name)) = colls.iter().find_map(read_cable) else { return };
+    // The cabled mouse is off the air: with its receiver plugged in too, it stays that receiver's entry.
+    // shortcut: a second RAWM mouse on that receiver is hidden meanwhile; compare "pi" if someone has two.
+    let receiver = RECEIVERS.into_iter().find(|&r| !ctx.is_claimed(VID, r) && ctx.colls.iter().any(|c| (c.vid, c.pid) == (VID, r)));
+    if let Some(r) = receiver {
+        ctx.claim(VID, r);
+    }
+    let s = DeviceStatus {
+        key: format!("rawm:{:04x}", receiver.unwrap_or(pid)),
+        name: shown_name(name),
+        kind: DeviceKind::Mouse,
+        via: "USB cable".into(),
+        hw: Some((VID, pid)),
+        grace_sec: 1800,
+        percent,
+        charging,
+        ..Default::default()
+    };
+    ctx.add(s, VID, pid);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    for pid in CABLES {
+        poll_cable(ctx, pid);
+    }
     for pid in RECEIVERS {
         poll_receiver(ctx, pid);
     }
@@ -117,7 +213,7 @@ fn poll_receiver(ctx: &mut PollContext, pid: u16) {
         Some((level, charging, name)) => DeviceStatus {
             percent: level,
             charging,
-            name: name.filter(|n| !n.is_empty()).map(|n| format!("RAWM {n}")).unwrap_or(base.name.clone()),
+            name: shown_name(name),
             ..base
         },
         None => DeviceStatus { connected: false, ..base },
@@ -138,6 +234,21 @@ mod tests {
         let r = info_request(0x6B05_F7FD);
         assert_eq!(r[..16], hex("00 c0 8d 01 0d 03 00 00 fd f7 05 6b 00 00 00 00")[..]);
         assert_eq!(status_request()[..9], hex("00 87 06 07 42 00 00 00 00")[..]);
+    }
+
+    #[test]
+    fn the_cable() {
+        assert_eq!(cable_request(0x6B05_F7FD)[..15], hex("00 8d 01 0d 03 00 00 fd f7 05 6b 00 00 00 00")[..]);
+        assert_eq!(ping()[..6], hex("00 84 0e 04 00 00")[..]);
+        let mut report = vec![0x80 | 45];
+        report.extend_from_slice(br#"{"dn":"LEVIATHAN V4","battery":47,"chr":1,"x""#);
+        report.resize(64, b'9');
+        assert_eq!(from_cable(&report).len(), 45);
+        assert_eq!(decode(from_cable(&report)), Some((47, true, Some("LEVIATHAN V4".into()))));
+        assert!(from_cable(&hex("c0 52 00 0c")).is_empty()); // over the air
+        assert!(from_cable(&hex("40 10 00")).is_empty()); // flow control
+        assert!(from_cable(&[]).is_empty());
+        assert_eq!(shown_name(Some("SADES Dagger".into())), "SADES Dagger");
     }
 
     #[test]
