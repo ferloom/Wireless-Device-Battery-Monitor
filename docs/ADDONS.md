@@ -323,6 +323,12 @@ pulled off it like the built-in ones.
 
 ### Readings
 
+An optional `shareAdjacent` field on the readings message lists pairs of widget keys,
+for example `"shareAdjacent":"load:heat,load2:heat2"` (up to 40 characters).
+Both readings must be present in the same message. When the widgets are neighbours on
+one horizontal taskbar or floating plate, the left icon serves both values. The widgets
+keep separate hit targets. Omit the field to restore independent icons.
+
 What an add-on measures (a load, a temperature, a speed) can be shown in the style of BatteryHub's
 own widgets: a ring or a block of text, with the user's text size, spacing and colours.
 

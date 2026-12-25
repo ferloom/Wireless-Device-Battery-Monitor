@@ -395,6 +395,7 @@ impl Dash {
             out.text(&name, self.fonts.get(px(17.0), 600, Face::Text), t.text, rect(px(66.0), top + px(8.0), width - px(82.0), px(24.0)), DT_LEFT | line);
             out.text(&what, small, t.dim, rect(px(66.0), top + px(31.0), width - px(82.0), px(20.0)), DT_LEFT | line);
         }
+        let mut tooltip = None;
         for (g, ((title, rows), (x, y))) in groups.iter().zip(places).enumerate() {
             let mut y = y - up;
             if !title.is_empty() {
@@ -410,6 +411,12 @@ impl Dash {
                 y += fit.h;
                 let usable = !r.disabled && !(r.id < OPEN && self.prefs.waits());
                 let hover = usable && (self.hover == Some(r.id) || r.steps.is_some_and(|s| s.iter().any(|&id| self.hover == Some(id))));
+                if hover && usable && !nested && (SETTING..BIND).contains(&r.id)
+                    && let Some(set) = manifest.settings.get((r.id - SETTING) as usize)
+                    && !set.hint.is_empty()
+                {
+                    tooltip = Some((place, tr(&set.hint)));
+                }
                 let buttons = self.draw_row(&mut out, place, fit, (r.glyph, preferences::hue(g)), &r.title, &r.control, r.disabled, hover);
                 if usable && !matches!(r.control, Control::Words) && buttons.is_none() {
                     self.scrolled_hit(area, place, r.id);
@@ -421,6 +428,19 @@ impl Dash {
         }
         for (n, note) in notes.iter().enumerate() {
             out.text(note, small, t.dim, rect(px(6.0), notes_at - up + n as i32 * px(20.0), width - px(12.0), px(20.0)), DT_LEFT | line);
+        }
+        // Draw last, without claiming a hit area or changing the scroll height.
+        if let Some((anchor, tip)) = tooltip {
+            let pad = px(10.0);
+            let height = area.bottom - area.top;
+            let w = (width - 2 * pad).min(px(320.0));
+            if w > 2 * pad && height > 4 * pad {
+                let h = (out.wrapped_height(&tip, small, w - 2 * pad) + 2 * pad).min(height - 2 * pad);
+                let x = anchor.left.clamp(pad, width - pad - w);
+                let y = if anchor.bottom + px(4.0) + h <= height { anchor.bottom + px(4.0) } else { (anchor.top - h - px(4.0)).max(0) };
+                out.card(x as f32, y as f32, w as f32, h as f32, 8.0 * s, t.panel, t.stroke);
+                out.text(&tip, small, t.text, rect(x + pad, y + pad, w - 2 * pad, h - 2 * pad), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            }
         }
         self.show_scrolled(b, area, out, total);
     }

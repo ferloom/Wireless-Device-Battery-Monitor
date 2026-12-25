@@ -11,6 +11,7 @@ use std::sync::Mutex;
 /// under; the add-on reads it from there.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Setting {
+    pub hint: String,
     pub kind: String,
     pub key: String,
     pub name: String,
@@ -238,7 +239,7 @@ fn parse(text: &str) -> Result<Manifest, Fault> {
             let Ok(x) = a.GetObjectAt(i) else { continue };
             let values = x.GetNamedArray(&HSTRING::from("values")).map(|v| (0..v.Size().unwrap_or(0)).filter_map(|k| v.GetNumberAt(k).ok()).map(|n| n as u32).collect()).unwrap_or_default();
             let names = x.GetNamedArray(&HSTRING::from("names")).map(|v| (0..v.Size().unwrap_or(0)).filter_map(|k| v.GetStringAt(k).ok()).map(|n| n.to_string()).collect()).unwrap_or_default();
-            m.settings.push(Setting { names, kind: name(&x, "kind"), key: name(&x, "key"), name: name(&x, "name"), values, suffix: name(&x, "suffix"), default: num(&x, "default", 0), auto: name(&x, "auto"), glyph: u32::from_str_radix(&name(&x, "glyph"), 16).ok().and_then(char::from_u32) });
+            m.settings.push(Setting { hint: name(&x, "hint"), names, kind: name(&x, "kind"), key: name(&x, "key"), name: name(&x, "name"), values, suffix: name(&x, "suffix"), default: num(&x, "default", 0), auto: name(&x, "auto"), glyph: u32::from_str_radix(&name(&x, "glyph"), 16).ok().and_then(char::from_u32) });
         }
     }
     (m.name, m.description, m.note) = (name(&o, "name"), name(&o, "description"), name(&o, "note"));
@@ -280,8 +281,9 @@ mod tests {
 
     #[test]
     fn a_manifest_is_read() {
-        let m = parse(&with(&["settings", "shortcuts", "scroll"], r#""actions":[{"command":"play","name":"Play"}],"settings":[{"kind":"cycle","key":"K","name":"N","values":[15,30],"suffix":" FPS","default":30}],"wheel":{"command":"volume","key":"W","default":1,"click":"mute","click_key":"M"},"attach":{"key":"A","default":1}"#)).unwrap();
+        let m = parse(&with(&["settings", "shortcuts", "scroll"], r#""actions":[{"command":"play","name":"Play"}],"settings":[{"kind":"cycle","key":"K","name":"N","hint":"Help","values":[15,30],"suffix":" FPS","default":30}],"wheel":{"command":"volume","key":"W","default":1,"click":"mute","click_key":"M"},"attach":{"key":"A","default":1}"#)).unwrap();
         assert_eq!(m.actions, [("play".to_owned(), "Play".to_owned())]);
+        assert_eq!(m.settings[0].hint, "Help");
         assert_eq!(m.settings[0].values, [15, 30]);
         let some = Setting { names: vec!["Never".into()], ..m.settings[0].clone() };
         assert_eq!((some.shown(15), some.shown(30)), ("Never".to_owned(), "30 FPS".to_owned()));

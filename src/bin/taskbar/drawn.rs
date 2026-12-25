@@ -227,7 +227,16 @@ pub(super) struct Reading {
 }
 
 /// What each add-on said: the widgets it shows now, with their names, its readings, and its menu.
+pub(super) fn share_adjacent() -> bool {
+    lock(&OWN).iter().any(|o| !o.share_adjacent.is_empty())
+}
+
+pub(super) fn partners(a: &str, b: &str) -> bool {
+    lock(&OWN).iter().any(|o| o.share_adjacent.iter().any(|&(x, y)| (a == x && b == y) || (a == y && b == x)))
+}
+
 struct Own {
+    share_adjacent: Vec<(Slot, Slot)>,
     id: &'static str,
     widgets: Vec<(Slot, String)>,
     readings: Vec<(Slot, String, Reading)>,
@@ -282,7 +291,7 @@ pub(super) fn take_in(id: &str, o: &JsonObject) -> bool {
     {
         let mut all = lock(&OWN);
         let at = all.iter().position(|x| x.id == id).unwrap_or_else(|| {
-            all.push(Own { id: interned(id), widgets: Vec::new(), readings: Vec::new(), menu: Vec::new() });
+            all.push(Own { share_adjacent: Vec::new(), id: interned(id), widgets: Vec::new(), readings: Vec::new(), menu: Vec::new() });
             all.len() - 1
         });
         // Only what its manifest has: nobody shows another's widget. A program has one.
@@ -302,6 +311,11 @@ pub(super) fn take_in(id: &str, o: &JsonObject) -> bool {
             let now: Vec<(Slot, String, Reading)> = list.iter().filter_map(|w| Some((slot(w, "widget")?, text(w, "name"), reading_in(w, &text)))).collect();
             let what = |all: &[(Slot, String, Reading)]| all.iter().map(|r| (r.0, r.1.clone())).collect::<Vec<_>>();
             other |= what(&all[at].readings) != what(&now);
+            all[at].share_adjacent = text(o, "shareAdjacent").split(',').filter_map(|pair| {
+                let (a, b) = pair.split_once(':')?;
+                let key = |k: &str| now.iter().find(|r| r.0 == k).map(|r| r.0);
+                (a != b).then_some((key(a)?, key(b)?))
+            }).collect();
             all[at].readings = now;
         }
         if let Some(list) = menu {
@@ -345,6 +359,28 @@ pub(super) fn reading(key: &str) -> Option<Reading> {
     }
     let slot = lock(&WIDGETS).iter().find(|w| w.reading() == key).map(|w| w.key)?;
     lock(&OWN).iter().flat_map(|o| &o.readings).find(|r| r.0 == slot).map(|r| r.2.clone())
+}
+
+#[test]
+fn adjacent_drawing_keeps_both_values_but_only_the_left_icon() {
+    let key = "test-adjacent-reading";
+    let widget = Widget { key, id: key, name: key.into(), draw: false, glyph: 'X', setting: None, card: None, device: None };
+    let id = widget.reading();
+    let mut app = App::default();
+    for json in [r#"{"percent":42}"#, r#"{"text":"61 °C","fill":61,"label":"Sensor","beside":true}"#] {
+        let obj = JsonObject::Parse(&HSTRING::from(json)).unwrap();
+        let r = reading_in(&obj, &|o,k| o.GetNamedString(&HSTRING::from(k)).unwrap_or_default().to_string());
+        let dev = DeviceStatus { key: id.clone(), kind: DeviceKind::Reading, connected: true, ..Default::default() };
+        let items = [Item { key: id.clone(), dev: Some(dev), vis: Some(0), f: 1., p: 1. }];
+        for ring in [false,true] {
+            app.ring = ring;
+            let left = app.pieces_with(&items, 1., false, adjacent::Role::Left, |_| Some(r.clone()));
+            let right = app.pieces_with(&items, 1., false, adjacent::Role::Right, |_| Some(r.clone()));
+            assert_eq!((left.len(), right.len()), (2,1));
+            assert_eq!(left[1].m.a, right[0].m.a);
+            assert!(right[0].m.a.iter().any(|&p| p != 0));
+        }
+    }
 }
 
 /// Another number after every line with readings.
