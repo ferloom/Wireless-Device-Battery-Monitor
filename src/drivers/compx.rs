@@ -481,11 +481,13 @@ pub fn poll(ctx: &mut PollContext) {
         } else {
             level
         };
+        // The Turbo 8k dongle is sold under several brands; EWEADN's says so in its product string.
+        let eweadn = (vid, pid) == (0x3554, 0xF517) && crate::hid::product_string(&colls[0]).starts_with("EWEADN");
         // Keep the receiver as the presence anchor when it is also plugged in. That gives the
         // last-known reading its grace period if the mouse briefly reconnects after cable removal.
         let s = DeviceStatus {
             key: logical_key,
-            name: prod.name.into(),
+            name: if eweadn { "EWEADN mouse" } else { prod.name }.into(),
             kind: DeviceKind::Mouse,
             via: if prod.cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             percent: level,

@@ -494,6 +494,8 @@ mod tests {
         assert_eq!(siren_level(&[0x02, 0x0B, 0x01, 0, 10]), None);
         let mut r = frame(64, &[0x03, 0x55, 0x80, 0, 8, 0, 0xFF, 1, 4, 0x0C, 73, 0, 0, 0xAA]);
         assert_eq!(ikf_level(&r), Some((73, false)));
+        // A V11 Pro 2.0's own answer, from its owner's capture.
+        assert_eq!(ikf_level(&frame(64, &[0x03, 0x55, 0x80, 0, 8, 0, 0xFF, 3, 4, 0x0C, 0x46, 0, 0, 0xAA])), Some((70, false)));
         r[9] = 0x0D;
         assert_eq!(ikf_level(&r), None);
         r[8] = 0xFF; // a length past the report

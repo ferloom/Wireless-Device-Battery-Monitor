@@ -11,7 +11,8 @@
 //!                                         PP = level %, FF = no reading
 //!
 //! No charging flag: on the cable the mouse is charging, and 0 % from a dongle means the mouse is
-//! off. Not confirmed on hardware here.
+//! off. A dongle that only says 05 is shown as asleep with the last level: an X2H v3 mini in use dropped
+//! out of the list otherwise. Not confirmed on hardware here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{hex4, sleep_ms};
@@ -130,7 +131,8 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 1800,
             percent: percent.unwrap_or(-1),
             charging: on_cable,
-            connected: on_cable || percent.is_some(),
+            asleep: !on_cable && reading.is_none(),
+            connected: on_cable || percent.is_some() || reading.is_none(),
             ..Default::default()
         };
         ctx.add(s, VID, pid);
