@@ -1627,13 +1627,11 @@ struct Mask {
     a: Vec<u8>,
 }
 
-/// Reserve the width of the digits currently displayed, and of two where there is one: the widgets
-/// beside it do not move each time a load goes from 9 % to 10 %. The text stays against the icon.
+/// Reserve the width of the digits currently displayed: the widgets beside it do not move with every
+/// other digit, only with one more or one less, and `slide_mask` eases that. The text stays against
+/// the icon.
 fn sensor_mask(m: Mask, label: &str, font: HFONT, light: bool) -> Mask {
-    let mut sample: String = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
-    if sample.matches('8').count() == 1 {
-        sample = sample.replace('8', "88");
-    }
+    let sample: String = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
     let template = mask(&sample, font, light);
     let (w, h) = (m.w.max(template.w), m.h.max(template.h));
     if (w, h) == (m.w, m.h) {
@@ -2425,6 +2423,24 @@ fn segmented_bar(w: i32, h: i32, n: i32, percent: i32, dim: COLORREF, full: COLO
     let seg = ((w - gap * (n - 1)) / n).max(h);
     let lit = (percent.clamp(0, 100) * n + 99) / 100;
     (0..n).map(|k| (bar_mask(seg, h), k * (seg + gap), 0, if k < lit { full } else { dim }, if k < lit { 255 } else { 75 })).collect()
+}
+
+/// A bar filled to `percent`, with the `value` above it when there is one.
+fn level_bar(value: Option<(Mask, COLORREF)>, percent: i32, dim: COLORREF, full: COLORREF, s: f32, vertical: bool) -> Vec<BudsLayer> {
+    let px = |v: f32| (v * s).round() as i32;
+    let (mut w, h) = (px(if vertical { 28.0 } else if value.is_some() { 40.0 } else { 38.0 }), if value.is_some() { px(3.0).max(2) } else { px(4.0).max(3) });
+    let (mut layers, mut y) = (Vec::new(), 0);
+    if let Some((m, color)) = value {
+        w = w.max(m.w);
+        y = m.h + px(if vertical { 3.0 } else { 6.0 }).max(3);
+        let x = (w - m.w) / 2;
+        layers.push((m, x, 0, color, 255));
+    }
+    layers.push((bar_mask(w, h), 0, y, dim, 75));
+    if percent > 0 {
+        layers.push((bar_mask((w * percent.min(100) / 100).max(h), h), 0, y, full, 255));
+    }
+    layers
 }
 
 /// A battery bar with rounded ends.
@@ -3379,6 +3395,24 @@ impl App {
         if self.hide_sign { text.replace('%', "") } else { text.into() }
     }
 
+    /// `level_mask`, as wide as its digits get (see `sensor_mask`).
+    fn steady_level(&mut self, id: &str, text: &str, value: i32, font: HFONT, light: bool) -> Mask {
+        let m = self.level_mask(id, text, value, font, light);
+        // While its width eases to another one it is left alone.
+        if self.digits.get(id).is_some_and(|c| c.going(Instant::now()) && c.from.chars().count() != c.to.chars().count()) {
+            return m;
+        }
+        sensor_mask(m, &self.signed(text), font, light)
+    }
+
+    /// The heights of the compact style's two lines, the same for every widget, so that the levels of
+    /// all of them stand on one line: the tallest of the devices' icons, and a level.
+    fn compact_heights(&mut self, s: f32) -> (i32, i32) {
+        let (icons, _, text, ..) = self.strip_fonts(s);
+        let icon = [DeviceKind::Mouse, DeviceKind::Headset, DeviceKind::Keyboard, DeviceKind::Gamepad].iter().map(|k| mask(&k.glyph().to_string(), icons, self.light).h).max().unwrap_or(0);
+        (icon, mask("88%", text, self.light).h)
+    }
+
     /// The mask of the level `text` (of the value `value`), its changed digits sliding in.
     fn level_mask(&mut self, id: &str, text: &str, value: i32, font: HFONT, light: bool) -> Mask {
         let text = self.signed(text);
@@ -3663,7 +3697,7 @@ impl App {
                     pieces.push(piece);
                     continue;
                 }
-                let value = sensor_mask(self.level_mask(&d.key, &r.text, r.fill.unwrap_or(0), text, light), &self.signed(&r.text), text, light);
+                let value = self.steady_level(&d.key, &r.text, r.fill.unwrap_or(0), text, light);
                 let Some(fill) = r.fill.filter(|_| self.ring) else {
                     let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), own, alpha, px(5.0)) {
                         Some(p) => p,
@@ -3671,7 +3705,10 @@ impl App {
                     };
                     icon_piece.glow = glow;
                     pieces.push(icon_piece);
-                    pieces.push(Piece::new(Some(i), value, tint(r.hot), alpha, 0));
+                    pieces.push(match r.fill.filter(|_| self.show_bar) {
+                        Some(fill) => Piece::block(Some(i), &level_bar((!self.percent_off).then_some((value, tint(r.hot))), fill, fg, tint(r.hot), s, vertical), alpha, 0),
+                        None => Piece::new(Some(i), value, tint(r.hot), alpha, 0),
+                    });
                     continue;
                 };
                 // In ring style the ring shows how far it is; the reading and its label stand beside it.
@@ -3683,7 +3720,7 @@ impl App {
                 p.glow = glow;
                 pieces.push(p);
                 let label = (!r.label.is_empty()).then(|| mask(&r.label, caption_font, light));
-                let beside = match (r.beside, label) {
+                let beside = match (r.beside || self.ring_percent, label) {
                     (true, Some(label)) => Some(stack_masks(&value, &label, px(2.0))),
                     (true, None) => Some(value),
                     (false, label) => label,
@@ -3715,7 +3752,7 @@ impl App {
                     }
                 }
                 let icon = self.numbered(d, icon, caption_font, light);
-                let volume_text = said.fill.filter(|_| !self.percent_off && !self.ring);
+                let volume_text = said.fill.filter(|_| (!self.percent_off || self.show_bar) && !self.ring);
                 let mut p = if self.ring {
                     let volume = said.fill.map_or(1.0, |v| v as f32 / 100.0);
                     let fill = ring_step(&mut self.rings, &format!("{}/volume", d.key), volume, Instant::now());
@@ -3730,15 +3767,19 @@ impl App {
                 pieces.push(p);
                 // The value beside it when the widget shows percentages.
                 if !self.ring && let Some(v) = volume_text {
-                    let m = self.level_mask(&format!("{}/volume", d.key), &format!("{v}%"), v, text, light);
-                    pieces.push(Piece::new(Some(i), m, if t > 0.5 { color } else { fg }, alpha, 0));
+                    let color = if t > 0.5 { color } else { fg };
+                    let m = (!self.percent_off).then(|| (self.level_mask(&format!("{}/volume", d.key), &format!("{v}%"), v, text, light), color));
+                    pieces.push(match m {
+                        Some((m, color)) if !self.show_bar => Piece::new(Some(i), m, color, alpha, 0),
+                        m => Piece::block(Some(i), &level_bar(m, v, fg, color, s, vertical), alpha, 0),
+                    });
                 }
                 continue;
             }
             let is_sys = d.is_system();
-            let show_bar = self.show_bar && !is_sys;
+            let show_bar = self.show_bar;
             // A level that is unknown is said with its "?", never by an empty bar or ring alone.
-            let show_pct = if self.ring { self.ring_percent } else { !self.percent_off || is_sys } || (d.percent < 0 && (self.ring || show_bar))
+            let show_pct = if self.ring { self.ring_percent } else { !self.percent_off || (is_sys && !show_bar) } || (d.percent < 0 && (self.ring || show_bar))
                 // "One percentage" is a layout about the number: shown in ring style too.
                 || lowest.is_some();
             let has_right = show_pct || show_bar;
@@ -3843,21 +3884,11 @@ impl App {
                     None => {
                         let t = d.level();
                         let c = band_tint(settings::level_band(d, threshold), low);
-                        let m = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &self.signed(&t), text, light) };
+                        let m = if d.percent < 0 { mask(&t, text, light) } else { self.steady_level(&d.key, &t, d.percent, text, light) };
                         (m, c)
                     }
                 };
-                let bar_w = m.w.max(px(if vertical { 28.0 } else { 40.0 }));
-                let bar_h = px(3.0).max(2);
-                let vgap = px(if vertical { 3.0 } else { 6.0 }).max(3);
-                let text_x = (bar_w - m.w) / 2;
-                let bar_y = m.h + vgap;
-                let mut layers = vec![(m, text_x, 0, text_color, 255), (bar_mask(bar_w, bar_h), 0, bar_y, fg, 75)];
-                if d.percent > 0 {
-                    let fill_w = (bar_w * d.percent.clamp(0, 100) / 100).max(bar_h);
-                    layers.push((bar_mask(fill_w, bar_h), 0, bar_y, bar_color, 255));
-                }
-                pieces.push(Piece::block(Some(i), &layers, alpha, gap));
+                pieces.push(Piece::block(Some(i), &level_bar(Some((m, text_color)), d.percent, fg, bar_color, s, vertical), alpha, gap));
             } else if show_pct {
                 let piece = match both {
                     // Earbuds with both buds out: each bud's own level, each red on its own. On a
@@ -3880,25 +3911,18 @@ impl App {
                     None => {
                         let color = band_tint(settings::level_band(d, threshold), low);
                         let t = d.level();
-                        // The same width for a level of one digit as of two: no jump at 9 %, 10 %.
-                        let level = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &self.signed(&t), text, light) };
+                        let level = if d.percent < 0 { mask(&t, text, light) } else { self.steady_level(&d.key, &t, d.percent, text, light) };
                         Piece::new(Some(i), level, color, alpha, gap)
                     }
                 };
                 pieces.push(piece);
             } else if show_bar {
-                let bar_w = px(if vertical { 28.0 } else { 38.0 });
-                let bar_h = px(4.0).max(3);
-                let mut layers = if d.levels > 1 {
+                let layers = if d.levels > 1 {
                     // A device that says its level in steps: one segment for each.
-                    segmented_bar(bar_w, bar_h, d.levels as i32, d.percent, fg, bar_color)
+                    segmented_bar(px(if vertical { 28.0 } else { 38.0 }), px(4.0).max(3), d.levels as i32, d.percent, fg, bar_color)
                 } else {
-                    vec![(bar_mask(bar_w, bar_h), 0, 0, fg, 75)]
+                    level_bar(None, d.percent, fg, bar_color, s, vertical)
                 };
-                if d.percent > 0 && d.levels <= 1 {
-                    let fill_w = (bar_w * d.percent.clamp(0, 100) / 100).max(bar_h);
-                    layers.push((bar_mask(fill_w, bar_h), 0, 0, bar_color, 255));
-                }
                 pieces.push(Piece::block(Some(i), &layers, alpha, gap));
             }
             if let Some(b) = badge {
@@ -4048,7 +4072,11 @@ impl App {
         let mut ys = vec![None; pieces.len()];
         let mut ranges: Vec<(i32, i32)> = vec![(0, 0); n];
         // Compact: icons and levels differ in height; every device gets the same two lines.
-        let (icon_h, row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
+        let (mut icon_h, mut row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
+        if compact {
+            let all = self.compact_heights(s);
+            (icon_h, row_h) = (icon_h.max(all.0), row_h.max(all.1));
+        }
         let mut x = pad;
         let mut k = 0;
         for i in 0..n {
@@ -4070,7 +4098,7 @@ impl App {
                 // Compact layout puts the small pieces under the icon: keep a connection mark
                 // clear of the ring there too.
                 let gap = if self.ring { px(10.0) } else { px(1.0) };
-                let y = (h - icon_h - gap - row_h) / 2;
+                let y = ((h - icon_h - gap - row_h) / 2).max(0);
                 cx = icon.m.w.max(row_w);
                 xs[first] = start + (cx - icon.m.w) / 2;
                 ys[first] = Some(y + (icon_h - icon.m.h) / 2);
@@ -4264,7 +4292,9 @@ impl App {
         unsafe {
             if self.ring_charge_animating() || self.levels_changing() {
                 // A third of the frames when only the sensors move: they do so every two seconds.
-                let ms = if self.only_sensors_moving() { 45 } else { 15 };
+                // Behind a full-screen program only the last one.
+                let covered = std::iter::once(self.taskbar).chain(self.mirrors.iter().map(|m| m.0)).all(fullscreen_over);
+                let ms = if covered { LEVEL_MS.max(RING_CHARGE_MS) as u32 + 50 } else if self.only_sensors_moving() { 45 } else { 15 };
                 SetTimer(Some(self.main), TIMER_RING_CHARGE, ms, None);
             } else {
                 let _ = KillTimer(Some(self.main), TIMER_RING_CHARGE);
@@ -5924,8 +5954,9 @@ impl App {
         if self.waits_for_pop(strip) {
             return false;
         }
-        // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away).
-        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && slid_away(bar) {
+        // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away). Behind a
+        // full-screen program too: nobody sees it move, it takes its place once that is gone.
+        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && (slid_away(bar) || fullscreen_over(bar)) {
             return false;
         }
         // Switched off, drawn whole by its add-on: it pops out where it is (see paint_sensors).
@@ -6568,6 +6599,11 @@ impl App {
                     let _ = ShowWindow(self.strip, SW_HIDE);
                 }
             }
+            return;
+        }
+        // Behind a full-screen program it stays as it is, like the other widgets (place_widget).
+        if !self.strip.0.is_null() && !self.strip_popup && unsafe { IsWindowVisible(self.strip).as_bool() } && fullscreen_over(self.taskbar) {
+            self.forget_room(self.taskbar);
             return;
         }
         // Waiting for the copies only before the widget first appears (so every taskbar shows it at
@@ -14903,11 +14939,44 @@ mod tests {
     }
 
     #[test]
-    fn a_level_of_one_digit_is_as_wide_as_one_of_two() {
+    fn a_level_is_as_wide_as_its_digits() {
         let f = make_font(13, 400, "Segoe UI Variable Text", "Segoe UI", 0);
         let wide = |t: &str| sensor_mask(mask(t, f, false), t, f, false).w;
-        assert_eq!(wide("9%"), wide("10%"));
-        assert_eq!(wide("1%"), wide("47%"));
+        assert_eq!(wide("11%"), wide("47%"));
+        assert!(wide("0%") < wide("10%") && wide("10%") < wide("100%"));
+    }
+
+    #[test]
+    fn a_reading_has_a_bar_like_a_battery() {
+        let cpu = |percent| DeviceStatus { kind: DeviceKind::Reading, ..speaker(percent) };
+        // The number over the bar; the bar alone; without bars the number stays.
+        for (show_bar, percent_off, layers) in [(true, false, true), (true, true, true), (false, true, false)] {
+            let mut app = App { show_bar, percent_off, ..Default::default() };
+            let (reading, battery) = (pieces_of(&mut app, cpu(50)), pieces_of(&mut app, speaker(50)));
+            assert_eq!(reading.len(), 2, "bar {show_bar}, no number {percent_off}");
+            assert_eq!(reading[1].rgba.is_some(), layers);
+            if show_bar {
+                assert_eq!((reading[1].m.w, reading[1].m.h), (battery[1].m.w, battery[1].m.h));
+            }
+        }
+    }
+
+    #[test]
+    fn the_compact_levels_of_all_widgets_stand_on_one_line() {
+        let mut app = App { compact: true, ..Default::default() };
+        // The lowest row with ink: the foot of the level.
+        let mut foot = |d: DeviceStatus| {
+            let items = [Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 }];
+            let mut v = View::default();
+            let pieces = app.pieces(&items, 1.0, false);
+            app.render_row(Some(&mut v), &pieces, &items, 48, 1.0, 0.0, false, 8.0);
+            let w = v.size.cx as usize;
+            v.px.chunks(w).rposition(|row| row.iter().any(|p| p >> 24 > 100)).unwrap()
+        };
+        let at = foot(speaker(50));
+        for kind in [DeviceKind::Mouse, DeviceKind::Headset, DeviceKind::Keyboard, DeviceKind::Gamepad, DeviceKind::Reading] {
+            assert_eq!(foot(DeviceStatus { kind, ..speaker(50) }), at, "{kind:?}");
+        }
     }
 
     #[test]

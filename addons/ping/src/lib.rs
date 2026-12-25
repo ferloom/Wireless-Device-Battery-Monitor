@@ -22,7 +22,7 @@ use words::{n_, tr};
 /// How often the widget may change: the pace of the Components.
 const EVERY: Duration = Duration::from_secs(2);
 /// From this ping (ms) on it is slow, when nothing else is chosen.
-const SLOW: u32 = 80;
+const SLOW: u32 = 100;
 
 /// When the hover card was drawn last: while it is open, every reading is said.
 static LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -42,9 +42,10 @@ fn reading(logs: &[Vec<i32>], each: bool, slow: i32) -> String {
         _ if each => (logs.iter().map(|l| card::figure(ping::now(l))).collect::<Vec<_>>().join(" · "), vec![wide; logs.len()].join(" · ")),
         _ => (card::with_unit(worst), format!("{wide} {}", tr("ms"))),
     };
-    let fill = worst.map_or(0, |ms| if card::bad(ms, slow) { 100 } else { ms * 100 / (slow * 5 / 2).max(1) });
-    let hot = worst.is_some_and(|ms| card::bad(ms, slow));
-    format!(r#"{{"readings":[{{"widget":"ping","text":"{text}","fill":{fill},"hot":{hot},"room":["{room}"]}}]}}"#)
+    // The ring is full at a slow ping, and red from there on or without an answer.
+    let hot = worst.is_some_and(|ms| ms == LOST || ms > slow);
+    let fill = worst.map_or(0, |ms| if hot { 100 } else { ms * 100 / slow });
+    format!(r#"{{"readings":[{{"widget":"ping","text":"{text}","fill":{fill},"hot":{hot},"beside":false,"room":["{room}"]}}]}}"#)
 }
 
 /// # Safety
@@ -119,7 +120,7 @@ const MANIFEST: &str = r#"{
  "settings":[
   {"kind":"cycle","key":"Each","glyph":"E90E","name":"On the taskbar","values":[0,1],"names":["The slowest","Each server"],"default":0},
   {"kind":"cycle","key":"PingEvery","glyph":"E916","name":"Ping every","values":[1,2,5,10],"suffix":" s","default":1},
-  {"kind":"cycle","key":"Slow","glyph":"E7BA","name":"Slow from","values":[30,50,80,100,150],"suffix":" ms","default":80}],
+  {"kind":"cycle","key":"Slow","glyph":"E7BA","name":"Slow from","values":[30,50,80,100,150],"suffix":" ms","default":100}],
  "note":"The list of servers is in the menu: right-click a widget, Ping, Servers...",
  "widgets":[{"key":"ping","name":"Ping","glyph":"E9D9","card":"sys:ping"}]}"#;
 
@@ -141,10 +142,14 @@ mod tests {
     #[test]
     fn a_reading_is_said_in_batteryhubs_protocol() {
         let logs = [vec![20, 21], vec![34], vec![120, LOST]];
-        assert_eq!(reading(&logs[..2], false, 80), r#"{"readings":[{"widget":"ping","text":"34 ms","fill":17,"hot":false,"room":["88 ms"]}]}"#);
-        assert_eq!(reading(&logs, true, 40), r#"{"readings":[{"widget":"ping","text":"21 · 34 · 120","fill":100,"hot":true,"room":["888 · 888 · 888"]}]}"#);
-        assert_eq!(reading(&[vec![LOST]], false, 80), r#"{"readings":[{"widget":"ping","text":"—","fill":100,"hot":true,"room":["88 ms"]}]}"#);
-        assert_eq!(reading(&[], false, 80), r#"{"readings":[{"widget":"ping","text":"—","fill":0,"hot":false,"room":[""]}]}"#);
+        assert_eq!(reading(&logs[..2], false, 80), r#"{"readings":[{"widget":"ping","text":"34 ms","fill":42,"hot":false,"beside":false,"room":["88 ms"]}]}"#);
+        assert_eq!(reading(&logs, true, 40), r#"{"readings":[{"widget":"ping","text":"21 · 34 · 120","fill":100,"hot":true,"beside":false,"room":["888 · 888 · 888"]}]}"#);
+        assert_eq!(reading(&[vec![LOST]], false, 80), r#"{"readings":[{"widget":"ping","text":"—","fill":100,"hot":true,"beside":false,"room":["88 ms"]}]}"#);
+        // Up to 100 ms the ring fills up, then it is full and red.
+        for (ms, said) in [(50, r#""fill":50,"hot":false"#), (100, r#""fill":100,"hot":false"#), (101, r#""fill":100,"hot":true"#)] {
+            assert!(reading(&[vec![ms]], false, SLOW as i32).contains(said), "{ms}");
+        }
+        assert_eq!(reading(&[], false, 80), r#"{"readings":[{"widget":"ping","text":"—","fill":0,"hot":false,"beside":false,"room":[""]}]}"#);
     }
 
     /// Every text of the add-on is in every language, with its placeholders.

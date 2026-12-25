@@ -47,9 +47,18 @@ fn ink(kind: Icon, x: f32, y: f32, line: f32) -> bool {
             inside(0.02, 0.16, 0.02 + line, 0.9) || frame(0.02, 0.24, 0.98, 0.74) || (d < 0.18 && d > 0.18 - line) || inside(0.2, 0.74, 0.54, 0.86)
         }
         Icon::Disk => {
-            // A drive: its case, the platter with its hub, and a light.
-            let d = ((x - 0.5).powi(2) + (y - 0.42).powi(2)).sqrt();
-            frame(0.14, 0.04, 0.86, 0.96) || (d < 0.26 && d > 0.26 - line) || d < 0.07 || inside(0.6, 0.78, 0.74, 0.86)
+            // A drive lying down: a body with round corners, a lid that narrows to the back, and two lights.
+            let half = line * 0.55;
+            let near = |(ax, ay): (f32, f32), (bx, by): (f32, f32)| {
+                let (dx, dy) = (bx - ax, by - ay);
+                let u = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                (ax + u * dx - x).hypot(ay + u * dy - y) < half
+            };
+            // Distance to the edge of a box with corners of radius 0.13.
+            let (qx, qy) = ((x - 0.5).abs() - 0.31, (y - 0.68).abs() - 0.05);
+            let edge = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 0.13;
+            let light = |cx: f32| (x - cx).hypot(y - 0.68) < line * 0.75;
+            edge.abs() < half || near((0.08, 0.6), (0.24, 0.2)) || near((0.92, 0.6), (0.76, 0.2)) || near((0.3, 0.15), (0.7, 0.15)) || near((0.24, 0.2), (0.3, 0.15)) || near((0.76, 0.2), (0.7, 0.15)) || light(0.68) || light(0.8)
         }
         _ => {
             let chip = [0.16f32, 0.42, 0.68].iter().any(|&a| inside(a, 0.38, a + 0.16, 0.58));

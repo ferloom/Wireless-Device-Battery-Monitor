@@ -815,6 +815,7 @@ Components = Linh kiện
 General = Chung
 Authors = Tác giả
 AI developer (Anthropic) = Lập trình viên AI (Anthropic)
+Author of the Ping add-on = Tác giả của tiện ích Ping
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = Một tay cầm PlayStation đang kết nối qua Bluetooth. Windows chỉ hiện pin sau khi BatteryHub chuyển tay cầm sang báo cáo đầy đủ.\n\nCảnh báo: một số trò chơi sau đó không nhận tay cầm cho đến khi bạn tắt và bật lại.\n\nBật pin PlayStation qua Bluetooth? Bạn có thể đổi sau trong Cài đặt > Hệ thống.
 PlayStation controller = Tay cầm PlayStation
 Main creator and developer = Tác giả chính và lập trình viên

@@ -815,6 +815,7 @@ Components = Součásti
 General = Obecné
 Authors = Autoři
 AI developer (Anthropic) = AI vývojář (Anthropic)
+Author of the Ping add-on = Autor doplňku Ping
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = Přes Bluetooth je připojen ovladač PlayStation. Windows ukáže jeho baterii až poté, co BatteryHub přepne ovladač na úplné reporty.\n\nUpozornění: některé hry pak ovladač nevidí, dokud ho nevypnete a znovu nezapnete.\n\nZapnout baterii PlayStation přes Bluetooth? Později to změníte v Nastavení > Systém.
 PlayStation controller = Ovladač PlayStation
 Main creator and developer = Hlavní tvůrce a vývojář

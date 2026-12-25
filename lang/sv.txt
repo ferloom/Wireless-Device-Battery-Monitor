@@ -815,6 +815,7 @@ Components = Komponenter
 General = Allmänt
 Authors = Skapare
 AI developer (Anthropic) = AI-utvecklare (Anthropic)
+Author of the Ping add-on = Skapare av tillägget Ping
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = En PlayStation-handkontroll är ansluten via Bluetooth. Windows visar batteriet först när BatteryHub har växlat kontrollen till fullständiga rapporter.\n\nVarning: vissa spel ser sedan inte kontrollen förrän du stänger av och sätter på den igen.\n\nSlå på PlayStation-batteri via Bluetooth? Du kan ändra det senare i Inställningar > System.
 PlayStation controller = PlayStation-handkontroll
 Main creator and developer = Huvudskapare och utvecklare

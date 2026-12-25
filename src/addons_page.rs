@@ -4,7 +4,7 @@ use super::preferences::Control;
 use super::*;
 use crate::addons;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// 1 + the action whose shortcut is being waited for; 0: none.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -109,22 +109,26 @@ const CHOOSE: u32 = 992_080;
 const AUTO: u32 = 992_082;
 const CHECK: u32 = 992_083;
 const UPDATE: u32 = 992_090;
-/// The tab with what "Check for updates" found.
-const UPDATES: usize = 9;
 
-/// What the last check found; `None` while it runs.
+/// What "Check for updates" found, said in the list of official add-ons until the next click.
 static FOUND: std::sync::Mutex<Option<Result<Vec<(&'static str, bool)>, String>>> = std::sync::Mutex::new(None);
 
 fn found() -> std::sync::MutexGuard<'static, Option<Result<Vec<(&'static str, bool)>, String>>> {
     FOUND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// Checks for newer add-ons, after updating `update`.
 fn check(hwnd: HWND, update: Option<&'static str>) {
-    *found() = None;
+    if CHECKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let window = hwnd.0 as usize;
     std::thread::spawn(move || {
         let done = update.map_or(Ok(()), addons::update_one).and_then(|_| addons::check_updates());
         *found() = Some(done);
+        CHECKING.store(false, Ordering::Relaxed);
         unsafe {
             let _ = PostMessageW(Some(HWND(window as *mut _)), WM_DASH_REDRAW, WPARAM(0), LPARAM(0));
         }
@@ -772,6 +776,7 @@ fn put(hwnd: HWND, o: &addons::Official, bytes: &[u8], older: Option<&str>) {
 pub(super) fn click(hwnd: HWND, id: u32) {
     let choosing = CHOOSING.swap(0, Ordering::Relaxed);
     let versions_of = VERSIONS_OF.swap(0, Ordering::Relaxed);
+    *found() = None;
     // The same row again (the list's back arrow) closes its list.
     let choose = |row: u32| CHOOSING.store(if choosing == row { 0 } else { row }, Ordering::Relaxed);
     match id {
@@ -901,12 +906,7 @@ pub(super) fn click(hwnd: HWND, id: u32) {
         }
         CHOOSE => choose(CHOOSE),
         AUTO => addons::set_auto_update(!addons::auto_update()),
-        CHECK => {
-            wait_for(None);
-            TAB.store(UPDATES, Ordering::Relaxed);
-            with(|d| d.prefs = Default::default());
-            check(hwnd, None);
-        }
+        CHECK => check(hwnd, None),
         i if (UPDATE..UPDATE + addons::OFFICIAL.len() as u32).contains(&i) => check(hwnd, Some(addons::OFFICIAL[(i - UPDATE) as usize].id)),
         i if (FROM_FILE..FROM_FILE + addons::OFFICIAL.len() as u32).contains(&i) => {
             let o = &addons::OFFICIAL[(i - FROM_FILE) as usize];
@@ -1042,11 +1042,10 @@ impl Dash {
         }
 
         let mut y = inner.top + px(48.0);
-        let bw = px(130.0);
         let row = px(54.0);
         let mut tab = TAB.load(Ordering::Relaxed);
         let of = addon_of(tab);
-        if tab != UPDATES && tab != UNOFFICIAL && of.is_none() {
+        if tab != UNOFFICIAL && of.is_none() {
             tab = 0;
         }
         self.draw_tabs(b, RECT { top: y, ..inner }, tab);
@@ -1119,37 +1118,6 @@ impl Dash {
             }
             return;
         }
-        if tab == UPDATES {
-            let what = found().clone();
-            match what {
-                None => b.text(&tr("Checking for updates..."), label, t.dim, rect(inner.left + px(4.0), y, inner.right - inner.left, px(30.0)), DT_LEFT | line),
-                Some(Err(e)) => {
-                    b.text(&tr("Could not check for updates."), label, t.text, rect(inner.left + px(4.0), y, inner.right - inner.left, px(30.0)), DT_LEFT | line);
-                    b.text(&e, small, t.dim, rect(inner.left + px(4.0), y + px(28.0), inner.right - inner.left, px(24.0)), DT_LEFT | line);
-                }
-                Some(Ok(all)) => {
-                    for (id, newer) in all {
-                        let Some(n) = addons::OFFICIAL.iter().position(|o| o.id == id) else { continue };
-                        let o = &addons::OFFICIAL[n];
-                        let r = rect(inner.left, y, inner.right - inner.left, row);
-                        b.card(r.left as f32, r.top as f32, (r.right - r.left) as f32, row as f32, 12.0 * s, crate::gui::mix(t.panel, t.text, 0.025), t.stroke);
-                        b.text(o.glyph, icon, t.accent, rect(r.left + px(12.0), y, px(30.0), row), DT_CENTER | line);
-                        let tx = r.left + px(54.0);
-                        b.text(&tr(o.name), label, t.text, rect(tx, y + px(7.0), px(400.0), px(20.0)), DT_LEFT | line);
-                        b.text(&tr(if newer { n_("A new version is available") } else { n_("Up to date") }), small, if newer { t.accent } else { t.dim }, rect(tx, y + px(27.0), px(400.0), px(20.0)), DT_LEFT | line);
-                        if newer {
-                            let br = rect(r.right - px(16.0) - bw, y + (row - px(32.0)) / 2, bw, px(32.0));
-                            let id = UPDATE + n as u32;
-                            b.rrect(br.left as f32, br.top as f32, bw as f32, 32.0 * s, 9.0 * s, t.accent, if self.hover == Some(id) { 0.85 } else { 1.0 });
-                            b.text(&tr("Update"), label, t.bg, br, DT_CENTER | line);
-                            self.hits.add(br, id);
-                        }
-                        y += row + px(6.0);
-                    }
-                }
-            }
-            return;
-        }
         if let Some(id) = of {
             let row = CHOOSING.load(Ordering::Relaxed);
             if let Some((title, list, now)) = list_of(&id, row) {
@@ -1214,15 +1182,19 @@ impl Dash {
             self.draw_versions(b, RECT { top: y, ..inner }, o.id, OLDER + n as u32);
             return;
         }
+        let checking = CHECKING.load(Ordering::Relaxed);
+        let last = found().clone();
         for (n, o) in addons::OFFICIAL.iter().enumerate() {
             let r = rect(inner.left, y, inner.right - inner.left, row);
             b.card(r.left as f32, r.top as f32, (r.right - r.left) as f32, row as f32, 12.0 * s, crate::gui::mix(t.panel, t.text, 0.025), t.stroke);
             let Some((glyph, name, description)) = addons::about(o.id) else { continue };
             b.text(&glyph, icon, t.accent, rect(r.left + px(12.0), y, px(30.0), row), DT_CENTER | line);
             let tx = r.left + px(54.0);
+            let newer = last.as_ref().and_then(|f| f.as_ref().ok()?.iter().find(|(id, _)| *id == o.id)).map(|f| f.1).filter(|_| addons::installed(o.id));
             let free = if addons::installed(o.id) {
                 let left = toggle(self, b, r.right, y, addons::is_on(o.id), GET + n as u32) - px(14.0);
-                button(self, b, left, y, &tr("Uninstall"), UNINSTALL + n as u32, false)
+                let left = button(self, b, left, y, &tr("Uninstall"), UNINSTALL + n as u32, false);
+                if newer == Some(true) { button(self, b, left, y, &tr("Update"), UPDATE + n as u32, true) } else { left }
             } else {
                 let left = button(self, b, r.right - px(16.0), y, &tr("Install"), GET + n as u32, true);
                 if addons::asset(o.id).is_some() { button(self, b, left, y, &tr("From a file..."), FROM_FILE + n as u32, false) } else { left }
@@ -1236,11 +1208,20 @@ impl Dash {
                 self.hits.add(ar, id);
             }
             let fault = addons::journal::fault(o.id).filter(|_| addons::installed(o.id));
-            b.text(&fault.as_ref().map_or(description, |f| f.text()), small, if fault.is_some() { t.red } else { t.dim }, rect(tx, y + px(27.0), free - tx, px(20.0)), DT_LEFT | line);
+            let (below, color) = match (fault, newer) {
+                (Some(f), _) => (f.text(), t.red),
+                (_, Some(true)) => (tr("A new version is available"), t.accent),
+                (_, Some(false)) => (tr("Up to date"), t.accent),
+                _ => (description, t.dim),
+            };
+            b.text(&below, small, color, rect(tx, y + px(27.0), free - tx, px(20.0)), DT_LEFT | line);
             y += row + px(6.0);
         }
+        if let Some(Err(e)) = &last {
+            b.text(&format!("{} {e}", tr("Could not check for updates.")), small, t.red, rect(inner.left + px(4.0), y + px(42.0), inner.right - inner.left - px(4.0), px(24.0)), DT_LEFT | line);
+        }
         {
-            let check = tr("Check for updates");
+            let check = tr(if checking { n_("Checking for updates...") } else { n_("Check for updates") });
             let kw = b.measure(&check, label).cx + px(28.0);
             let br = rect(inner.right - kw, y + px(4.0), kw, px(32.0));
             b.rrect(br.left as f32, br.top as f32, kw as f32, 32.0 * s, 9.0 * s, if self.hover == Some(CHECK) { t.button_hover } else { t.button }, 1.0);

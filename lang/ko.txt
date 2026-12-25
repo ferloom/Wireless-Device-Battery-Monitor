@@ -815,6 +815,7 @@ Components = 구성 요소
 General = 일반
 Authors = 만든 사람들
 AI developer (Anthropic) = AI 개발자 (Anthropic)
+Author of the Ping add-on = Ping 추가 기능 제작자
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = PlayStation 컨트롤러가 Bluetooth로 연결되었습니다. BatteryHub가 컨트롤러를 전체 보고서 모드로 전환한 후에만 Windows에서 배터리가 표시됩니다.\n\n경고: 일부 게임은 컨트롤러를 껐다 켤 때까지 인식하지 못합니다.\n\nBluetooth PlayStation 배터리를 켤까요? 나중에 설정 > 시스템에서 변경할 수 있습니다.
 PlayStation controller = PlayStation 컨트롤러
 Main creator and developer = 메인 제작자 겸 개발자

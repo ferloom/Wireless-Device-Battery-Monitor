@@ -1,4 +1,5 @@
-"""Battery, DPI levels and polling rate of Logitech wireless mice, for BatteryHub.
+"""A driver for the Logitech G PRO 2 LIGHTSPEED, for BatteryHub: battery, DPI levels and polling rate.
+Other Logitech wireless mice with the same features work with it too.
 
 Nothing about a mouse is written down here: it is asked for its name, type and unit number, and
 Windows for how it is connected.

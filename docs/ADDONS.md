@@ -262,9 +262,9 @@ while True:
 From an unknown mouse to one that has its battery, its DPI levels and its polling rate in BatteryHub.
 The short version for a battery alone is the laptop example above.
 
-**A finished one to start from** is [addons/examples/logitech-mouse](../addons/examples/logitech-mouse): the battery,
+**A finished one to start from** is [addons/examples/logitech-g-pro-2-lightspeed](../addons/examples/logitech-g-pro-2-lightspeed): the battery,
 DPI levels and polling rate of Logitech's wireless mice, tried on a real one. To see it work, paste its link
-(`https://github.com/ferloom/Wireless-Device-Battery-Monitor/tree/main/addons/examples/logitech-mouse`) in *Add-ons* →
+(`https://github.com/ferloom/Wireless-Device-Battery-Monitor/tree/main/addons/examples/logitech-g-pro-2-lightspeed`) in *Add-ons* →
 *Unofficial*; it needs Python. For another maker's device keep `Channel` (talks to a HID device), `channels` (finds
 it; change the vendor `046d` and the usage page) and everything from `seen` on (what is told to BatteryHub, and when).
 `Mouse` is the part to write anew: it is all that knows Logitech's protocol.
@@ -606,7 +606,7 @@ reading. The widgets without one are drawn by the program, as below.
 - Widgets with the same icon, of one add-on or of several, get a number in it from BatteryHub.
 - `percent`: 0 to 100, drawn as a level. Or `text`: up to two lines; a line may start with an arrow.
 - `label`: beside the ring. `fill`: how far the ring goes round. `beside`: the text stands beside
-  the ring, not only in the hover card. `hot`: in red.
+  the ring, not only in the hover card; when `false`, only if the user has the percentage beside rings switched on. `hot`: in red.
 - `room`: the widest texts there can be, so that the widget does not change its width all the time.
 
 A reading that is left out of a line is gone. Say a line only when something changed. The icon and

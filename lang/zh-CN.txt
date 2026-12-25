@@ -815,6 +815,7 @@ Components = 组件
 General = 常规
 Authors = 作者
 AI developer (Anthropic) = AI 开发者 (Anthropic)
+Author of the Ping add-on = Ping 加载项的作者
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = 已通过蓝牙连接 PlayStation 手柄。只有在 BatteryHub 将手柄切换为完整报告后，Windows 才能显示其电量。\n\n警告：部分游戏随后会无法识别手柄，直到你将其关闭并重新打开。\n\n要开启蓝牙 PlayStation 电量显示吗？之后可在 设置 > 系统 中更改。
 PlayStation controller = PlayStation 手柄
 Main creator and developer = 主要作者兼开发者

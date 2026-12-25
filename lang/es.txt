@@ -815,6 +815,7 @@ Components = Componentes
 General = General
 Authors = Autores
 AI developer (Anthropic) = Desarrollador de IA (Anthropic)
+Author of the Ping add-on = Autor del complemento Ping
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = Hay un mando de PlayStation conectado por Bluetooth. Windows solo muestra su batería después de que BatteryHub cambie el mando a informes completos.\n\nAdvertencia: algunos juegos dejan de ver el mando hasta que lo apagas y lo vuelves a encender.\n\n¿Activar la batería de PlayStation por Bluetooth? Puedes cambiarlo después en Ajustes > Sistema.
 PlayStation controller = Mando de PlayStation
 Main creator and developer = Creador principal y desarrollador

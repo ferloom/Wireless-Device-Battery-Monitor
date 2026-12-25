@@ -333,7 +333,7 @@ mod tests {
         let guide = include_str!("../../docs/ADDONS.md");
         let whole: Vec<&str> = guide.split("```json").skip(1).filter_map(|t| t.split("```").next()).filter(|t| t.contains("\"run\"")).collect();
         assert_eq!(whole.len(), 5);
-        for example in whole.into_iter().chain([include_str!("../../addons/examples/logitech-mouse/addon.json")]) {
+        for example in whole.into_iter().chain([include_str!("../../addons/examples/logitech-g-pro-2-lightspeed/addon.json")]) {
             assert_eq!(of_a_program("example", example).err(), None, "{example}");
         }
         for q in QUESTIONS {

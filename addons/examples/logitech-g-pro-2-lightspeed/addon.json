@@ -1,6 +1,6 @@
 {
-  "name": "Logitech mouse",
-  "description": "Battery, DPI levels and polling rate of a Logitech wireless mouse",
+  "name": "Logitech G PRO 2 LIGHTSPEED",
+  "description": "Driver for the mouse: battery, DPI levels and polling rate",
   "icon": "E962",
   "kind": "text",
   "run": ["python", "mouse.py"],

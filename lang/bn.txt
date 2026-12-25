@@ -815,6 +815,7 @@ Components = যন্ত্রাংশ
 General = সাধারণ
 Authors = নির্মাতারা
 AI developer (Anthropic) = AI ডেভেলপার (Anthropic)
+Author of the Ping add-on = Ping অ্যাড-অনের নির্মাতা
 A PlayStation controller is connected over Bluetooth. Windows shows its battery only after BatteryHub switches the controller to full reports.\n\nWarning: some games then stop seeing the controller until you turn it off and on again.\n\nTurn on PlayStation battery over Bluetooth? You can change this later in Settings > System. = একটি PlayStation কন্ট্রোলার Bluetooth দিয়ে যুক্ত আছে। BatteryHub কন্ট্রোলারটিকে পূর্ণ রিপোর্টে নেওয়ার পরেই Windows এর ব্যাটারি দেখায়।\n\nসতর্কতা: কিছু গেম তখন কন্ট্রোলারটি বন্ধ করে আবার চালু না করা পর্যন্ত সেটি দেখতে পায় না।\n\nBluetooth-এ PlayStation ব্যাটারি চালু করবেন? পরে সেটিংস > সিস্টেম থেকে বদলাতে পারবেন।
 PlayStation controller = PlayStation কন্ট্রোলার
 Main creator and developer = প্রধান নির্মাতা ও ডেভেলপার
