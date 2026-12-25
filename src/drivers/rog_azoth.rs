@@ -21,7 +21,7 @@ const REPLY_MS: u64 = 500;
 
 /// (pid, report id, interface (-1 = any), name, key, cable, byte of the level). A numbered report
 /// needs the col02 collection.
-const MODELS: [(u16, u8, i32, &str, &str, bool, usize); 10] = [
+const MODELS: [(u16, u8, i32, &str, &str, bool, usize); 12] = [
     (0x1A83, 0, 1, "ROG Azoth", "azoth", true, 6),
     (0x1A85, 2, 2, "ROG Azoth", "azoth", false, 6),
     (0x1A85, 0, 1, "ROG Azoth", "azoth", false, 6),
@@ -38,6 +38,10 @@ const MODELS: [(u16, u8, i32, &str, &str, bool, usize); 10] = [
     // read) and the Azoth Extreme Edition 20 on its cable. Level byte 6 as on the Azoth; not tried here.
     (0x19F8, 0, 1, "ROG Strix Scope NX Wireless Deluxe", "scopenx", false, 6),
     (0x1DA2, 0, 1, "ROG Azoth Extreme Edition 20", "azoth-extreme", true, 6),
+    // The TX75 Analog on its dongle, read by its owner (100 %, #1369); its cable has the same id.
+    (0x1D6A, 2, 2, "ASUS TX75 Analog", "tx75", false, 6),
+    // The Morph 96 on its cable: the collections are on interface 2 as on the TX75 (#1284); not confirmed.
+    (0x1CE8, 2, 2, "ROG Strix Morph 96 Wireless", "morph96", true, 6),
 ];
 
 /// A reply with the report id at index 0: Some(Some((level, charging))), Some(None) = asleep.
