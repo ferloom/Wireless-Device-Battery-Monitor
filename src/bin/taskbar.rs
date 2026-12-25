@@ -20,6 +20,8 @@ mod panel_settings;
 mod cards;
 #[path = "taskbar/float.rs"]
 mod float;
+#[path = "taskbar/addon_devices.rs"]
+mod addon_devices;
 #[path = "taskbar/addon_host.rs"]
 mod addon_host;
 #[path = "taskbar/drawn.rs"]
@@ -9277,6 +9279,7 @@ impl App {
         apply_legacy_receiver_keys(&mut fresh);
         fresh.extend(demo_devices());
         fresh.extend(addon_host::devices_with_devices());
+        fresh.extend(addon_devices::all());
         self.infer_charging(&mut fresh);
         self.canonicalize(&mut fresh);
         self.polling = false;
@@ -13863,6 +13866,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 float::wake_own();
                 // A reading that came or went has a row in the settings.
                 batteryhub::dashboard::preferences::changed();
+                LRESULT(0)
+            }
+            addon_devices::WM_DEVICES => {
+                with_app(App::on_addon_devices);
                 LRESULT(0)
             }
             drawn::WM_READ => {

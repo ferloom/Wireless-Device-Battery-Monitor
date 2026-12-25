@@ -170,16 +170,16 @@ pub(super) fn tell_language() {
 }
 
 /// The kind of device an add-on says it is, by its English name.
-fn kind_of(name: &str) -> DeviceKind {
+pub(super) fn kind_of(name: &str) -> Option<DeviceKind> {
     use DeviceKind::*;
-    [Mouse, Headset, Keyboard, Gamepad, Phone, Microphone, Earbuds].into_iter().find(|k| k.label_en().eq_ignore_ascii_case(name)).unwrap_or(Speaker)
+    [Mouse, Headset, Keyboard, Gamepad, Phone, Microphone, Earbuds, Speaker].into_iter().find(|k| k.label_en().eq_ignore_ascii_case(name))
 }
 
 fn device_status(t: &Said) -> DeviceStatus {
     DeviceStatus {
         key: format!("{DEVICE_PREFIX}{}", t.id),
         name: format!("{} \u{b7} {}", said_text(&t.name), tr("add-on")),
-        kind: kind_of(&t.kind),
+        kind: kind_of(&t.kind).unwrap_or(DeviceKind::Speaker),
         connected: true,
         percent: -1,
         level_text: said_text(&t.hover),
@@ -323,7 +323,7 @@ fn take_in(id: &str, line: &str) {
         return;
     };
     let text = |k: &str| o.GetNamedString(&HSTRING::from(k)).map(|v| v.to_string()).unwrap_or_default();
-    if drawn::take_in(id, &o) {
+    if addon_devices::take_in(id, &o) || drawn::take_in(id, &o) {
         return;
     }
     // {"log":"..."}: a line for BatteryHub's log (at most 30 a minute from one add-on).
@@ -669,6 +669,7 @@ pub(super) fn start() {
                 if !wanted || !alive {
                     said(Said { id: id.clone(), ..Default::default() });
                     drawn::gone(id);
+                    addon_devices::gone(id);
                     inputs().retain(|i| &i.0 != id);
                 }
                 wanted && alive

@@ -85,7 +85,7 @@ installed.
 - The name makes the id (`My Clock` is `my-clock`), which is the folder it is installed in. Two add-ons
   of one name are one add-on; the names of the official ones are taken.
 
-## Two more examples, whole
+## Three more examples, whole
 
 ### A device: a break timer
 
@@ -208,6 +208,55 @@ for line in sys.stdin:                          # ends when BatteryHub is gone
         say({"drawn": key, "w": w, "h": h, "next": 1000, "look": colour, "areas": [[0, 0, w, h]], "backed": False})
 ```
 
+### Support for a device: the battery of a laptop
+
+An add-on can read a battery that BatteryHub does not know. It only says the level; BatteryHub does the
+rest, as for the devices it reads itself. `addon.json`:
+
+```json
+{
+  "name": "Laptop battery",
+  "description": "The battery of this laptop among your devices",
+  "icon": "E83F",
+  "kind": "text",
+  "run": ["python", "battery.py"],
+  "files": ["battery.py"],
+  "offers": {"settings": false, "shortcuts": false, "scroll": false, "show": false, "position": false,
+             "lock": false, "hover": false, "click": false, "network": false}
+}
+```
+
+`battery.py`: for a mouse or a headset only `read` is another.
+
+```python
+import ctypes, json, os, sys, threading, time
+
+class Power(ctypes.Structure):
+    _fields_ = [("plugged", ctypes.c_ubyte), ("flags", ctypes.c_ubyte), ("percent", ctypes.c_ubyte),
+                ("saver", ctypes.c_ubyte), ("left", ctypes.c_ulong), ("full", ctypes.c_ulong)]
+
+def read():
+    """The devices that are there now."""
+    p = Power()
+    if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(p)) or p.flags & 128 or p.percent > 100:
+        return []                               # no battery in this PC
+    return [{"key": "laptop", "name": "Laptop", "percent": p.percent, "charging": p.plugged == 1}]
+
+def listen():
+    for line in sys.stdin:
+        pass
+    os._exit(0)                                 # BatteryHub is gone
+
+threading.Thread(target=listen, daemon=True).start()
+said = None
+while True:
+    now = read()
+    if now != said:                             # only what changed
+        print(json.dumps({"devices": now}), flush=True)
+        said = now
+    time.sleep(60)
+```
+
 ## Trying it out
 
 - The page of the add-on has its log. An error of your program is there with its trace.
@@ -321,6 +370,34 @@ a hover card, a ring and a click of its own. BatteryHub draws all of it; the add
 All other text add-ons that are on share one widget, side by side. It can be moved along the taskbar and
 pulled off it like the built-in ones.
 
+#### Support for a device
+
+An add-on of either `kind` that reads batteries says which devices there are:
+
+```json
+{"devices": [{"key": "g9-1", "name": "Example G9", "kind": "Mouse", "percent": 76, "charging": false,
+              "via": "2.4 GHz receiver"}]}
+```
+
+Each is a device like those BatteryHub reads itself: on the taskbar and in the dashboard, with a hover card,
+a history, warnings when it is low or full, and settings of its own. It needs nothing in `widgets`.
+
+- `key`: what tells it from your other devices, always the same for one device (its serial number, say): its
+  history and settings go by it. Letters, digits and `-_.:`, up to 48.
+- `name`: what it is called, up to 48 characters. One without a `key` or a `name` is left out.
+- `kind`: `"Mouse"`, `"Headset"`, `"Keyboard"`, `"Controller"`, `"Phone"`, `"Microphone"`, `"Earbuds"` or
+  `"Speaker"`; without one it is just a device.
+- `percent`: 0 to 100. Leave it out while the level is not known: a guess is worse than nothing.
+- `charging`: on power. `asleep`: there, but silent; say the last level with it. `connected`: `false` when
+  the receiver is there and the device is off. `via`: how it is connected, for the card.
+
+A line has all your devices, up to 16, and counts until the next one: a device that is not in it is gone.
+All of them go when the add-on ends. Read every minute or so, and say a line when something changed.
+
+Send a device only what is known to read its battery (from its maker, from an open project, or from a
+capture of its own program). A command that is guessed can change a setting of the device or its firmware.
+Is the device one BatteryHub reads too, it is there twice.
+
 ### Readings
 
 What an add-on measures (a load, a temperature, a speed) can be shown in the style of BatteryHub's
@@ -336,6 +413,10 @@ A program can say readings too: `"kind": "draw"`, and in the manifest a `"card"`
 reading. The widgets without one are drawn by the program, as below.
 
 - `widget`: which of the widgets of the manifest. `name`: what it is called now, if not as there.
+- `item`: for several readings in one widget of the manifest (two disks, say), what tells them apart,
+  letters and digits: `{"widget": "load", "item": "D", "name": "Disk (D:)", "percent": 5}`. Each stands on the
+  taskbar as a widget with a place of its own, and is drawn under the key `load#D`. The first one goes
+  without an `item`. The switch in the settings is for all of them.
 - `percent`: 0 to 100, drawn as a level. Or `text`: up to two lines; a line may start with an arrow.
 - `label`: beside the ring. `fill`: how far the ring goes round. `beside`: the text stands beside
   the ring, not only in the hover card. `hot`: in red.

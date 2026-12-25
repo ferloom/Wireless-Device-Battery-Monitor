@@ -2,7 +2,7 @@
 //! pictures of those an add-on draws itself (docs/ADDONS.md, "Drawing") and when the next one is
 //! due, and the rows an add-on adds to its widgets' menu. Nothing of any add-on is in here.
 use super::*;
-use batteryhub::addons::{self, draw::Ask};
+use batteryhub::addons::{self, draw::Ask, widget::base};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -34,7 +34,7 @@ pub(super) fn start(main: HWND) {
     addon_host::start();
 }
 
-fn post(msg: u32) {
+pub(super) fn post(msg: u32) {
     unsafe {
         let _ = PostMessageW(Some(HWND(MAIN.load(Ordering::Relaxed) as *mut _)), msg, WPARAM(0), LPARAM(0));
     }
@@ -73,6 +73,8 @@ pub(super) struct Widget {
     /// What its readings and devices are called, with their hover card.
     pub card: Option<String>,
     pub device: Option<String>,
+    /// Not in the manifest: another reading that stands in the same widget (`item`).
+    pub copy: bool,
 }
 
 impl Widget {
@@ -92,14 +94,65 @@ impl Widget {
 static WIDGETS: Mutex<Vec<Widget>> = Mutex::new(Vec::new());
 
 /// The widgets there can be now; true when they are not what they were.
-pub(super) fn known(now: Vec<Widget>) -> bool {
-    let was = std::mem::replace(&mut *lock(&WIDGETS), now.clone());
+pub(super) fn known(mut now: Vec<Widget>) -> bool {
+    let was = {
+        let mut all = lock(&WIDGETS);
+        with_copies(&mut now, &all);
+        std::mem::replace(&mut *all, now.clone())
+    };
     // At BatteryHub's start they are all new, and none was just switched on.
     static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     if STARTED.get_or_init(Instant::now).elapsed().as_secs() > 20 {
         now.iter().filter(|w| !was.iter().any(|o| o.key == w.key)).for_each(|w| turned_on(w.name_on_bar()));
     }
     was != now
+}
+
+/// The copies there were stay, behind the widgets they are of, while those are there.
+fn with_copies(now: &mut Vec<Widget>, was: &[Widget]) {
+    for c in was.iter().filter(|w| w.copy) {
+        if let Some(at) = now.iter().rposition(|n| base(n.key) == base(c.key)) {
+            now.insert(at + 1, c.clone());
+        }
+    }
+}
+
+/// The add-on `id` has these readings now, some of them more than one in a widget: each that is not
+/// the widget's first has a widget of its own, with a place of its own. True when others are there now.
+fn copies(all: &mut Vec<Widget>, id: &str, now: &[Slot]) -> bool {
+    let was = all.clone();
+    all.retain(|w| w.id != id || !w.copy || now.contains(&w.key));
+    for &key in now {
+        if !all.iter().any(|w| w.key == key)
+            && let Some(of) = all.iter().find(|w| w.id == id && w.key == base(key)).cloned()
+            && let Some(at) = all.iter().rposition(|w| base(w.key) == of.key)
+        {
+            let card = of.card.as_ref().map(|_| format!("{}{}", of.reading(), &key[of.key.len()..]));
+            all.insert(at + 1, Widget { key, card, copy: true, ..of });
+        }
+    }
+    *all != was
+}
+
+#[cfg(test)]
+#[test]
+fn a_widget_with_several_readings_is_several_widgets() {
+    let w = |id: &'static str, key: &'static str| Widget { key, id, name: "Load".into(), draw: false, glyph: 'x', setting: None, card: Some(format!("sys:{key}")), device: None, copy: false };
+    let keys = |all: &[Widget]| all.iter().map(|w| w.key).collect::<Vec<_>>();
+    let manifests = || vec![w("t", "load"), w("t", "other")];
+    let mut all = manifests();
+    assert!(copies(&mut all, "t", &["load", "load#D", "load#E"]));
+    assert_eq!(keys(&all), ["load", "load#D", "load#E", "other"]);
+    assert_eq!(all[2].reading(), "sys:load#E");
+    // The manifests are read again every second: nothing changed.
+    let mut again = manifests();
+    with_copies(&mut again, &all);
+    assert!(again == all && !copies(&mut all, "t", &["load", "load#D", "load#E"]) && !copies(&mut all, "else", &["load#X"]));
+    assert!(copies(&mut all, "t", &["load", "load#E"]));
+    assert_eq!(keys(&all), ["load", "load#E", "other"]);
+    let mut none = Vec::new();
+    with_copies(&mut none, &all);
+    assert!(none.is_empty());
 }
 
 #[cfg(test)]
@@ -148,7 +201,7 @@ pub(super) fn of_manifests(mut ids: Vec<String>) -> Vec<Widget> {
     ids.sort_by_key(|id| (!addons::OFFICIAL.iter().any(|o| o.id == id), id.clone()));
     let of = |id: &String| {
         let name = interned(id);
-        addons::widget::look(id, |m| m.as_ref().map(|m| m.widgets.iter().filter(|w| w.key != addon_host::KEY).map(|w| Widget { key: interned(&w.key), id: name, name: w.name.clone(), draw: w.draw, glyph: w.glyph, setting: w.setting.clone(), card: w.card.clone(), device: w.device.clone() }).collect::<Vec<_>>()).unwrap_or_default())
+        addons::widget::look(id, |m| m.as_ref().map(|m| m.widgets.iter().filter(|w| w.key != addon_host::KEY).map(|w| Widget { key: interned(&w.key), id: name, name: w.name.clone(), draw: w.draw, glyph: w.glyph, setting: w.setting.clone(), card: w.card.clone(), device: w.device.clone(), copy: false }).collect::<Vec<_>>()).unwrap_or_default())
     };
     ids.iter().flat_map(of).collect()
 }
@@ -299,7 +352,12 @@ pub(super) fn take_in(id: &str, o: &JsonObject) -> bool {
             all[at].widgets = now;
         }
         if let Some(list) = readings {
-            let now: Vec<(Slot, String, Reading)> = list.iter().filter_map(|w| Some((slot(w, "widget")?, text(w, "name"), reading_in(w, &text)))).collect();
+            let place = |w: &JsonObject| {
+                let (own, item) = (slot(w, "widget")?, text(w, "item").chars().filter(char::is_ascii_alphanumeric).collect::<String>());
+                Some(if item.is_empty() { own } else { interned(&format!("{own}#{item}")) })
+            };
+            let now: Vec<(Slot, String, Reading)> = list.iter().filter_map(|w| Some((place(w)?, text(w, "name"), reading_in(w, &text)))).collect();
+            other |= copies(&mut lock(&WIDGETS), id, &now.iter().map(|r| r.0).collect::<Vec<_>>());
             let what = |all: &[(Slot, String, Reading)]| all.iter().map(|r| (r.0, r.1.clone())).collect::<Vec<_>>();
             other |= what(&all[at].readings) != what(&now);
             all[at].readings = now;

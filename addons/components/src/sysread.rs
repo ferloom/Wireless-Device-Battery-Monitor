@@ -49,8 +49,8 @@ pub struct Sample {
     pub gpu_temp: Option<i32>,
     /// How long, bytes down and up.
     pub net: Option<(Duration, (u64, u64))>,
-    /// How busy the busiest disk is, in percent.
-    pub disk: Option<i32>,
+    /// How busy each disk is, in percent, by the letters on it ("C:").
+    pub disks: Vec<(String, i32)>,
 }
 
 /// What is read, and what is remembered between two reads.
@@ -121,7 +121,7 @@ impl Reader {
             self.net_prev = None;
         }
         if want.disk {
-            out.disk = self.disk.as_ref().and_then(|c| busiest_disk(&c.read()));
+            out.disks = self.disk.as_ref().map(|c| disks(&c.read())).unwrap_or_default();
         } else {
             self.disk = None;
         }
@@ -161,10 +161,22 @@ fn utility(values: &[(String, f64)]) -> Option<i32> {
     values.first().filter(|v| v.1.is_finite()).map(|v| (v.1.round() as i32).clamp(0, 100))
 }
 
-/// From how idle each disk is, how busy the busiest one is, as Task Manager's "active time" (#1307).
-fn busiest_disk(idle: &[(String, f64)]) -> Option<i32> {
-    let least = idle.iter().filter(|(disk, v)| disk != "_Total" && v.is_finite()).map(|v| v.1).reduce(f64::min)?;
-    Some((100.0 - least).round().clamp(0.0, 100.0) as i32)
+/// From how idle each disk is ("1 D: E:"), how busy it is, as Task Manager's "active time" (#1307).
+/// By their letters: Windows may number them in another order after a start. One without a letter
+/// is left out, unless none has one.
+fn disks(idle: &[(String, f64)]) -> Vec<(String, i32)> {
+    let mut all: Vec<(String, i32)> = idle
+        .iter()
+        .filter(|(disk, v)| disk != "_Total" && v.is_finite())
+        .map(|(disk, v)| (disk.split_once(' ').map_or("", |d| d.1).trim().to_uppercase(), (100.0 - v).round().clamp(0.0, 100.0) as i32))
+        .collect();
+    if all.iter().any(|d| !d.0.is_empty()) {
+        all.retain(|d| !d.0.is_empty());
+    } else {
+        all = all.into_iter().max_by_key(|d| d.1).into_iter().collect();
+    }
+    all.sort();
+    all
 }
 
 fn filetime(t: &FILETIME) -> u64 {
@@ -507,11 +519,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_busiest_disk_is_the_one_shown() {
+    fn each_disk_goes_by_its_letters() {
         let idle = |v: &[(&str, f64)]| v.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>();
-        assert_eq!(busiest_disk(&idle(&[("0 C:", 98.0), ("1 D:", 12.4), ("_Total", 55.0)])), Some(88));
-        assert_eq!(busiest_disk(&idle(&[("0 C:", 100.7)])), Some(0));
-        assert_eq!(busiest_disk(&[]), None);
+        let busy = |v: &[(&str, i32)]| v.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>();
+        assert_eq!(disks(&idle(&[("0 D: E:", 12.4), ("1 C:", 98.0), ("2", 50.0), ("_Total", 55.0)])), busy(&[("C:", 2), ("D: E:", 88)]));
+        assert_eq!(disks(&idle(&[("0 c:", 100.7)])), busy(&[("C:", 0)]));
+        assert_eq!(disks(&idle(&[("0", 90.0), ("1", 20.0)])), busy(&[("", 80)]));
+        assert!(disks(&[]).is_empty());
     }
 
     #[test]

@@ -361,6 +361,10 @@ fn set_dword(settings_key: &str, name: &str, device_key: &str, v: u32) -> bool {
 }
 
 pub fn card_open(settings_key: &str, device_key: &str) -> CardOpen {
+    // One of several readings of an add-on's widget: as the widget is, until it has a choice of its own.
+    if device_key.starts_with(crate::device::READING_PREFIX) && device_key.contains('#') && dword(settings_key, "CardOpen", device_key).is_none() {
+        return card_open(settings_key, crate::addons::widget::base(device_key));
+    }
     dword(settings_key, "CardOpen", device_key)
         .and_then(CardOpen::from_value)
         .unwrap_or_else(|| CardOpen::from_legacy(dword(settings_key, "Hover", device_key), dword(settings_key, "CardOnClick", device_key)))

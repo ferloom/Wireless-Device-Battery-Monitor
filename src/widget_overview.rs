@@ -209,7 +209,7 @@ fn live(out: &Buffer, from: RECT, to: RECT, moving: bool) -> bool {
 fn row_of(keys: &str) -> &str {
     match keys.split('+').next().unwrap_or(keys) {
         k if k.starts_with("dev:") => "devices",
-        k => k,
+        k => crate::addons::widget::base(k),
     }
 }
 

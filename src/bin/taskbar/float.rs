@@ -460,7 +460,7 @@ pub(super) fn switched_off(a: &App, strip: HWND) -> bool {
     }
     let Some(key) = name_of(a, strip) else { return false };
     let here = monitor_of(a.bar_of(strip));
-    list.iter().filter_map(|e| e.split_once('@')).any(|(k, at)| k == key && (at == "*" || at == here))
+    list.iter().filter_map(|e| e.split_once('@')).any(|(k, at)| (k == key || k == batteryhub::addons::widget::base(key)) && (at == "*" || at == here))
 }
 
 /// What of `keys` is switched on for the monitor that the window at `at` is mostly on.
@@ -471,7 +471,7 @@ fn on_here(a: &App, keys: &[String], at: POINT, size: (i32, i32)) -> Vec<String>
     let bar = std::iter::once(a.taskbar).chain(a.mirrors.iter().map(|m| m.0)).find(|&b| monitor_of(b) == here).unwrap_or(a.taskbar);
     let shown = |key: &&String| match key.strip_prefix("dev:") {
         Some(device) => !a.look_for_bar(bar).hidden.contains(device),
-        None => !list.iter().filter_map(|e| e.split_once('@')).any(|(k, at)| k == *key && (at == "*" || at == here)),
+        None => !list.iter().filter_map(|e| e.split_once('@')).any(|(k, at)| (k == *key || k == batteryhub::addons::widget::base(key)) && (at == "*" || at == here)),
     };
     keys.iter().filter(shown).cloned().collect()
 }
@@ -3196,7 +3196,7 @@ mod tests {
 
     /// Two widgets an add-on draws.
     fn drawn_ones() -> (String, String) {
-        drawn::known(["music", "lyrics"].map(|key| drawn::Widget { key, id: "x", name: String::new(), draw: true, glyph: 'x', setting: None, card: None, device: None }).into());
+        drawn::known(["music", "lyrics"].map(|key| drawn::Widget { key, id: "x", name: String::new(), draw: true, glyph: 'x', setting: None, card: None, device: None, copy: false }).into());
         ("music".into(), "lyrics".into())
     }
 
