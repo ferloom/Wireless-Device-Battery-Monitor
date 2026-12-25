@@ -56,9 +56,11 @@ pub fn installed(id: &str) -> bool {
     program(id).is_file()
 }
 
-/// Changes when the add-on's file does: a running add-on is then started again.
+/// Changes when the add-on's file does, or when the user adds one that is not BatteryHub's again: a
+/// running add-on is then started again.
 pub fn stamp(id: &str) -> u64 {
-    let changed = std::fs::metadata(program(id)).and_then(|m| m.modified()).ok();
+    let file = if official(id).is_some() { program(id) } else { unofficial::pin_file(id) };
+    let changed = std::fs::metadata(file).and_then(|m| m.modified()).ok();
     changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
 }
 

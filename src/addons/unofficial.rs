@@ -224,7 +224,7 @@ fn digest_of(id: &str) -> Option<String> {
     digest(&text, &files)
 }
 
-fn pin_file(id: &str) -> PathBuf {
+pub(super) fn pin_file(id: &str) -> PathBuf {
     known().join(id).join("pin.txt")
 }
 

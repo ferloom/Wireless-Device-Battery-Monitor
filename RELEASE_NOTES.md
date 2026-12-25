@@ -24,6 +24,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **CPU load** now matches Task Manager, which counts the boost clock too (#1362).
 - **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
 - **Add-on settings** with several values open a list instead of jumping to the next value.
+- **An unofficial add-on added again from a changed file** kept running as the old one until BatteryHub was restarted.
 - **MCHOSE V9 Turbo+** no longer disappears or shows "asleep" while its dongle is silent, also after a restart (#1305).
 - **ROG Strix Scope RX TKL Wireless Deluxe** was never shown (#1275).
 - **AJAZZ AK966** and other keyboards on the same receiver stayed "charging" after the cable was unplugged, by [Stormeni](https://github.com/Stormeni) (#451).

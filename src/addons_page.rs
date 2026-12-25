@@ -988,8 +988,8 @@ impl Dash {
             self.hits.add(field, PASTE);
             y += h + px(10.0);
             // How they work, and how one becomes official.
-            b.text(&tr("Every unofficial add-on was not tested by the creators of BatteryHub and may contain malicious software. It talks to BatteryHub through a pipe: it is a program of its own. Only the official add-ons are loaded straight into BatteryHub's process, to use less of your PC. If you would like your add-on to become an official one, ask for it on Discord."), small, t.dim, rect(inner.left + px(6.0), y, inner.right - inner.left - px(12.0), px(48.0)), DT_LEFT | DT_WORDBREAK);
-            y += px(58.0);
+            b.text(&tr("Every unofficial add-on was not tested by the creators of BatteryHub and may contain malicious software. It talks to BatteryHub through a pipe: it is a program of its own. Only the official add-ons are loaded straight into BatteryHub's process, to use less of your PC. If you would like your add-on to become an official one, ask for it on Discord."), small, t.dim, rect(inner.left + px(6.0), y, inner.right - inner.left - px(12.0), px(74.0)), DT_LEFT | DT_WORDBREAK);
+            y += px(82.0);
             let entries = addons::unofficial::entries();
             if entries.is_empty() {
                 b.text(&tr("No unofficial add-ons yet. \"How to make one\" says how they are built."), small, t.dim, rect(inner.left + px(6.0), y, inner.right - inner.left, px(24.0)), DT_LEFT | line);

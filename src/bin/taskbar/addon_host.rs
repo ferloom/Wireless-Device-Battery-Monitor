@@ -397,6 +397,8 @@ fn spawn(a: &Addon) -> Result<Running, Fault> {
         return Ok(Running::Thread { stop, stamp: addons::stamp(&a.id), thread });
     }
     let folder = addons::dir().join(&a.id);
+    // Before it starts: a file that changes from now on is another one.
+    let stamp = addons::stamp(&a.id);
     let mut cmd = if official {
         let mut cmd = Command::new(std::env::current_exe().map_err(failed)?);
         cmd.args(["--addon", &a.id]);
@@ -457,7 +459,7 @@ fn spawn(a: &Addon) -> Result<Running, Fault> {
             }
         });
     }
-    Ok(Running::Process { child, job, isolated, stamp: if official { addons::stamp(&a.id) } else { 0 } })
+    Ok(Running::Process { child, job, isolated, stamp })
 }
 
 fn said(now: Said) {
@@ -651,7 +653,7 @@ pub(super) fn start() {
             running.retain(|id, r| {
                 let official = addons::OFFICIAL.iter().any(|o| o.id == id);
                 // Isolation switched: stopped here, started again the other way.
-                let wanted = want.iter().any(|a| &a.id == id) && (!official || (addons::isolated(id) == r.isolated() && addons::stamp(id) == r.stamp()));
+                let wanted = want.iter().any(|a| &a.id == id) && addons::stamp(id) == r.stamp() && (!official || addons::isolated(id) == r.isolated());
                 let end = r.ended();
                 let alive = end.is_none();
                 if let Some(how) = end.filter(|_| wanted) {

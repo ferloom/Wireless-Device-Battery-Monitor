@@ -261,7 +261,8 @@ while True:
 
 - The page of the add-on has its log. An error of your program is there with its trace.
 - What runs is the copy in `%LOCALAPPDATA%\BatteryHub\Addons\<id>`, not your own folder. After a change
-  pick **From a file...** again: the new files are copied, and the settings are kept.
+  pick **From a file...** again: the new files are copied, the add-on is started
+  again, and the settings are kept. Switch one that is an `.exe` off first: Windows locks a running file.
 - A line on `stdout` that is not JSON is written into the log and left out. For your own messages use
   `stderr`.
 - Whoever has no Python gets an add-on that does not start, or Windows offers to install Python. For
