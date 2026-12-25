@@ -4,7 +4,8 @@
 
 <p align="center">
 <b>Battery levels of your wireless mouse, headset, keyboard and controller, right on the Windows taskbar.</b><br>
-An ultra-lightweight Rust program: <b>about 1.5 MB of RAM</b> without add-ons.
+An ultra-lightweight Rust program: <b>about 1.5 MB of RAM</b> without add-ons.<br>
+<sub>A recode of <a href="https://github.com/krisgfx9/Wireless-Device-Battery-Monitor">krisgfx9's C++ BatteryHub</a>, not the original: <a href="#authors">who made what</a>.</sub>
 </p>
 
 <p align="center">
