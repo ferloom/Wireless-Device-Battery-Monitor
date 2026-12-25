@@ -23,6 +23,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **GPU load** was far too low on some NVIDIA cards, e.g. RTX 50, as the 3D work was missing (#1362, #1192).
 - **CPU load** now matches Task Manager, which counts the boost clock too (#1362).
 - **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
+- **A device whose widget has no room on the taskbar** no longer vanishes without a word: it shows as an icon beside the clock until there is room again, and BatteryHub says so once.
 - **Add-on settings** with several values open a list instead of jumping to the next value.
 - **A widget that goes away** pops out fully before the others take its place; they slid over it.
 - **A device that is deleted**, or whose add-on is switched off or uninstalled, no longer leaves a gap on the taskbar.

@@ -673,6 +673,8 @@ fn voice_data_dir() -> std::path::PathBuf {
 /// A notification-area icon to show: device key, text in the icon, colour, level, tooltip.
 /// Starts the key of a notification-area icon that stands for a widget of an add-on.
 const SENSOR_TRAY: &str = "widget:";
+/// The same for a device whose own widget found no room.
+const DEVICE_TRAY: &str = "widget:dev:";
 
 type TrayIcon = (String, String, COLORREF, i32, String);
 
@@ -5682,7 +5684,9 @@ impl App {
             return None;
         }
         let rooms = self.rooms.borrow();
-        let short: HashSet<isize> = bars.iter().filter(|b| rooms.get(b) == Some(&false)).copied().collect();
+        let out = self.sensor_tray.borrow();
+        let device_out = |b: isize| self.sensor_strips.iter().any(|m| m.0.0 as isize == b && out.contains(&(m.1.0 as isize)) && self.device_strips.contains_key(&(m.1.0 as isize)));
+        let short: HashSet<isize> = bars.iter().filter(|b| rooms.get(b) == Some(&false) || device_out(**b)).copied().collect();
         self.short_ticks.retain(|b, _| short.contains(b));
         short.iter().filter_map(|b| {
             let n = self.short_ticks.entry(*b).or_insert(0);
@@ -6252,6 +6256,9 @@ impl App {
             if !sensor {
                 self.rooms.borrow_mut().insert(bar.0 as isize, room);
             }
+            if room && self.device_strips.contains_key(&(strip.0 as isize)) {
+                self.sensor_tray.borrow_mut().remove(&(strip.0 as isize));
+            }
             // No room where it was put: it stands by the clock rather than vanishes.
             // The next place to try: by the clock, left, by the icons, and last the notification area.
             let fallen = self.fell_right.borrow().get(&(strip.0 as isize)).copied().unwrap_or(0);
@@ -6267,8 +6274,9 @@ impl App {
                 if sensor && fallen == 4 {
                     self.sensor_tray.borrow_mut().insert(strip.0 as isize);
                 } else if sensor && fallen == last {
-                    // A device's: its own place is tried again at the next tick.
+                    // A device's: its own place is tried again at the next tick, an icon until then.
                     self.fell_right.borrow_mut().remove(&(strip.0 as isize));
+                    self.sensor_tray.borrow_mut().insert(strip.0 as isize);
                 }
                 self.glides.borrow_mut().retain(|g| g.strip != strip);
                 // Pops out (place_mirror_at starts it), then hides.
@@ -6397,7 +6405,8 @@ impl App {
             wanted.push(("\u{0}none".into(), "-".into(), normal, -1, tr("BatteryHub: no devices found")));
         }
         let keep: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
-        let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k) && !k.starts_with(SENSOR_TRAY)).cloned().collect();
+        // A device's own icon for lack of room goes too: it is among these now.
+        let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k) && (!k.starts_with(SENSOR_TRAY) || k.starts_with(DEVICE_TRAY))).cloned().collect();
         for k in stale {
             self.remove_tray_icon(&k);
         }
@@ -6430,6 +6439,16 @@ impl App {
         }
     }
 
+    /// The devices whose own widget found no room on any taskbar.
+    fn roomless_devices(&self) -> Vec<String> {
+        let out = self.sensor_tray.borrow();
+        let mut keys: Vec<String> = out.iter().filter_map(|h| self.device_strips.get(h)).cloned().collect();
+        keys.sort();
+        keys.dedup();
+        keys.retain(|k| self.device_strips.iter().all(|(h, d)| d != k || out.contains(h)));
+        keys
+    }
+
     /// The widgets that found no room on any taskbar show as notification-area icons, with their
     /// reading in them.
     fn sync_sensor_tray(&mut self) {
@@ -6440,20 +6459,28 @@ impl App {
         let normal = if light { rgb(20, 20, 20) } else { rgb(255, 255, 255) };
         let size = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem()) };
         let readings = drawn::readings();
-        let mut wanted: Vec<(String, String, String)> = Vec::new();
+        let mut wanted: Vec<TrayIcon> = Vec::new();
         for h in self.sensor_tray.borrow().iter() {
             let Some(slot) = self.sensor_kinds.get(h) else { continue };
             let Some(d) = readings.iter().find(|d| drawn::slot_of(d) == *slot) else { continue };
             let text = if d.percent >= 0 { d.percent.to_string() } else { d.level_text.split_whitespace().next().unwrap_or("-").to_string() };
-            wanted.push((format!("{SENSOR_TRAY}{slot}"), text, d.name.clone()));
+            wanted.push((format!("{SENSOR_TRAY}{slot}"), text, normal, -1, d.name.clone()));
+        }
+        // With no room for the devices' widget either, every device has an icon already (sync_tray).
+        if !self.crowded && !self.fallback {
+            for d in self.roomless_devices().iter().filter_map(|k| self.devices.get(k)).map(|t| &t.status) {
+                let text = if d.percent >= 0 { d.percent.to_string() } else { "?".into() };
+                let color = ui::level_color(d, light, normal, settings::threshold(SETTINGS_KEY, &d.key));
+                wanted.push((format!("{DEVICE_TRAY}{}", d.key), text, color, d.percent, tip_of(d)));
+            }
         }
         let keep: HashSet<&String> = wanted.iter().map(|w| &w.0).collect();
         let stale: Vec<String> = self.tray.keys().filter(|k| k.starts_with(SENSOR_TRAY) && !keep.contains(k)).cloned().collect();
         for k in stale {
             self.remove_tray_icon(&k);
         }
-        for (key, text, tip) in wanted {
-            let Some(icon) = ui::number_icon(&text, normal, -1, size, light) else { continue };
+        for (key, text, color, level, tip) in wanted {
+            let Some(icon) = ui::number_icon(&text, color, level, size, light) else { continue };
             let uid = match self.tray.get(&key) {
                 Some((u, _)) => *u,
                 None => tray_uid(&key, self.tray.values().map(|v| v.0).collect()),
@@ -15070,6 +15097,21 @@ mod tests {
         app.overflow_notice_shown = true;
         app.short_ticks.insert(2, ROOM_SAID_TICKS - 1);
         assert_eq!(app.overflow_notice_due(&[1, 2]), None);
+    }
+
+    #[test]
+    fn a_device_without_room_for_its_widget_gets_an_icon_and_is_said() {
+        let mut app = App::default();
+        let h = |n: isize| HWND(n as *mut c_void);
+        // The headset on both monitors, the mouse on the first.
+        app.sensor_strips = vec![(h(1), h(11)), (h(2), h(12)), (h(1), h(13))];
+        app.device_strips = HashMap::from([(11, "headset".to_string()), (12, "headset".to_string()), (13, "mouse".to_string())]);
+        app.sensor_tray.borrow_mut().insert(11);
+        assert!(app.roomless_devices().is_empty(), "the other monitor still shows it");
+        app.sensor_tray.borrow_mut().insert(12);
+        assert_eq!(app.roomless_devices(), ["headset"]);
+        app.short_ticks.insert(1, ROOM_SAID_TICKS - 1);
+        assert_eq!(app.overflow_notice_due(&[1, 2]), Some(1));
     }
 
     #[test]
