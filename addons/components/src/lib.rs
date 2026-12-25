@@ -146,7 +146,7 @@ fn hot(celsius: i32) -> bool {
 
 /// The readings as BatteryHub takes them (docs/ADDONS.md, "Readings"). `joined`: a load and its
 /// temperature are one widget, the load's (#1367).
-fn readings(s: &Sample, joined: bool) -> String {
+fn readings(s: &Sample, joined: bool, share: bool) -> String {
     let mut all = Vec::new();
     let heat = |widget: &str, label: &str, c: i32| {
         format!(r#"{{"widget":"{widget}","text":"{}","label":"{label}","fill":{},"hot":{},"beside":{}}}"#, degrees(c.into()), c.clamp(0, 100), hot(c), true)
@@ -167,7 +167,8 @@ fn readings(s: &Sample, joined: bool) -> String {
         // Room for the widest speed, so the widget never moves with it.
         all.push(format!(r#"{{"widget":"{NET}","text":"↑ {}\n↓ {}","room":["888M/s","88.8M/s","88,8M/s"]}}"#, speed(up), speed(down)));
     }
-    format!(r#"{{"readings":[{}]}}"#, all.join(","))
+    let hint = if share && !joined { r#","shareAdjacent":"cpu:cpu-temp,gpu:gpu-temp""# } else { "" };
+    format!(r#"{{"readings":[{}]{hint}}}"#, all.join(","))
 }
 
 /// The rows of its widgets' menu: what is there to do now.
@@ -226,7 +227,7 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
     let mut due = Instant::now();
     let (mut said, mut offered) = (String::new(), String::new());
     // How the readings are said, when they were said last, and whether the next one waits for nothing.
-    let look = || (shared::flag("Joined", false), shared::number("UpdateEvery", 2), shared::number("TemperatureUnit", 0), shared::number("HotTemperature", HOT));
+    let look = || (shared::flag("Joined", false), shared::number("UpdateEvery", 2), shared::number("TemperatureUnit", 0), shared::number("HotTemperature", HOT), shared::flag("MergeUsageTemp", false));
     let (mut looks, mut told, mut fresh) = (look(), Instant::now(), true);
     loop {
         let now = wanted();
@@ -261,7 +262,7 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
         if look() != looks {
             (looks, fresh) = (look(), true);
         }
-        let (line, open) = seen().as_ref().map_or_else(Default::default, |s| (readings(&s.now, looks.0), s.looked.is_some_and(|t| t.elapsed() < EVERY * 3)));
+        let (line, open) = seen().as_ref().map_or_else(Default::default, |s| (readings(&s.now, looks.0, looks.4), s.looked.is_some_and(|t| t.elapsed() < EVERY * 3)));
         // A card that is open shows more than the reading: it is drawn again with every one.
         // Said less often when the user wants it calmer (#1095); half a reading of slack.
         let calm = !fresh && !open && told.elapsed() + EVERY / 2 < Duration::from_secs(looks.1.into());
@@ -455,6 +456,7 @@ pub unsafe extern "C" fn bh_addon_manifest(buf: *mut u8, cap: usize) -> usize {
  "name":"Components","description":"CPU, GPU, RAM, temperatures and network speed on the taskbar","icon":"E950",
  "offers":{"settings":true,"shortcuts":false,"scroll":false,"show":true,"position":true,"lock":true,"hover":true,"click":false,"network":false},
  "settings":[
+  {"kind":"toggle","key":"MergeUsageTemp","glyph":"E71B","name":"Share adjacent usage and temperature icons","hint":"Place usage and temperature for the same CPU or GPU side by side to keep only the left icon. Drag to reorder or separate them.","default":0},
   {"kind":"toggle","key":"CardTopApps","glyph":"E9D5","name":"Hover card shows the programs using the most","default":0},
   {"kind":"cycle","key":"TemperatureUnit","glyph":"E9CA","name":"Temperature unit","values":[0,1],"names":["°C","°F"],"default":0},
   {"kind":"cycle","key":"HotTemperature","glyph":"E7BA","name":"Turn red from","values":[0,60,65,70,75,80,85,90],"names":["Never"],"suffix":" °C","default":80},
@@ -479,19 +481,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sharing_preserves_each_sensor_and_its_own_value() {
+        let s = Sample { cpu: Some(12), cpu_temp: Some(85), gpu: Some((76, 0, 0)), gpu_temp: Some(50), ..Default::default() };
+        for sample in [s, Sample { cpu: Some(0), gpu_temp: Some(43), ..Default::default() }] {
+            assert_eq!(readings(&sample, true, true), readings(&sample, true, false));
+            let both = readings(&sample, false, true);
+            assert!(both.ends_with(r#","shareAdjacent":"cpu:cpu-temp,gpu:gpu-temp"}"#));
+            assert_eq!(both.replace(r#","shareAdjacent":"cpu:cpu-temp,gpu:gpu-temp""#, ""), readings(&sample, false, false));
+        }
+    }
+
+    #[test]
     fn a_reading_is_said_in_batteryhubs_protocol() {
         let s = Sample { cpu: Some(12), cpu_temp: Some(85), net: Some((Duration::from_secs(2), (4096, 0))), ..Default::default() };
         assert_eq!(
-            readings(&s, false),
+            readings(&s, false, false),
             concat!(
                 r#"{"readings":[{"widget":"cpu","percent":12},{"widget":"cpu-temp","text":"85 °C","label":"CPU","fill":85,"hot":true,"beside":true},"#,
                 r#"{"widget":"net","text":"↑ 0B/s\n↓ 2.0K/s","room":["888M/s","88.8M/s","88,8M/s"]}]}"#
             )
         );
-        assert_eq!(readings(&Sample::default(), true), r#"{"readings":[]}"#);
+        assert_eq!(readings(&Sample::default(), true, false), r#"{"readings":[]}"#);
         let s = Sample { gpu: Some((2, 1, 4)), gpu_temp: Some(42), cpu: Some(6), disk: Some(37), ..Default::default() };
         assert_eq!(
-            readings(&s, true),
+            readings(&s, true, false),
             concat!(
                 r#"{"readings":[{"widget":"cpu","percent":6},{"widget":"gpu","text":"2% 42 °C","fill":2,"hot":false,"beside":true},"#,
                 r#"{"widget":"disk","percent":37}]}"#

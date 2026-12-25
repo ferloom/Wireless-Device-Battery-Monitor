@@ -1356,6 +1356,26 @@ fn picture(a: &mut App, keys: &[String], out: f32, slide: &HashMap<String, (f32,
         };
         row.extend(part.map(|(px, w, h)| (key.clone(), px, w, h)));
     }
+    // Copies on a floating plate may have a different neighbour than on the taskbar.
+    // Draw only the affected slots again and keep the plate's two independent hit boxes.
+    let roles = if drawn::share_adjacent() {
+        adjacent::plate(&row.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), drawn::partners)
+    } else { vec![adjacent::Role::Single; row.len()] };
+    for ((key, px, w, h), role) in row.iter_mut().zip(roles) {
+
+        let Some(strip) = strip_of(a, key) else { continue };
+        let Some(view) = a.view(strip).filter(|v| v.pair != role && !v.gone) else { continue };
+        let items = view.items.clone();
+        let look = a.look_for_bar(a.taskbar);
+        let mut local = View { pair: role, ..Default::default() };
+        a.with_look(&look, |app| {
+            let pieces = app.pieces(&items, s, false, role);
+            app.render_row(Some(&mut local), &pieces, &items, *h, s, 0.0, false, app.row_padding(strip));
+        });
+        if local.size.cx > 1 && local.px.len() == (local.size.cx * local.size.cy) as usize {
+            (*px, *w, *h) = (local.px, local.size.cx, local.size.cy);
+        }
+    }
     let cards: Vec<&String> = on.into_iter().filter(|k| drawn::draws(k) && drawn::shown(k)).collect();
     // One grip for a window, on the widget that is on top; it goes over as they change places.
     let with_back = cards.iter().find(|k| drawn::backed(k)).map(|k| k.as_str());

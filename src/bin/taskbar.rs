@@ -24,6 +24,8 @@ mod float;
 mod addon_host;
 #[path = "taskbar/drawn.rs"]
 mod drawn;
+#[path = "taskbar/adjacent.rs"]
+mod adjacent;
 #[path = "taskbar/text_row.rs"]
 mod text_row;
 #[path = "taskbar/one_version.rs"]
@@ -1120,6 +1122,7 @@ struct DevLook {
 /// main one's pixels came out at the wrong scale on a monitor with other scaling).
 #[derive(Default)]
 struct View {
+    pair: adjacent::Role,
     items: Vec<Item>,
     ring_width: Option<i32>,
     /// The last render (premultiplied), and the same on the hover plate.
@@ -3028,6 +3031,7 @@ impl App {
 
     /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
     fn paint_sensors(&mut self) {
+        let pairs = self.adjacent_icons();
         let mut grown = false;
         let mut leaving: Vec<HWND> = Vec::new();
         for (bar, strip) in self.sensor_strips.clone() {
@@ -3035,6 +3039,12 @@ impl App {
             let want = if float::switched_off(self, strip) { Vec::new() } else { self.sensor_list_of(strip) }.into_iter().map(|d| (d.key.clone(), Some(d))).collect::<Vec<_>>();
             let key = strip.0 as isize;
             let mut v = self.views.remove(&key).unwrap_or_default();
+            let pair = pairs.get(&key).copied().unwrap_or_default();
+            if v.pair != pair {
+                v.pair = pair;
+                v.ring_width = None;
+                self.full_w.remove(&key);
+            }
             let went = want.is_empty() && !v.gone && v.size.cx > 0;
             v.gone = want.is_empty();
             let before = v.size;
@@ -3510,7 +3520,11 @@ impl App {
         out
     }
 
-    fn pieces(&mut self, items: &[Item], s: f32, vertical: bool) -> Vec<Piece> {
+    fn pieces(&mut self, items: &[Item], s: f32, vertical: bool, pair: adjacent::Role) -> Vec<Piece> {
+        self.pieces_with(items, s, vertical, pair, drawn::reading)
+    }
+
+    fn pieces_with(&mut self, items: &[Item], s: f32, vertical: bool, pair: adjacent::Role, read: impl Fn(&str) -> Option<drawn::Reading>) -> Vec<Piece> {
         let px = |v: f32| (v * s).round() as i32;
         let light = self.light;
         // Same colours, fonts and spacing as the original C++ widget.
@@ -3597,7 +3611,24 @@ impl App {
                 }
                 continue;
             }
-            if let Some(r) = drawn::reading(&d.key).filter(|r| r.percent.is_none()) {
+            if let Some(mut r) = read(&d.key).filter(|r| r.percent.is_none() || pair != adjacent::Role::Single) {
+                if pair != adjacent::Role::Single {
+                    // Keep both numbers visible even in icon-only ring mode. The left
+                    // temperature uses the chip icon, not a second thermometer label.
+                    if let Some(p) = r.percent {
+                        r.text = format!("{p}%");
+                        r.fill = Some(p);
+                    }
+                    r.label.clear();
+                    r.beside = true;
+                    if pair == adjacent::Role::Right {
+                        let m = self.level_mask(&d.key, &r.text, r.fill.unwrap_or(0), text, light);
+                        let mut value = Piece::new(Some(i), sensor_mask(m, &r.text, text, light), tint(r.hot), alpha, 0);
+                        value.whole = true;
+                        pieces.push(value);
+                        continue;
+                    }
+                }
                 if r.text.contains('\n') {
                     // One picture of its own, so the compact style leaves it as it is; there the
                     // block is as tall as the other items' icon and level lines together. A vertical
@@ -3870,7 +3901,7 @@ impl App {
         if !(own_ring && !own_ring_percent && !own_show_bar) && !t.vertical && self.squeezed.borrow().contains_key(&key) {
             // How wide it would be as chosen (it goes back to that as soon as that fits).
             if !known {
-                let pieces = self.pieces(&items, t.s, false);
+                let pieces = self.pieces(&items, t.s, false, v.pair);
                 let full = self.render_row(None, &pieces, &items, t.extent, t.s, t.shift_y, false, self.row_padding(strip));
                 self.full_w.insert(key, full);
             }
@@ -3878,7 +3909,7 @@ impl App {
             self.ring_percent = false;
             self.show_bar = false;
         }
-        let pieces = self.pieces(&items, t.s, t.vertical);
+        let pieces = self.pieces(&items, t.s, t.vertical, v.pair);
         if t.vertical {
             let w = t.extent.clamp((32.0 * t.s).round() as i32, (160.0 * t.s).round() as i32);
             self.render_column(v, &pieces, &items, w, t.s, drag_here);
@@ -3901,11 +3932,12 @@ impl App {
         if view.ring_width.is_some() {
             return view.ring_width;
         }
+        let pair = view.pair;
         let items = std::mem::take(&mut view.items);
         let t = self.bar_target(bar);
         let rings = Look { ring: true, ring_percent: false, show_bar: false, ..look };
         let width = self.with_look(&rings, |a| {
-            let pieces = a.pieces(&items, t.s, false);
+            let pieces = a.pieces(&items, t.s, false, pair);
             a.render_row(None, &pieces, &items, t.extent, t.s, t.shift_y, false, a.row_padding(strip))
         });
         let view = self.view_mut(strip)?;
@@ -4056,6 +4088,17 @@ impl App {
         }
         let keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
         let moves = self.motion(v, &keys, &ranges, w, s, drag_here);
+        // Reallocate the two inner margins to the outside without moving the
+        // windows, changing their hit areas or feeding a new width into snapping.
+        if items.len() == 1 && fmax == 1.0 {
+            let inset = (pad as i32 - px(if self.background { 4.0 } else { 2.0 })).max(0);
+            let shift = match v.pair {
+                adjacent::Role::Left => inset,
+                adjacent::Role::Right => -inset,
+                adjacent::Role::Single => 0,
+            };
+            for x in &mut xs { *x += shift; }
+        }
         // The dragged device last, over the others.
         let held = |p: &Piece| p.dev.is_some_and(|i| moves[i].2 < 255);
         for pass in [false, true] {
@@ -4976,10 +5019,11 @@ impl App {
                 self.sensor_lays.borrow_mut().clear();
             }
         }
-        // Once for all of them, on every taskbar: nothing is drawn differently, only placed.
         self.last_place = Default::default();
         self.place();
         self.sync_mirrors();
+        // Placement changes which slot owns the icon even when the values stay still.
+        if drawn::share_adjacent() { self.paint_sensors(); }
         batteryhub::dashboard::preferences::changed();
     }
 
@@ -15467,7 +15511,7 @@ mod tests {
     /// The strip's pieces for one device at 100 % scale.
     fn pieces_of(app: &mut App, d: DeviceStatus) -> Vec<Piece> {
         let item = Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
-        app.pieces(&[item], 1.0, false)
+        app.pieces(&[item], 1.0, false, adjacent::Role::Single)
     }
 
     #[test]
