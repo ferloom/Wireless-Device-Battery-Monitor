@@ -24,6 +24,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **CPU load** now matches Task Manager, which counts the boost clock too (#1362).
 - **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
 - **Add-on settings** with several values open a list instead of jumping to the next value.
+- **A widget that goes away** pops out fully before the others take its place; they slid over it.
 - **An unofficial add-on added again from a changed file** kept running as the old one until BatteryHub was restarted.
 - **MCHOSE V9 Turbo+** no longer disappears or shows "asleep" while its dongle is silent, also after a restart (#1305).
 - **ROG Strix Scope RX TKL Wireless Deluxe** was never shown (#1275).
@@ -48,7 +49,9 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **MCHOSE A7 Pro:** DPI levels on the card and in *Mouse*, from the measurements of [lilinng-163](https://github.com/lilinng-163) (#1267).
 - **Disk** in the *Components* add-on: how busy a disk is, off until you switch it on. It shows the disk Windows is on, and any other you pick under *Disks to show*, each as a widget of its own called e.g. *Disk (Lexar SSD NM620 1TB)* (#1307).
 - **Numbers for equal icons:** when two add-on widgets have the same icon, each gets a small number in it (#1307).
-- **Add-ons can support devices:** an add-on that reads a battery only says its level, and BatteryHub shows the device like its own, with a card, history and warnings. The [guide](docs/ADDONS.md) has a whole example.
+- **Add-ons can support devices:** an add-on that reads a battery only says its level, and BatteryHub shows the device like its own, with a card, history and warnings. A mouse can bring its DPI levels, polling rate, lift-off and sleep time too, and they are changed in *Configure* as for any other. Such a device has *(add-on)* behind its name, and goes with its history when the add-on is uninstalled. The [guide](docs/ADDONS.md) leads from the first diagnosis to a finished add-on.
+- **The updater knows the coming names of the setups,** `BatteryHub-Taskbar-Setup-v...-x64.exe` and `-arm64.exe`. This release still has the old ones, as BatteryHub 2.9 and older could take the wrong file otherwise.
+- **Older versions of the official add-ons** are a page of their own that shows which one is installed, instead of a plain menu.
 - **Load and temperature in one widget:** `6% 44 °C` behind one icon, for the CPU and the GPU (*Components* settings, #1367).
 - **New values every** 2, 5, 10 or 30 seconds for a calmer taskbar (*Components* settings, #1095).
 

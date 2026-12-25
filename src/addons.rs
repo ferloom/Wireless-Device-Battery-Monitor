@@ -56,6 +56,11 @@ pub fn installed(id: &str) -> bool {
     program(id).is_file()
 }
 
+/// The checksum of the installed file of the official add-on `id`.
+pub fn checksum(id: &str) -> Option<String> {
+    crate::update::sha256_hex(&std::fs::read(program(id)).ok()?).ok()
+}
+
 /// Changes when the add-on's file does, or when the user adds one that is not BatteryHub's again: a
 /// running add-on is then started again.
 pub fn stamp(id: &str) -> u64 {

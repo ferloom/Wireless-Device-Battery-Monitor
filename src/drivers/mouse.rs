@@ -3,10 +3,28 @@
 //! tab shows exactly the settings that mouse offers on its current connection.
 //!
 //! Writes go back to the driver of the family that read the settings (Logitech HID++ for now).
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::device::{DeviceStatus, DpiState, MouseCaps};
+use crate::drivers::logitech_mouse::StageChange;
 use crate::drivers::razer::{self, DpiDashboardChange, DpiLimits, DpiOptions, MouseProfile};
+
+/// The keys of the devices that add-ons read: `by-addon:<add-on>:<its key>`.
+pub const ADDON_PREFIX: &str = "by-addon:";
+/// `MouseCaps::family` of an add-on's mouse.
+pub const ADDON_FAMILY: &str = "add-on";
+
+/// How the add-on that reads a mouse is asked to change it (the taskbar program talks to them).
+pub struct ByAddon {
+    pub dpi: fn(&str, StageChange) -> Option<DpiState>,
+    /// The setting by its name in the add-on's `mouse`; None: only read.
+    pub setting: fn(&str, &str, Option<u16>) -> Option<u16>,
+}
+pub static BY_ADDON: OnceLock<ByAddon> = OnceLock::new();
+
+fn by_addon(key: &str) -> Option<&'static ByAddon> {
+    BY_ADDON.get().filter(|_| key.starts_with(ADDON_PREFIX))
+}
 
 const RAZER: u16 = 0x1532;
 // Native razer.rs models (Viper V2 Pro + Viper V4 Pro) stay on their dedicated razer.rs path.
@@ -33,6 +51,9 @@ pub fn apply_host_control(caps: &mut MouseCaps, app: bool) {
 
 /// Reads (None) or sets who controls the mouse's settings; CONTROL_MOUSE / CONTROL_APP afterwards.
 pub fn host_control(key: &str, hw: (u16, u16), requested: Option<u16>) -> Option<u16> {
+    if let Some(addon) = by_addon(key) {
+        return (addon.setting)(key, "control", requested);
+    }
     match hw.0 {
         0x046D => crate::drivers::logitech::mouse_host_control(key, requested),
         _ => None,
@@ -79,7 +100,7 @@ fn profile_from_caps(caps: &MouseCaps) -> MouseProfile {
 
 /// Whether the dashboard may ask for this DPI change; replaces `DpiDashboardChange::allowed`.
 pub fn dpi_change_allowed(status: &DeviceStatus, change: DpiDashboardChange, dpi: &DpiState) -> bool {
-    let Some(hw) = status.hw else { return false };
+    let Some(hw) = status.settings_hw() else { return false };
     let Some(caps) = non_razer_caps(status) else { return change.allowed(hw, dpi) };
     let accepts = |value: u16| caps.dpi_writable && limits(caps).is_some_and(|l| l.accepts(value));
     let stored = caps.dpi_writable && caps.dpi_stages_max > 1;
@@ -95,7 +116,6 @@ pub fn dpi_change_allowed(status: &DeviceStatus, change: DpiDashboardChange, dpi
 /// A DPI change for a non-Razer mouse, run on a worker thread of the tray. The new DPI as the
 /// mouse reports it, or None when the mouse refused or did not confirm.
 pub fn change_dpi(key: &str, hw: (u16, u16), expected_count: usize, change: DpiDashboardChange) -> Option<DpiState> {
-    use crate::drivers::logitech_mouse::StageChange;
     // Levels are numbered from 1 in the tab (tokens), slots from 0 in the mouse.
     let slot = |token: u8| token.checked_sub(1).map(usize::from);
     let change = match change {
@@ -105,6 +125,7 @@ pub fn change_dpi(key: &str, hw: (u16, u16), expected_count: usize, change: DpiD
         DpiDashboardChange::Mode(_) => return None,
     };
     let state = match hw.0 {
+        _ if by_addon(key).is_some() => (by_addon(key)?.dpi)(key, change)?,
         0x046D => crate::drivers::logitech::change_mouse_dpi(key, change).or_else(|| crate::drivers::openmouse::change_dpi(key, hw, change))?,
         _ => crate::drivers::openmouse::change_dpi(key, hw, change)?,
     };
@@ -119,9 +140,12 @@ pub fn change_dpi(key: &str, hw: (u16, u16), expected_count: usize, change: DpiD
 /// Switches the active DPI stage on a non-Viper-V2-Pro mouse by its 1-based stage token.
 pub fn select_dpi_stage(key: &str, hw: (u16, u16), token: u8) -> Option<DpiState> {
     let slot = usize::from(token.checked_sub(1)?);
+    if let Some(addon) = by_addon(key) {
+        return (addon.dpi)(key, StageChange::Select(slot));
+    }
     match hw.0 {
         // Logitech: the level becomes the profile's default, the one the mouse runs on.
-        0x046D => crate::drivers::logitech::change_mouse_dpi(key, crate::drivers::logitech_mouse::StageChange::Select(slot))
+        0x046D => crate::drivers::logitech::change_mouse_dpi(key, StageChange::Select(slot))
             .or_else(|| crate::drivers::openmouse::select_dpi_stage(key, hw, slot)),
         _ => crate::drivers::openmouse::select_dpi_stage(key, hw, slot),
     }
@@ -130,6 +154,9 @@ pub fn select_dpi_stage(key: &str, hw: (u16, u16), token: u8) -> Option<DpiState
 /// Reads (requested None) or writes the polling rate of a non-Viper-V2-Pro mouse; the rate the
 /// mouse reports afterwards.
 pub fn polling_rate(key: &str, hw: (u16, u16), requested: Option<u16>) -> Option<u16> {
+    if let Some(addon) = by_addon(key) {
+        return (addon.setting)(key, "polling", requested);
+    }
     match hw.0 {
         0x046D => crate::drivers::logitech::mouse_polling_rate(key, requested).or_else(|| crate::drivers::openmouse::polling_rate(key, hw, requested)),
         _ => crate::drivers::openmouse::polling_rate(key, hw, requested),
@@ -138,16 +165,25 @@ pub fn polling_rate(key: &str, hw: (u16, u16), requested: Option<u16>) -> Option
 
 /// Reads (requested None) or writes the sensor lift-off level (1 = Low, 2 = Medium, 3 = High).
 pub fn lift_off(key: &str, hw: (u16, u16), requested: Option<u16>) -> Option<u16> {
+    if let Some(addon) = by_addon(key) {
+        return (addon.setting)(key, "lift_off", requested);
+    }
     crate::drivers::openmouse::lift_off(key, hw, requested)
 }
 
 /// Reads (requested None) or writes the auto-sleep timeout in seconds.
 pub fn auto_sleep(key: &str, hw: (u16, u16), requested: Option<u16>) -> Option<u16> {
+    if let Some(addon) = by_addon(key) {
+        return (addon.setting)(key, "sleep", requested);
+    }
     crate::drivers::openmouse::auto_sleep(key, hw, requested)
 }
 
 /// Reads (requested None) or writes the low-battery warning threshold in percent.
 pub fn low_battery_threshold(key: &str, hw: (u16, u16), requested: Option<u16>) -> Option<u16> {
+    if let Some(addon) = by_addon(key) {
+        return (addon.setting)(key, "low_battery", requested);
+    }
     crate::drivers::openmouse::low_battery_threshold(key, hw, requested)
 }
 

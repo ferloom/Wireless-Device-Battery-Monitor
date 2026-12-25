@@ -332,7 +332,7 @@ mod tests {
     fn the_guide_s_examples_are_whole_manifests() {
         let guide = include_str!("../../docs/ADDONS.md");
         let whole: Vec<&str> = guide.split("```json").skip(1).filter_map(|t| t.split("```").next()).filter(|t| t.contains("\"run\"")).collect();
-        assert_eq!(whole.len(), 4);
+        assert_eq!(whole.len(), 5);
         for example in whole {
             assert_eq!(of_a_program("example", example).err(), None, "{example}");
         }

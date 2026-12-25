@@ -3071,6 +3071,7 @@ impl App {
     /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
     fn paint_sensors(&mut self) {
         let mut grown = false;
+        let mut popped = false;
         let mut leaving: Vec<HWND> = Vec::new();
         // A widget switched off in "My taskbar" has nothing to show, so it pops out and stays out.
         let lists: Vec<(HWND, HWND, Vec<DeviceStatus>)> = self.sensor_strips.iter().map(|&(bar, strip)| (bar, strip, if float::switched_off(self, strip) { Vec::new() } else { self.sensor_list_of(strip) })).collect();
@@ -3104,6 +3105,7 @@ impl App {
                     unsafe {
                         let _ = ShowWindow(strip, SW_HIDE);
                     }
+                    popped = true;
                 }
             } else {
                 let mut target = self.bar_target(bar);
@@ -3145,8 +3147,10 @@ impl App {
         for strip in leaving {
             self.start_pop(strip, true);
         }
-        // One that changed its width: those beside it make room at once, not at the next tick.
-        if grown && self.drag.is_none() {
+        if popped && self.drag.is_none() {
+            self.close_up();
+        } else if grown && self.drag.is_none() {
+            // One that changed its width: those beside it make room at once, not at the next tick.
             self.place();
             for i in 0..self.mirrors.len() {
                 self.place_mirror_at(i);
@@ -5913,6 +5917,9 @@ impl App {
         if was && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return true; // its menu is open: never pop it out now
         }
+        if self.waits_for_pop(strip) {
+            return false;
+        }
         // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away).
         if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && slid_away(bar) {
             return false;
@@ -6043,6 +6050,7 @@ impl App {
                     if strip == self.strip || self.parked.iter().chain(self.sensor_strips.iter()).any(|m| m.1 == strip) || self.mirrors.iter().any(|m| m.1 == strip) {
                         let _ = ShowWindow(strip, SW_HIDE);
                         self.push(strip); // full content again for its next appearance
+                        left |= self.view(strip).is_some_and(|v| v.gone);
                     } else if is_our_strip(strip) {
                         self.views.remove(&(strip.0 as isize));
                         let _ = DestroyWindow(strip);
@@ -6053,19 +6061,36 @@ impl App {
         }
         // Those beside it close up now, not at the next tick.
         if left && self.drag.is_none() {
-            self.ghosts.borrow_mut().clear();
-            self.last_place = Default::default();
-            self.place();
-            for i in 0..self.mirrors.len() {
-                self.place_mirror_at(i);
-            }
-            self.place_sensors();
+            self.close_up();
         }
         if self.mirror_in.is_empty() {
             unsafe {
                 let _ = KillTimer(Some(self.main), TIMER_MIRROR_IN);
             }
         }
+    }
+
+    /// A widget has popped out: the others take its room.
+    fn close_up(&mut self) {
+        self.ghosts.borrow_mut().clear();
+        self.last_place = Default::default();
+        self.place();
+        for i in 0..self.mirrors.len() {
+            self.place_mirror_at(i);
+        }
+        self.place_sensors();
+    }
+
+    /// `strip` shows while another widget is still popping out for good: it stays where it is until
+    /// that one is gone (`close_up`), or it would slide over it.
+    fn waits_for_pop(&self, strip: HWND) -> bool {
+        let shows = |h: HWND| unsafe { IsWindowVisible(h).as_bool() };
+        let known = |h: HWND| h == self.strip || self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).any(|m| m.1 == h);
+        shows(strip)
+            && (self.mirror_in.iter().any(|&(h, _, leaving)| leaving && h != strip && !known(h) && shows(h))
+                || self.sensor_strips.iter().any(|&(_, h)| {
+                    h != strip && self.view(h).is_some_and(|v| v.gone && (!v.presence.is_empty() || self.leaving(h))) && !float::is_out(self, h) && shows(h)
+                }))
     }
 
     /// Places a copy just left of the secondary taskbar's clock (Windows 10 / ExplorerPatcher
@@ -6507,6 +6532,9 @@ impl App {
         }
         float::sync(self);
         self.sync_sensor_tray();
+        if self.waits_for_pop(self.strip) {
+            return;
+        }
         if float::is_out(self, self.strip) {
             unsafe {
                 if IsWindowVisible(self.strip).as_bool() {
@@ -7371,7 +7399,7 @@ impl App {
     fn start_dpi_change(&self, key: &str, token: u8, value: Option<u16>) -> bool {
         let Some(status) = self.devices.get(key).map(|d| &d.status) else { return false };
         let other_mouse = batteryhub::drivers::mouse::handled_here(status);
-        let Some(hw) = status.hw else { return false };
+        let Some(hw) = status.settings_hw() else { return false };
         if !other_mouse && hw.0 != 0x1532 {
             return false;
         }
@@ -7415,7 +7443,7 @@ impl App {
     fn start_dpi_write(&self, key: &str, count: usize, requester: HWND, ticket: u32, change: batteryhub::drivers::razer::DpiDashboardChange) -> bool {
         use batteryhub::drivers::razer::{BUSY, DpiDashboardChange, DpiModeResult, change_dashboard_dpi, change_dashboard_dpi_mode};
         let Some(status) = self.devices.get(key).map(|d| &d.status) else { return false };
-        let Some(hw) = status.hw else { return false };
+        let Some(hw) = status.settings_hw() else { return false };
         if !status.live_mouse_dpi().is_some_and(|dpi| dpi.stages.len() == count && batteryhub::drivers::mouse::dpi_change_allowed(status, change, dpi)) {
             return false;
         }
@@ -7454,7 +7482,7 @@ impl App {
         let MouseSettingRequest { setting, ticket, hw, requested, key } = request;
         let Some(status) = self.devices.get(key).map(|d| &d.status) else { return false };
         let options = setting.options(mouse_profile(status, false));
-        if !status.connected || status.asleep || status.hw != Some(hw) || options.is_empty()
+        if !status.connected || status.asleep || status.settings_hw() != Some(hw) || options.is_empty()
             || requested.is_some_and(|value| !options.contains(&value)) || !batteryhub::dashboard::shows_device(requester, key)
         {
             return false;
@@ -7519,7 +7547,7 @@ impl App {
         let content = self.card_anim.content.clone()?;
         let (slot, value) = self.card_dpi_slot(&content)?;
         let d = self.devices.get(&content.key)?;
-        let (vid, pid) = d.status.hw?;
+        let (vid, pid) = d.status.settings_hw()?;
         let hit = content.dpi_hits.iter().find(|h| h.stage == slot)?;
         let (mut pt, mut rc) = (POINT::default(), RECT::default());
         unsafe {
@@ -7544,7 +7572,7 @@ impl App {
     /// A DPI write finished: the device shows the stages the mouse reports now.
     fn on_dpi_done(&mut self, key: String, hw: (u16, u16), dpi: Option<DpiState>) -> bool {
         let Some(dpi) = dpi else { return false };
-        let Some(t) = self.devices.get_mut(&key).filter(|t| t.status.hw == Some(hw)) else { return false };
+        let Some(t) = self.devices.get_mut(&key).filter(|t| t.status.settings_hw() == Some(hw)) else { return false };
         t.status.dpi = Some(dpi);
         if self.polling {
             self.dpi_confirmed_during_poll.insert(key.clone());
@@ -8918,14 +8946,19 @@ impl App {
         }
     }
 
-    /// "Delete device" in the dashboard: forgets a disconnected device altogether (measurements,
-    /// settings and its entry). A device that is connected right now is left alone.
+    /// "Delete device" in the dashboard. A device that is connected right now is left alone.
     fn delete_device(&mut self, key: &str) -> bool {
         let connections = settings::connection_keys(&self.merged, key);
         // One kept on the taskbar while it is away counts as connected and asleep.
         if connections.iter().any(|k| self.devices.get(k).is_some_and(|t| t.status.connected && !t.status.asleep)) {
             return false;
         }
+        self.forget_device(key)
+    }
+
+    /// Forgets a device altogether: measurements, settings and its entry.
+    fn forget_device(&mut self, key: &str) -> bool {
+        let connections = settings::connection_keys(&self.merged, key);
         if self.reset_history(key).is_err() {
             return false;
         }
@@ -13915,6 +13948,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with_app(App::on_addon_devices);
                 LRESULT(0)
             }
+            addon_devices::WM_REMOVED => {
+                with_app(App::on_addon_removed);
+                LRESULT(0)
+            }
             drawn::WM_READ => {
                 with_app(App::on_readings);
                 LRESULT(0)
@@ -14071,7 +14108,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     return LRESULT(0);
                 };
                 let outcome = with_app(|a| {
-                    if missing_saved_stages && a.devices.get(&key).is_some_and(|d| d.status.hw == Some(hw)) {
+                    if missing_saved_stages && a.devices.get(&key).is_some_and(|d| d.status.settings_hw() == Some(hw)) {
                         return batteryhub::dashboard::DPI_WRITE_NEEDS_STAGE;
                     }
                     let confirmed = a.on_dpi_done(key, hw, dpi);
@@ -14096,7 +14133,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     let mut pid = 0;
                     GetWindowThreadProcessId(requester, Some(&mut pid));
                     if pid == requester_pid && batteryhub::dashboard::shows_device(requester, &key) {
-                        let still_live = with_app(|a| a.devices.get(&key).is_some_and(|d| d.status.hw == Some(hw) && d.status.connected && !d.status.asleep))
+                        let still_live = with_app(|a| a.devices.get(&key).is_some_and(|d| d.status.settings_hw() == Some(hw) && d.status.connected && !d.status.asleep))
                             .unwrap_or(false);
                         let value = if still_live { reading } else { MouseSettingReading::Failed };
                         // Who controls the mouse decides what it lets the tab change: keep the

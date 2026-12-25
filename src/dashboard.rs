@@ -540,6 +540,15 @@ pub fn encode_status(s: &DeviceStatus, reported: &str) -> String {
     .join(&SEP.to_string())
 }
 
+/// The Discord logo in a 24 x 24 box.
+const DISCORD_ICON: [&[(f32, f32)]; 3] = [
+    &[(8.6, 3.4), (6.0, 4.0), (3.7, 5.0), (1.9, 8.6), (0.8, 13.0), (0.7, 17.6), (3.3, 19.4), (6.1, 20.6), (7.5, 18.3)],
+    &[(8.6, 3.4), (9.4, 4.9), (12.0, 4.7), (14.6, 4.9), (15.4, 3.4), (18.0, 4.0), (20.3, 5.0), (22.1, 8.6), (23.2, 13.0), (23.3, 17.6), (20.7, 19.4), (17.9, 20.6), (16.5, 18.3)],
+    &[(5.6, 17.4), (8.6, 18.6), (12.0, 19.0), (15.4, 18.6), (18.4, 17.4)],
+];
+/// Its eyes: centre and radius.
+const DISCORD_EYES: [(f32, f32, f32); 2] = [(8.3, 12.4, 1.9), (15.7, 12.4, 1.9)];
+
 /// Dashboard messages can append live DPI, mouse settings and the noise control's abilities to the
 /// existing status fields.
 pub fn encode_live_status(s: &DeviceStatus, reported: &str) -> String {
@@ -1941,7 +1950,7 @@ impl Dash {
             (MouseSetting::LowBatteryThreshold, &mut self.low_battery_threshold),
         ] {
             let options = setting.options(profile);
-            let device = self.status.hw.filter(|_| live && !options.is_empty()).map(|hw| (self.status.key.as_str(), hw));
+            let device = self.status.settings_hw().filter(|_| live && !options.is_empty()).map(|hw| (self.status.key.as_str(), hw));
             // Other mice: a first read the mouse did not answer (asleep) is asked again with the next
             // status, instead of leaving the buttons off until the tab is reopened.
             let retry = crate::drivers::mouse::handled_here(&self.status) && view.failed && !view.available;
@@ -3178,6 +3187,11 @@ impl Dash {
             (n_("History since"), self.stats.first_reading.map(|t| fmt_when(t, now)).unwrap_or_else(|| "-".into())),
             (n_("Device key"), d.key.clone()),
         ];
+        // Its name may be the user's by now: here it still says that an add-on reads it.
+        if let Some((addon, _)) = d.key.strip_prefix(crate::drivers::mouse::ADDON_PREFIX).and_then(|k| k.split_once(':')) {
+            let name = crate::addons::about(addon).map_or_else(|| addon.to_owned(), |a| a.1);
+            rows.insert(2, (n_("Read by"), format!("{name} ({})", tr("add-on"))));
+        }
         if !d.detail.is_empty() {
             rows.insert(2, (n_("Details"), shown_detail(&d.detail)));
         }

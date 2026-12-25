@@ -279,6 +279,11 @@ impl DeviceStatus {
         self.dpi.as_ref().filter(|dpi| self.has_live_state() && dpi.value().is_some())
     }
 
+    /// The product a request about its mouse settings names. An add-on's mouse has none: 0, 0.
+    pub fn settings_hw(&self) -> Option<(u16, u16)> {
+        self.hw.or(self.mouse.is_some().then_some((0, 0)))
+    }
+
     pub(crate) fn stamp_measurement(&mut self) {
         if self.has_live_state() && (0..=100).contains(&self.percent) {
             self.measured_at.get_or_insert_with(crate::history::now_secs);

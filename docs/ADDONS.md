@@ -257,6 +257,173 @@ while True:
     time.sleep(60)
 ```
 
+## An add-on for a device, step by step
+
+From an unknown mouse to one that has its battery, its DPI levels and its polling rate in BatteryHub.
+The short version for a battery alone is the laptop example above.
+
+### 1. Find out what the device is
+
+1. Connect the device and look whether BatteryHub knows it already. If it does, *Copy diagnostics* under its
+   chart tells its `VID/PID`, how it is connected and what is read.
+2. If it does not, look the numbers up: **Device Manager** → the device or its receiver → *Properties* →
+   *Details* → *Hardware Ids*. `HID\VID_046D&PID_C54D&MI_02` means vendor `046D`, product `C54D`, interface 2.
+   Write them down for each way it connects: the receiver, the cable and Bluetooth are often three products.
+3. A receiver has several HID collections. The one that answers questions nearly always has a **vendor usage
+   page** (`FF00` and up); the others are the mouse and the keyboard, and Windows keeps those for itself.
+
+### 2. Find out how it is asked
+
+In this order, and stop at the first that works:
+
+1. **The maker's documentation** (Logitech's HID++, for example).
+2. **An open project** for the same product: libratbag, Solaar, OpenRazer, HeadsetControl. Mind its licence:
+   what a command is, is a fact; its code is not yours to copy.
+3. **A capture of the maker's own program** while it shows the battery (Wireshark with USBPcap). Take three
+   captures at levels that you know, and look for the byte that follows them.
+
+Never try commands out. One that is guessed can change a setting or the firmware. Write a small program that
+asks once and prints the answer, compare it with what the maker's program shows, and only then go on.
+
+### 3. What BatteryHub needs
+
+These make a device. With them it has its card, history, charts, warnings and time left:
+
+| field | |
+|---|---|
+| `key` | always the same for one device: its history and its name go by it |
+| `name` | what it is called. BatteryHub writes *(add-on)* behind it; the user can rename it |
+| `kind` | `"Mouse"`, `"Headset"`, `"Keyboard"`, ... |
+| `percent` | 0 to 100. **The time left is worked out from this alone**, so say the level the device gives, not a smoothed or guessed one |
+
+### 4. Choose what else it has
+
+Take the lines that your device can do, leave the others out. BatteryHub shows exactly what you say.
+
+| option | what to say | what the user gets |
+|---|---|---|
+| Charging | `"charging": true` | the bolt, the charge statistics, the warning when it is full |
+| Asleep | `"asleep": true`, with the last level | dimmed instead of gone |
+| Receiver there, device off | `"connected": false` | shown as disconnected |
+| How it is connected | `"via": "2.4 GHz receiver"` | the line on the card and its icon |
+| DPI | `"mouse": {"dpi": {...}}` | the levels on the hover card and in *Configure* |
+| Polling rate | `"mouse": {"polling": {...}}` | a list in *Configure* |
+| Sensor lift-off | `"mouse": {"lift_off": {...}}` | Low, Medium, High |
+| Auto sleep | `"mouse": {"sleep": {...}}` | a list, in seconds |
+| Low battery warning of the mouse | `"mouse": {"low_battery": {...}}` | a list, in percent |
+| Who is in charge | `"mouse": {"control": "mouse"}` | a switch between the mouse's own profile and the program |
+
+`mouse` counts only with `"kind": "Mouse"`. Whole:
+
+```json
+{"devices": [{"key": "m1", "name": "Example Mouse", "kind": "Mouse", "percent": 76, "charging": false,
+  "mouse": {"dpi": {"levels": [800, 1600, 3200], "active": 1, "range": [100, 26000, 50], "most": 5},
+            "polling": {"choices": [125, 500, 1000], "now": 1000},
+            "lift_off": {"choices": [1, 2], "now": 1},
+            "sleep": {"choices": [60, 300, 600], "now": 300}}}]}
+```
+
+- `dpi`: `levels` are the levels it has (up to 5), `active` the one it is on, counted from 0. `range` is the
+  lowest and the highest value and the step between two. `most`: how many levels it can store; with it the
+  user can add and remove some. Leave it out when the mouse has one value only.
+- The others have `choices`, whole numbers above 0, and `now`. For `lift_off` 1 is low, 2 medium and 3 high.
+- `"fixed": true` in `dpi` shows the levels without letting them be changed. A setting that cannot be changed
+  now is best left out.
+- `control`: `"app"` or `"mouse"`. With `"mouse"` nothing else can be changed. Only for a mouse that has such a
+  switch.
+
+### 5. Do what the user asks for
+
+A change comes as a line on **stdin**: `device <key> <what> <value>`.
+
+| line | meaning |
+|---|---|
+| `device m1 dpi 1 800,1600,3200` | these are the levels now, and level 1 (the second) is on. One line for every change: another value, one more, one less, another level |
+| `device m1 polling 500` | the same for `lift_off`, `sleep` and `low_battery` |
+| `device m1 control app` | or `mouse` |
+
+Change it, **read it back from the device**, and say the `devices` line with what it has now. BatteryHub waits
+up to 5 seconds for that line. Only when it holds what was asked for is the change shown as done; otherwise the
+old value stays and your add-on's log says what was not confirmed. So never repeat the wish as if it were done.
+A DPI value that the mouse does not have exactly: set the nearest one, and say that one.
+Values are only ever from your own `range` and `choices`, but check them all the same before they go to a device.
+
+### 6. The whole thing, to try without any device
+
+This one plays a mouse. Put in your own `read` and `change`, and the rest can stay. `addon.json`:
+
+```json
+{
+  "name": "Example mouse",
+  "description": "A mouse that is only played",
+  "icon": "E962",
+  "kind": "text",
+  "run": ["python", "mouse.py"],
+  "files": ["mouse.py"],
+  "offers": {"settings": false, "shortcuts": false, "scroll": false, "show": false, "position": false,
+             "lock": false, "hover": false, "click": false, "network": false}
+}
+```
+
+`mouse.py`:
+
+```python
+import json, os, queue, sys, threading
+
+# What a real mouse would keep in itself.
+mouse = {"levels": [800, 1600, 3200], "active": 1, "polling": 1000}
+RATES = [125, 500, 1000]
+
+def read():
+    """Asks the device. Returns the devices that are there now."""
+    return [{"key": "m1", "name": "Example Mouse", "kind": "Mouse", "percent": 76, "via": "2.4 GHz receiver",
+             "mouse": {"dpi": {"levels": mouse["levels"], "active": mouse["active"],
+                               "range": [100, 26000, 50], "most": 5},
+                       "polling": {"choices": RATES, "now": mouse["polling"]}}}]
+
+def change(what, value):
+    """Writes to the device. What it has afterwards is read, not assumed."""
+    if what == "dpi":
+        active, levels = int(value[0]), [int(v) for v in value[1].split(",")]
+        if 0 <= active < len(levels) <= 5 and all(100 <= v <= 26000 for v in levels):
+            mouse.update(levels=levels, active=active)
+    elif what == "polling" and int(value[0]) in RATES:
+        mouse["polling"] = int(value[0])
+
+asked = queue.Queue()
+
+def listen():
+    for line in sys.stdin:
+        words = line.split()
+        if words[:2] == ["device", "m1"] and len(words) > 3:
+            asked.put(words[2:])
+    os._exit(0)                                 # BatteryHub is gone
+
+threading.Thread(target=listen, daemon=True).start()
+said = None
+while True:
+    now = read()
+    if now != said:                             # only what changed
+        print(json.dumps({"devices": now}), flush=True)
+        said = now
+    try:
+        what, *value = asked.get(timeout=60)    # a change is done at once, a look comes every minute
+        change(what, value)
+    except queue.Empty:
+        pass
+```
+
+### 7. Before you share it
+
+- Two programs can ask the same device at once. Take only answers that belong to your question.
+- Many wireless devices miss the first question while they doze: ask twice before you call it gone.
+- Do not keep a device awake: once a minute is enough.
+- Try it on the receiver and on the cable, asleep, switched off, and with the receiver pulled out.
+- A write that is cut short must not leave the device broken: read back, and restore what was there.
+
+When the user uninstalls the add-on, BatteryHub forgets its devices: their entries, names, settings and battery
+history. Switched off, or added again from a newer file, they keep all of it.
+
 ## Trying it out
 
 - The page of the add-on has its log. An error of your program is there with its trace.
@@ -392,8 +559,12 @@ a history, warnings when it is low or full, and settings of its own. It needs no
 - `charging`: on power. `asleep`: there, but silent; say the last level with it. `connected`: `false` when
   the receiver is there and the device is off. `via`: how it is connected, for the card.
 
+- `mouse`: what can be set on a mouse (DPI, polling rate, ...), see **An add-on for a device, step by step**.
+
+BatteryHub writes *(add-on)* behind the name, in the user's language.
+
 A line has all your devices, up to 16, and counts until the next one: a device that is not in it is gone.
-All of them go when the add-on ends. Read every minute or so, and say a line when something changed.
+All of them show as disconnected when the add-on ends, and are deleted when it is uninstalled. Read every minute or so, and say a line when something changed.
 
 Send a device only what is known to read its battery (from its maker, from an open project, or from a
 capture of its own program). A command that is guessed can change a setting of the device or its firmware.

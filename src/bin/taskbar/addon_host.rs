@@ -167,6 +167,8 @@ pub(super) fn tell_language() {
     for id in addons::ids().iter().filter(|id| addons::isolated(id) || !addons::OFFICIAL.iter().any(|o| o.id == **id)) {
         send_to(id, &format!("lang {code}"));
     }
+    // "(add-on)" behind the names of the devices they read.
+    drawn::post(addon_devices::WM_DEVICES);
 }
 
 /// The kind of device an add-on says it is, by its English name.
@@ -618,6 +620,7 @@ fn untouched(id: &str) -> bool {
 
 /// The thread that keeps the running programs in step with the switches.
 pub(super) fn start() {
+    addon_devices::start();
     look_at_attach();
     shortcuts();
     {
@@ -676,6 +679,7 @@ pub(super) fn start() {
                 }
                 wanted && alive
             });
+            addon_devices::look_for_removed();
             // Half a minute without trouble: what was wrong is over.
             for id in running.keys().filter(|id| since.get(*id).is_some_and(|t| (30..35).contains(&t.elapsed().as_secs()))) {
                 addons::journal::set_fault(id, None);
