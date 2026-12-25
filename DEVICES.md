@@ -5,7 +5,7 @@ The website shows these lists with a search: **<https://ferloom.lol/batteryhub/d
 ## Supported devices
 
 **WEIKAV NUT108 (`342D:E554`)** — battery level and charging through the 2.4 GHz receiver with [nut108-signalrgb](https://github.com/lie-jiu/nut108-signalrgb) firmware 69.1.0 or later. Stock firmware and wired battery readings are unsupported.
-**SCYROX V12M Ultra (`395A:000A`)** — battery level and charging through the 2.4 GHz receiver (the `395A:0009` variant is not supported yet).
+**SCYROX V12M Ultra (`395A:000A`)** — battery level and charging through the 2.4 GHz receiver, the frame as captured by its owner ([#1045](../../issues/1045)) (the `395A:0009` variant is not supported yet).
 **ASUS ROG Strix Scope RX TKL Wireless Deluxe (`0B05:1A07`)** — battery level and charging through its own 2.4 GHz dongle, while the keyboard is awake.
 
 | Family | Notes |
@@ -71,6 +71,7 @@ The website shows these lists with a search: **<https://ferloom.lol/batteryhub/d
 | MCHOSE (newer mice) | K7 V2 Ultra+, A7 V3 Ultra+ and the other mice on MCHOSE's newer receivers `3837:1014` / `1018` / `1016` / `102C` / `102D`, K7 V2 Ultra+ cable `3837:4028` (M HUB's device-info read, as documented by [MchoseBatteryTray](https://github.com/HifumiDaisuki01/MchoseBatteryTray), MIT, and the original C++ BatteryHub; left alone while the PC is idle for 30 s, so the mouse can sleep, [#954](../../issues/954)) |
 | MCHOSE G3 V2 | G3 V2 (Pro) on its receiver `3837:4245` or USB cable `3837:418C` (battery read from [MCHOSE-Monitor](https://github.com/Jstdi001/MCHOSE-Monitor), MIT, verified on a G3 V2, as used by the original C++ BatteryHub) |
 | AJAZZ AJ139 V2 MC; Smailwolf RS6; VGN Dragonfly 3 Pro | AJAZZ on its 2.4 GHz receiver `A8A5:2255` or USB cable `A8A4:2255` — both at once are one mouse: the receiver's level is kept, the cable only adds charging and a silent receiver holds the last level instead of jumping to the cable's 100 % (protocol from [ajazz-aj139-macos](https://github.com/werquess/ajazz-aj139-macos), MIT); Smailwolf RS6 on `A8A5:2255`, using the 64/64 F0 `30` battery query (verified on RS6 hardware); VGN Dragonfly 3 Pro on its receiver `391D:1A03` (the same read, tested on the mouse by [PromiseTzZ](https://github.com/PromiseTzZ), [#272](../../issues/272)) |
+| JBL Tour Pro 3 on the JBL Smart Tx | Its 2.4 GHz dongle `0ECB:214B`: level only, with the read-only Airoha question the AKG N9 Hybrid gets (its owner reports that the original C++ BatteryHub reads it); not tried on hardware here |
 | JBL Quantum 800 | Battery percentage over its 2.4 GHz dongle `0ECB:203E` using read-only HID feature reports |
 | Jabra | Headsets behind a Jabra Link 390 dongle `0B0E:2E50` / `2E51` / `2E56` / `2E57` (GN Protocol as documented by [HeadsetControl](https://github.com/Sapd/HeadsetControl), GPL-3.0, and the original C++ BatteryHub) |
 | Rongyuan receivers | Mice and keyboards on the Rongyuan 2.4 GHz receivers of Attack Shark's web driver (88 ids, e.g. Attack Shark R3 `3151:402D`, EWEADN GS01 `3151:5031`, AJAZZ, Akko Air 01) (protocol from [BatteryTray](https://github.com/qu1ncky/BatteryTray), MIT) |
@@ -248,6 +249,10 @@ The website shows these lists with a search: **<https://ferloom.lol/batteryhub/d
 | ATK Zero and 8K Nano | `373B:1154` / `373B:124F` / `373B:1155`, `373B:1178` (as read by the original C++ BatteryHub 1.1.1; not tried on hardware here) |
 | MADLIONS MAD G | Battery level and charging over its 2.4 GHz 1K receivers (`373B:100F` / `1010`) or USB cable (`373B:100D`). Uses the Holtek `0x82` (`GetConfigData`) query on `FF10:0001` |
 | VGN mice (VHUB "da", "king", "yongjiaxin", "ldms" receivers) and Neon75 Turbo | `3554:F50B` / `3554:FB4A` / `3554:FB4B` / `3554:FB52` / `3554:FB54` / `3554:FB56` / `3554:FB58`, `391D:102D` / `391D:1039` / `391D:1A05` / `391D:1A1A` / `391D:1A2F` / `391D:1A30` / `391D:1A31` / `391D:1A32`, `372E:10AD`, `9981:7002`, `391D:1A01` / `391D:1A03` / `391D:1A09` / `391D:1A0A` / `391D:1A14` / `391D:1A16` / `391D:1A18` / `391D:1A29` / `391D:1A2A`, `391D:2A07` (as read by the original C++ BatteryHub 1.1.1; not tried on hardware here) |
+| Rapoo VT3 Max Master V2 | Receiver `24AE:146D`, cable `24AE:466D`, listen-only: the same `07` status report, as captured by its owner ([#1372](../../issues/1372)); not tried on hardware here |
+| Rapoo VT family, V2 and others | VT3S Max Master V2 `146E`, VT0 Max Master `144A`, VT1S Max V2 `1B0A`, VT1S V2 `146A`, VT2 Air MAX V2 `1B12`, VT2 Max Master V2 `1475`, VT2 Max V2 `1B09`, VT2 V2 `1468`, VT2K Max `14A4`, VT2S Air MAX V2 `1B13`, VT2S Max Master V2 `1476`, VT2S Max V2 `1B04`, VT2S V2 `145D`, VT3S Air MAX `14A2`, VT3S Air MAX V2 `1B0D`, VT3S Max V2 `1B07`, VT3S Pro V2 `14A6`, VT4 Air MAX V2 `1B14`, VT4 Max Master V2 `1477`, VT4 Max V2 `1B03`, VT4 V2 `145B`, VT6 `1451`, VT6 Max `1452` (receivers on `24AE`) and their cables, listen-only, from the model lists of [BatteryTray](https://github.com/qu1ncky/BatteryTray) and [HaloBattery](https://github.com/HeyOkay/HaloBattery) (MIT); not tried on hardware |
+| ASUS TX75 Analog, ROG Strix Morph 96 on its cable | `0B05:1D6A`, the Azoth's read, tried by its owner on the dongle ([#1369](../../issues/1369)); `0B05:1CE8`, the same read, not confirmed ([#1284](../../issues/1284)) |
+| AJAZZ AJ179 / AJ159 and others on NearLink | `7768:642D`, `7768:6D25`, `7768:6D26`, `7768:6438`: the read of the AJ179's `7768:642E`; not tried on hardware |
 | Rapoo VT family, other receivers | `24AE:1410` / `24AE:1411` / `24AE:1414` / `24AE:1415` / `24AE:1418` / `24AE:1420` / `24AE:1421` / `24AE:1422` / `24AE:1423` / `24AE:1444` / `24AE:1B06` and their cables; `24AE:1215` / `24AE:1233` / `24AE:1244` / `24AE:1235` (keyboard + mouse combo, frame captured by its owner, [#1048](../../issues/1048)), listen-only (as read by the original C++ BatteryHub 1.1.1; not tried on hardware here) |
 | LAMZU, other 37B0 mice | Tachi, Inca, Maya, Paro, Thorn, Atlantis on vendor id `37B0` (as read by the original C++ BatteryHub 1.1.1; not tried on hardware here) |
 | JBL Quantum 350 / 360 / 610 / 810 | `0ECB:206B` / `0ECB:2115` / `0ECB:205C` / `0ECB:2069` (as read by the original C++ BatteryHub 1.1.1; not tried on hardware here) |
@@ -491,3 +496,7 @@ Devices that were requested but cannot be supported for now, and why. Most of th
 | Redragon EBONY ULTRA M998-ULT mouse | `3554:FA09` | A mouse on the keyboards' "BY" receiver; no documented battery read for it, commands are not guessed | — |
 | A4Tech Bloody R90 Plus | `09DA:7E14` | No documented battery read for this id; commands are not guessed | — |
 | Horror PRO headset | `0D8C:0147` | No documented battery read for this id; commands are not guessed | — |
+| GravaStar Mercury Edge PRO | `372E:10CD` | No documented battery read for this id; commands are not guessed | — |
+| ONIKUMA GT887 | `3654:4155` | The id is shared by several headsets; no documented battery read | — |
+| Rampage Retsu | `3634:4155` | The id is shared by several headsets, and the maker has no program that shows the level | — |
+| Baseus AeQur GH02 | `10D6:4802` | No documented battery read; its dongle must not be written to, as the original C++ BatteryHub warns | — |

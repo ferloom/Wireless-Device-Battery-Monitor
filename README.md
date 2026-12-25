@@ -424,6 +424,8 @@ BatteryHub is not made by one person alone. Thank you to everyone who helped!
 - **[@gjhwssg](https://github.com/gjhwssg)**: the DPI format of the ATK X1 Ultimate 2.0, measured on hardware (#1323).
 - **[@lilinng-163](https://github.com/lilinng-163)**: the DPI levels of the MCHOSE A7 Pro, measured on hardware (#1267).
 - **[@LinineTy](https://github.com/LinineTy)**: mice on the HS6209 receiver (#1364).
+- **[@2233329-cyber](https://github.com/2233329-cyber)**: ASUS TX75 Analog (#1369).
+- **[@iDea-u](https://github.com/iDea-u)**: SCYROX V12M Ultra (#1045).
 - **[@Stormeni](https://github.com/Stormeni)**: AJAZZ AK966 charging after the cable is unplugged (#451).
 - **[@Zhaoyi-ya](https://github.com/Zhaoyi-ya)**: OPPO / OnePlus / realme earbuds (#1280).
 - **[@josete734](https://github.com/josete734)**: Lenovo Legion Go controllers (#1274).
