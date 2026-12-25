@@ -514,7 +514,7 @@ const SEP: char = '\u{1F}';
 pub fn encode_status(s: &DeviceStatus, reported: &str) -> String {
     let clean = |t: &str| t.replace([SEP, '\n'], " ");
     let kind = s.kind as u8;
-    let hw = s.hw.map(|(v, p)| format!("{v:04X}:{p:04X}")).unwrap_or_default();
+    let hw = s.hw_text().unwrap_or_default();
     let buds = s.buds.map(|b| format!("{},{},{},{}", b.left, b.left_charging as u8, b.right, b.right_charging as u8)).unwrap_or_default();
     [
         clean(&s.key),
@@ -606,6 +606,7 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         _ => DeviceKind::Other,
     };
     let hw = f[13].split_once(':').and_then(|(v, p)| Some((u16::from_str_radix(v, 16).ok()?, u16::from_str_radix(p, 16).ok()?)));
+    let said = f[0].starts_with(crate::drivers::mouse::ADDON_PREFIX);
     let buds = f.get(14).and_then(|b| {
         let v: Vec<i32> = b.split(',').filter_map(|x| x.parse().ok()).collect();
         (v.len() == 4).then(|| crate::device::Buds { left: v[0], left_charging: v[1] == 1, right: v[2], right_charging: v[3] == 1, case: None })
@@ -632,7 +633,8 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         asleep: f[10] == "1",
         connected: f[11] == "1",
         millivolts: f[12].parse().unwrap_or(0),
-        hw,
+        hw: hw.filter(|_| !said),
+        said_hw: hw.filter(|_| said),
         dpi: f.get(live_start).and_then(|raw| decode_dpi(raw)),
         mouse: f.get(live_start + 1).and_then(|raw| crate::drivers::mouse::decode_caps(raw)),
         sony: f.get(live_start + 2).is_some_and(|field| *field == "sony" || field.starts_with("V1,") || field.starts_with("V2,")),
@@ -3032,7 +3034,7 @@ impl Dash {
     fn diagnostic_rows(&self, profile: MouseProfile) -> Vec<DiagnosticRow> {
         // Use the product model, never the friendly alias, device key, serial or raw details.
         let model = profile.model.or_else(|| diagnostic_label(&self.reported)).map(str::to_owned).unwrap_or_else(|| tr("Unknown device"));
-        let hw = self.status.hw.map(|(vid, pid)| format!("{vid:04X}:{pid:04X}")).unwrap_or_else(|| tr("Unknown"));
+        let hw = self.status.hw_text().unwrap_or_else(|| tr("Unknown"));
         let connection = profile.connection.or_else(|| diagnostic_label(&self.status.via)).map(tr).unwrap_or_else(|| tr("Unknown"));
         let dpi = self.pending_dpi_write_for_device().map(|pending| &pending.before).or_else(|| self.status.live_mouse_dpi());
         let dpi = dpi.and_then(|dpi| {
@@ -3114,7 +3116,7 @@ impl Dash {
         let driver = d.key.split_once(':').map(|k| k.0.to_owned()).filter(|k| !k.is_empty());
         let mut rows = vec![
             DiagnosticRow::info(tr("Model"), diagnostic_label(&self.reported).map(str::to_owned).unwrap_or_else(|| tr("Unknown device"))),
-            DiagnosticRow::info("VID/PID".into(), known(d.hw.map(|(vid, pid)| format!("{vid:04X}:{pid:04X}")))),
+            DiagnosticRow::info("VID/PID".into(), known(d.hw_text())),
             DiagnosticRow::info(tr("Connection"), known(diagnostic_label(&d.via).map(tr))),
             DiagnosticRow::info(tr("Build version"), crate::install::build_text()),
             DiagnosticRow::info("Source".into(), known(driver)),
@@ -3182,7 +3184,7 @@ impl Dash {
         let mut rows: Vec<(&str, String)> = vec![
             (n_("Type"), d.kind.label()),
             (n_("Connection"), if d.via.is_empty() { "-".into() } else { tr(&d.via) }),
-            (n_("Hardware ID"), d.hw.map(|(v, p)| format!("{v:04X}:{p:04X}")).unwrap_or_else(|| "-".into())),
+            (n_("Hardware ID"), d.hw_text().unwrap_or_else(|| "-".into())),
             (n_("Readings stored"), trf("{count} (30 days)", &[("count", &self.stats.readings.to_string())])),
             (n_("History since"), self.stats.first_reading.map(|t| fmt_when(t, now)).unwrap_or_else(|| "-".into())),
             (n_("Device key"), d.key.clone()),

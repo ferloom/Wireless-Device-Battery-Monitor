@@ -306,6 +306,7 @@ Take the lines that your device can do, leave the others out. BatteryHub shows e
 | Asleep | `"asleep": true`, with the last level | dimmed instead of gone |
 | Receiver there, device off | `"connected": false` | shown as disconnected |
 | How it is connected | `"via": "2.4 GHz receiver"` | the line on the card and its icon |
+| VID/PID | `"vid_pid": "046D:C543"`, of what it is read through now | shown in *Device information* and *Diagnostics*, instead of *Unknown* |
 | DPI | `"mouse": {"dpi": {...}}` | the levels on the hover card and in *Configure* |
 | Polling rate | `"mouse": {"polling": {...}}` | a list in *Configure* |
 | Sensor lift-off | `"mouse": {"lift_off": {...}}` | Low, Medium, High |
@@ -559,6 +560,8 @@ a history, warnings when it is low or full, and settings of its own. It needs no
 - `charging`: on power. `asleep`: there, but silent; say the last level with it. `connected`: `false` when
   the receiver is there and the device is off. `via`: how it is connected, for the card.
 
+- `vid_pid`: the numbers of the device or of its receiver, as in `"046D:C543"`. Only shown, in *Device
+  information* and *Diagnostics*.
 - `mouse`: what can be set on a mouse (DPI, polling rate, ...), see **An add-on for a device, step by step**.
 
 BatteryHub writes *(add-on)* behind the name, in the user's language.

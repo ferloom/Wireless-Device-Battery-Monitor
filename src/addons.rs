@@ -701,7 +701,7 @@ mod tests {
                 }
             }
         }
-        let mut theirs: Vec<String> = ["lyrics", "spotify", "lrclib", "pawnio", "sysmon", "cputemp", "fahrenheit", "speedtest"].map(String::from).into();
+        let mut theirs: Vec<String> = ["lyrics", "spotify", "lrclib", "pawnio", "sysmon", "cputemp", "fahrenheit", "speedtest", "temperature", "album", "gpu"].map(String::from).into();
         for o in &OFFICIAL {
             theirs.extend([format!("\"{}\"", o.id), format!("addon:{}", o.id), format!("batteryhub-{}-addon", o.file.to_lowercase())]);
             theirs.extend(o.was.iter().map(|w| format!("\"{}\"", w.to_lowercase())));
@@ -726,6 +726,9 @@ mod tests {
                 found.extend(theirs.iter().filter(|t| low.contains(t.as_str())).map(|t| format!("{}:{}: {t}", f.display(), n + 1)));
             }
         }
+        // Nor are their texts among BatteryHub's: beside the catalogue's, each add-on brings its own.
+        let texts = include_str!("../lang/en.txt").lines().filter(|l| !OFFICIAL.iter().any(|o| l.starts_with(o.description)));
+        found.extend(texts.flat_map(|l| theirs.iter().filter(|t| !t.starts_with('"') && l.to_lowercase().contains(t.as_str())).map(move |t| format!("lang/en.txt: {t}: {l}"))));
         assert!(found.is_empty(), "belongs in an add-on:\n{}", found.join("\n"));
     }
 

@@ -10535,7 +10535,7 @@ enum SelectedMonitor {
 
 /// The chosen monitor, or None when it is not connected. A saved id that
 /// matches none exactly still matches the only connected monitor of the same model (a laptop
-/// panel's id changes when a MUX switch moves it to the other GPU).
+/// panel's id changes when a MUX switch moves it to the other graphics card).
 fn find_monitor(primary: &str, others: &[String], choice: &str) -> Option<SelectedMonitor> {
     let monitors = std::iter::once((SelectedMonitor::Main, primary))
         .chain(others.iter().enumerate().map(|(i, id)| (SelectedMonitor::Other(i), id.as_str())));
@@ -12802,8 +12802,6 @@ fn squeeze_step(can_squeeze: bool, squeezed: bool, fits: bool, other_fits: impl 
     }
 }
 
-/// Joins the visible readings for one processor. Each source keeps its own key and history. In ring
-/// style they stay apart: the load has its ring, the temperature a ring of its own.
 /// Reading of a whole widget drawn by an add-on, or by the text add-ons together.
 fn whole(slot: drawn::Slot) -> bool {
     slot == addon_host::KEY || drawn::draws(slot)

@@ -213,6 +213,9 @@ pub struct DeviceStatus {
     /// link - or None when it is not read over HID (Bluetooth properties, BLE broadcasts, XInput).
     /// When that hardware is gone, the device is gone too (not "asleep").
     pub hw: Option<(u16, u16)>,
+    /// The (vid, pid) an add-on says its device has. Only shown: BatteryHub does not read it, so its
+    /// own polls and checks of what is plugged in must not take it for theirs.
+    pub said_hw: Option<(u16, u16)>,
     pub receiver: Option<HidReceiver>,
     /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
     pub xinput_product: Option<(u16, u16)>,
@@ -251,6 +254,7 @@ impl Default for DeviceStatus {
             retry_on_silent_read: false,
             vid: 0,
             hw: None,
+            said_hw: None,
             receiver: None,
             xinput_product: None,
             dpi: None,
@@ -277,6 +281,11 @@ impl DeviceStatus {
     /// DPI stages available for display while a mouse is awake and connected.
     pub fn live_mouse_dpi(&self) -> Option<&DpiState> {
         self.dpi.as_ref().filter(|dpi| self.has_live_state() && dpi.value().is_some())
+    }
+
+    /// "046D:C543", for the user and for reports.
+    pub fn hw_text(&self) -> Option<String> {
+        self.hw.or(self.said_hw).map(|(vid, pid)| format!("{vid:04X}:{pid:04X}"))
     }
 
     /// The product a request about its mouse settings names. An add-on's mouse has none: 0, 0.

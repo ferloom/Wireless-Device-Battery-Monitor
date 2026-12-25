@@ -101,7 +101,7 @@ fn keep(id: &str, now: Vec<Read>) {
     let mut all = said();
     let was = all.iter().position(|s| s.0 == id).map(|i| all.swap_remove(i).1).unwrap_or_default();
     let what = |l: &[Read]| {
-        let of = |d: &DeviceStatus| (d.key.clone(), d.name.clone(), d.via.clone(), d.kind, d.percent, d.charging, d.full, d.asleep, d.connected);
+        let of = |d: &DeviceStatus| (d.key.clone(), d.name.clone(), d.via.clone(), d.kind, d.percent, d.charging, d.full, d.asleep, d.connected, d.said_hw);
         l.iter().map(|r| (of(&r.status), r.status.dpi.clone(), r.status.mouse.clone())).collect::<Vec<_>>()
     };
     let other = what(&was) != what(&now);
@@ -183,6 +183,9 @@ fn device(id: &str, o: &JsonObject) -> Option<Read> {
     }
     let percent = o.GetNamedNumber(&HSTRING::from("percent")).ok().filter(|p| (0.0..=100.0).contains(p)).map_or(-1, |p| p.round() as i32);
     let power = flag("charging", false);
+    // "046D:C543", as Windows writes them.
+    let hex = |s: &str| (s.len() == 4).then(|| u16::from_str_radix(s, 16).ok()).flatten();
+    let said_hw = text("vid_pid").split_once(':').and_then(|(vid, pid)| Some((hex(vid)?, hex(pid)?)));
     let kind = addon_host::kind_of(&text("kind")).unwrap_or_default();
     let via = text("via");
     let settings = o.GetNamedObject(&HSTRING::from("mouse")).ok().filter(|_| kind == DeviceKind::Mouse).map(|m| mouse(&m, &name, &via));
@@ -197,6 +200,7 @@ fn device(id: &str, o: &JsonObject) -> Option<Read> {
         full: power && percent == 100,
         asleep: flag("asleep", false),
         connected: flag("connected", true),
+        said_hw,
         mouse: caps,
         dpi,
         ..Default::default()
@@ -297,12 +301,16 @@ fn an_add_on_says_the_devices_it_reads() {
     let say = |s: &str| take_in("t", &JsonObject::Parse(&HSTRING::from(s)).unwrap());
     let mine = || all().into_iter().filter(|d| d.key.starts_with("by-addon:t:")).collect::<Vec<_>>();
     assert!(!say(r#"{"text":"23 ms"}"#));
-    assert!(say(r#"{"devices":[{"key":"m 1\n","name":"My\nMouse","kind":"mouse","percent":55.4,"charging":true,"via":"2.4 GHz"},
-        {"key":"m1","name":"Again"},{"key":"k","name":"Pad (add-on)","kind":"Controller","percent":101},{"key":"","name":"None"},{"key":"x"}]}"#));
+    assert!(say(r#"{"devices":[{"key":"m 1\n","name":"My\nMouse","kind":"mouse","percent":55.4,"charging":true,"via":"2.4 GHz","vid_pid":"046d:C543"},
+        {"key":"m1","name":"Again"},{"key":"k","name":"Pad (add-on)","kind":"Controller","percent":101,"vid_pid":"46D:C543"},{"key":"","name":"None"},{"key":"x"}]}"#));
     let d = mine();
     assert_eq!(d.len(), 2);
     assert_eq!((d[0].key.as_str(), d[0].name.as_str(), d[0].kind, d[0].percent, d[0].charging, d[0].full, d[0].connected), ("by-addon:t:m1", "MyMouse (add-on)", DeviceKind::Mouse, 55, true, false, true));
     assert_eq!((d[1].kind, d[1].percent, d[1].name.as_str()), (DeviceKind::Gamepad, -1, "Pad (add-on)"));
+    // Its numbers are shown, also in the dashboard, which is another program; BatteryHub's own reads do not use them.
+    let there = batteryhub::dashboard::decode_status(&batteryhub::dashboard::encode_live_status(&d[0], "x")).unwrap().0;
+    assert_eq!((d[0].hw, d[0].hw_text().as_deref(), there.hw, there.hw_text().as_deref()), (None, Some("046D:C543"), None, Some("046D:C543")));
+    assert_eq!(d[1].hw_text(), None);
     // Not among what an add-on shows of itself: it has the settings of a device.
     assert!(!addon_host::is_device_key(&d[0].key) && !d[0].is_system() && d[0].mouse.is_none());
     say(r#"{"devices":[{"key":"m1","name":"M","percent":100,"charging":true}]}"#);
