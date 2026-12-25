@@ -8534,9 +8534,8 @@ impl App {
 
     /// A widget here is of an add-on that is not there or not switched on any more.
     fn lost_an_add_on(&self) -> bool {
-        let (slots, ids) = (drawn::slots(), batteryhub::addons::ids());
-        let on = |id: &str| ids.iter().any(|i| i == id) && batteryhub::addons::is_on(id);
-        self.sensor_kinds.values().any(|k| !slots.contains(k)) || self.device_strips.values().any(|k| k.strip_prefix("addon:").is_some_and(|id| !on(id)))
+        let slots = drawn::slots();
+        self.sensor_kinds.values().any(|k| !slots.contains(k)) || self.device_strips.values().any(|k| k.strip_prefix("addon:").is_some_and(|id| !addon_host::enabled(id)))
     }
 
     /// Runs `change`, which may make widgets wider or narrower, and puts the ones placed by hand
@@ -8554,7 +8553,7 @@ impl App {
             let mut end = POINT { x: right, y: 0 };
             to_bar(bar, &mut end);
             // A widget that is gone leaves no gap: the ones that stood beside it close up.
-            let widths: Vec<i32> = was.iter().map(|m| if unsafe { IsWindowVisible(m.0) }.as_bool() && self.view(m.0).is_some_and(|v| !v.gone) { self.view(m.0).map_or(m.2, |v| v.size.cx) } else { 0 }).collect();
+            let widths: Vec<i32> = was.iter().map(|m| if unsafe { IsWindowVisible(m.0) }.as_bool() && !self.leaving(m.0) && self.view(m.0).is_some_and(|v| !v.gone) { self.view(m.0).map_or(m.2, |v| v.size.cx) } else { 0 }).collect();
             let s = bar_scale(bar);
             let old: Vec<(i32, i32)> = was.iter().map(|m| (m.1, m.2)).collect();
             let new = repacked(&old, &widths, end.x, (24.0 * s) as i32);
@@ -8976,7 +8975,11 @@ impl App {
         self.names = settings::names(SETTINGS_KEY);
         self.merged = settings::merged_targets(SETTINGS_KEY);
         self.hidden = settings::hidden(SETTINGS_KEY);
-        self.paint();
+        // It does not come back: its widget leaves no gap.
+        self.keeping_rows(|a| {
+            a.paint();
+            a.sync_sensor_strips();
+        });
         self.send_to_dashboards();
         dbg_log(&format!("device {key} deleted"));
         true

@@ -274,7 +274,12 @@ impl App {
         fresh.extend(away);
         self.canonicalize(&mut fresh);
         self.keep_other_connections(&mut fresh);
-        self.merge(fresh);
+        // Those of an add-on that is switched off or uninstalled leave no gap.
+        if self.devices.keys().any(|k| owner(k).is_some_and(|o| !addon_host::enabled(o.0))) {
+            self.keeping_rows(|a| a.merge(fresh));
+        } else {
+            self.merge(fresh);
+        }
     }
 
     /// Forgets the devices of the add-ons that are uninstalled: their entries, names, settings and

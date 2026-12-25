@@ -25,6 +25,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
 - **Add-on settings** with several values open a list instead of jumping to the next value.
 - **A widget that goes away** pops out fully before the others take its place; they slid over it.
+- **A device that is deleted**, or whose add-on is switched off or uninstalled, no longer leaves a gap on the taskbar.
 - **An unofficial add-on added again from a changed file** kept running as the old one until BatteryHub was restarted.
 - **MCHOSE V9 Turbo+** no longer disappears or shows "asleep" while its dongle is silent, also after a restart (#1305).
 - **ROG Strix Scope RX TKL Wireless Deluxe** was never shown (#1275).

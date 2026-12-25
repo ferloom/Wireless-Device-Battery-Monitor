@@ -171,6 +171,11 @@ pub(super) fn tell_language() {
     drawn::post(addon_devices::WM_DEVICES);
 }
 
+/// Whether the add-on is installed and switched on.
+pub(super) fn enabled(id: &str) -> bool {
+    addons::ids().iter().any(|i| i == id) && addons::is_on(id)
+}
+
 /// The kind of device an add-on says it is, by its English name.
 pub(super) fn kind_of(name: &str) -> Option<DeviceKind> {
     use DeviceKind::*;
