@@ -108,6 +108,7 @@ pub mod mchose_qhw;
 pub mod mchose_v9;
 pub mod mchose_v9pro2;
 pub mod mchose_x9;
+pub mod misiom_aries;
 pub mod mojhon;
 pub mod moondrop;
 pub mod moto_buds;
