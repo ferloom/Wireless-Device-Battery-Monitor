@@ -101,6 +101,8 @@ const GET: u32 = 992_010;
 const ISOLATE: u32 = 992_020;
 const ISOLATE_END: u32 = 992_030;
 const OLDER: u32 = 992_040;
+/// The page of who made OFFICIAL[n].
+const AUTHOR: u32 = 992_050;
 const FROM_FILE: u32 = 992_060;
 const UNINSTALL: u32 = 992_070;
 const CHOOSE: u32 = 992_080;
@@ -912,6 +914,11 @@ pub(super) fn click(hwnd: HWND, id: u32) {
                 put_file(hwnd, o, &path);
             }
         }
+        i if (AUTHOR..AUTHOR + addons::OFFICIAL.len() as u32).contains(&i) => {
+            if let Some((_, page)) = addons::OFFICIAL[(i - AUTHOR) as usize].by {
+                addons::open("explorer.exe", std::path::Path::new(page));
+            }
+        }
         i if (OLDER..OLDER + addons::OFFICIAL.len() as u32).contains(&i) => {
             // The button opens the list, the arrow in the list closes it.
             if versions_of != i - OLDER + 1 {
@@ -1222,6 +1229,12 @@ impl Dash {
             };
             let free = if addons::older(o.id).is_empty() { free } else { button(self, b, free, y, &tr("Older versions"), OLDER + n as u32, false) };
             b.text(&name, label, t.text, rect(tx, y + px(7.0), free - tx, px(20.0)), DT_LEFT | line);
+            if let Some((who, _)) = o.by {
+                let (id, by, ax) = (AUTHOR + n as u32, trf("by {name}", &[("name", who)]), tx + b.measure(&name, label).cx + px(8.0));
+                let ar = rect(ax, y + px(7.0), b.measure(&by, small).cx.min(free - ax), px(20.0));
+                b.text(&by, small, if self.hover == Some(id) { t.text } else { t.accent }, ar, DT_LEFT | line);
+                self.hits.add(ar, id);
+            }
             let fault = addons::journal::fault(o.id).filter(|_| addons::installed(o.id));
             b.text(&fault.as_ref().map_or(description, |f| f.text()), small, if fault.is_some() { t.red } else { t.dim }, rect(tx, y + px(27.0), free - tx, px(20.0)), DT_LEFT | line);
             y += row + px(6.0);

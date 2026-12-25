@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = Terjemahkan add-on: satu file untuk tiap bahasa
 Ping = Ping
 Ping of your servers, with a bar for every answer = Ping server Anda, dengan satu batang untuk setiap jawaban
+by {name} = oleh {name}

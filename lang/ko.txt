@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = 추가 기능 번역: 언어마다 파일 하나
 Ping = 핑
 Ping of your servers, with a bar for every answer = 서버의 핑을 응답마다 막대로 표시
+by {name} = 제작: {name}

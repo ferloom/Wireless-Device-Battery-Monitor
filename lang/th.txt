@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = แปลส่วนเสริม: หนึ่งไฟล์ต่อหนึ่งภาษา
 Ping = ปิง
 Ping of your servers, with a bar for every answer = ปิงของเซิร์ฟเวอร์ของคุณ พร้อมแถบสำหรับทุกการตอบกลับ
+by {name} = โดย {name}

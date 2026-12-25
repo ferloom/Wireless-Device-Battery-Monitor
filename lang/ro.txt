@@ -954,3 +954,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = Traduceți suplimentul: un fișier pentru fiecare limbă
 Ping = Ping
 Ping of your servers, with a bar for every answer = Pingul serverelor tale, cu o bară pentru fiecare răspuns
+by {name} = de {name}

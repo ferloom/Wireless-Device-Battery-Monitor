@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = Перекласти доповнення: файл для кожної мови
 Ping = Пінг
 Ping of your servers, with a bar for every answer = Пінг ваших серверів: смужка на кожну відповідь
+by {name} = автор: {name}

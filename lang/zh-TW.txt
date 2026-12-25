@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = 翻譯附加元件：每種語言一個檔案
 Ping = Ping
 Ping of your servers, with a bar for every answer = 顯示伺服器的 Ping，每次回應對應一個直條
+by {name} = 作者：{name}

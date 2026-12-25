@@ -140,7 +140,7 @@ Your warning levels, device names, options and battery history are kept either w
   - **Components:** CPU, GPU, RAM, temperatures, network speed and how busy the disk is, each a widget of its own with a card of the last five minutes. GPU load is the busiest engine of any graphics card, as Windows counts it for Task Manager; network speed counts active hardware adapters, without counting a VPN's virtual adapter twice.
   - **Music:** what is playing, with the player's buttons, in four looks off the taskbar or on the whole screen, and the song's lyrics if you switch them on.
   - **Microphone:** a click mutes and unmutes it.
-  - **Ping:** the ping of up to eight servers of yours, the slowest or each, with a card that has a bar for every answer. The list of servers is in its menu.
+  - **Ping:** the ping of up to eight servers of yours, the slowest or each, with a card that has a bar for every answer. The list of servers is in its menu. Made by [KimberlyWay](https://github.com/KimberlyWay).
   - **Your own:** an add-on is a small program in any language that tells BatteryHub what to show. The guide is [docs/ADDONS.md](docs/ADDONS.md). Unofficial add-ons are not checked by BatteryHub: use only those you trust.
 - **Widgets anywhere:** drag a widget off the taskbar onto the desktop, join several into one, lock them, show them on every monitor or hide them in full screen. Drag one back to the taskbar to return it.
 - **Mouse settings** in the device's window, for mice whose protocol is known: DPI stages, polling rate, lift-off distance, auto sleep and the low battery threshold. Only what the mouse offers on its current connection is shown, and a value counts as changed once the mouse confirms it. Most models were not tried on hardware here.
@@ -495,7 +495,7 @@ BatteryHub is not made by one person alone. Thank you to everyone who helped!
 - **[@Jaredtf99](https://github.com/Jaredtf99)**: Bang & Olufsen Beoplay Portal (#1063).
 - **[@JiaL12](https://github.com/JiaL12)**: G-Wolves WARG 8K (#1075).
 - **[@seanluo-dev](https://github.com/seanluo-dev)**: MCHOSE V9 Turbo (#1055).
-- **[@KimberlyWay](https://github.com/KimberlyWay)**: WAIZOWL OGM PRO V2, checked on hardware (#1092).
+- **[@KimberlyWay](https://github.com/KimberlyWay)**: the official [Ping add-on](https://github.com/KimberlyWay/BatteryHub-Ping); WAIZOWL OGM PRO V2, checked on hardware (#1092).
 - **[@phfl0327](https://github.com/phfl0327)**: Delux M800, checked on hardware (#1093).
 - **[@3nrgcw](https://github.com/3nrgcw)**: newer MCHOSE receivers left alone while the PC is idle (#1087).
 - **[@LanRenLan](https://github.com/LanRenLan)**: taskbar overlap checks (#1076).

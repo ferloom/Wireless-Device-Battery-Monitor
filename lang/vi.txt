@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = Dịch tiện ích: một tệp cho mỗi ngôn ngữ
 Ping = Ping
 Ping of your servers, with a bar for every answer = Ping của các máy chủ, mỗi phản hồi một vạch
+by {name} = bởi {name}

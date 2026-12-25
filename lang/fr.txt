@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = Traduire l’extension : un fichier par langue
 Ping = Ping
 Ping of your servers, with a bar for every answer = Le ping de vos serveurs, avec une barre par réponse
+by {name} = par {name}

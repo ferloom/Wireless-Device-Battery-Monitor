@@ -17,6 +17,8 @@ pub struct Official {
     pub glyph: &'static str,
     /// What its file is called: BatteryHub-<file>-Addon-x64.dll.
     file: &'static str,
+    /// Who made it and their page, when it is not the project's own work.
+    pub by: Option<(&'static str, &'static str)>,
     /// SHA-256 of the add-on as it was built together with this BatteryHub (the build sets these).
     built_with: Option<&'static str>,
     /// The switches it had as a part of BatteryHub, before 3.0: whoever had one on gets the add-on.
@@ -24,10 +26,10 @@ pub struct Official {
 }
 
 pub const OFFICIAL: [Official; 4] = [
-    Official { id: "components", name: n_("Components"), description: n_("CPU, GPU, RAM, temperatures and network speed on the taskbar"), glyph: "\u{E950}", file: "Components", built_with: option_env!("BH_ADDON_SHA_COMPONENTS"), was: &["SystemStats", "CpuTemperature", "GpuTemperature", "NetworkSpeed"] },
-    Official { id: "music", name: n_("Music"), description: n_("What is playing, with the player's buttons"), glyph: "\u{E8D6}", file: "Music", built_with: option_env!("BH_ADDON_SHA_MUSIC"), was: &["MusicWidget"] },
-    Official { id: "microphone", name: n_("Microphone"), description: n_("Your microphone on the taskbar: a click mutes and unmutes it"), glyph: "\u{E720}", file: "Microphone", built_with: option_env!("BH_ADDON_SHA_MICROPHONE"), was: &[] },
-    Official { id: "ping", name: n_("Ping"), description: n_("Ping of your servers, with a bar for every answer"), glyph: "\u{E9D9}", file: "Ping", built_with: option_env!("BH_ADDON_SHA_PING"), was: &[] },
+    Official { id: "components", name: n_("Components"), description: n_("CPU, GPU, RAM, temperatures and network speed on the taskbar"), glyph: "\u{E950}", file: "Components", built_with: option_env!("BH_ADDON_SHA_COMPONENTS"), by: None, was: &["SystemStats", "CpuTemperature", "GpuTemperature", "NetworkSpeed"] },
+    Official { id: "music", name: n_("Music"), description: n_("What is playing, with the player's buttons"), glyph: "\u{E8D6}", file: "Music", built_with: option_env!("BH_ADDON_SHA_MUSIC"), by: None, was: &["MusicWidget"] },
+    Official { id: "microphone", name: n_("Microphone"), description: n_("Your microphone on the taskbar: a click mutes and unmutes it"), glyph: "\u{E720}", file: "Microphone", built_with: option_env!("BH_ADDON_SHA_MICROPHONE"), by: None, was: &[] },
+    Official { id: "ping", name: n_("Ping"), description: n_("Ping of your servers, with a bar for every answer"), glyph: "\u{E9D9}", file: "Ping", built_with: option_env!("BH_ADDON_SHA_PING"), by: Some(("KimberlyWay", "https://github.com/KimberlyWay")), was: &[] },
 ];
 
 fn official(id: &str) -> Option<&'static Official> {

@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = অ্যাড-অন অনুবাদ করুন: প্রতিটি ভাষার জন্য একটি ফাইল
 Ping = পিং
 Ping of your servers, with a bar for every answer = আপনার সার্ভারগুলোর পিং, প্রতিটি উত্তরের জন্য একটি বার
+by {name} = {name}-এর তৈরি

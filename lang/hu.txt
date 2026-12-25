@@ -950,3 +950,4 @@ A sudden jump of the level (more than 10% at once on a device that usually moves
 Translate the add-on: a file for each language = A bővítmény fordítása: egy fájl minden nyelvhez
 Ping = Ping
 Ping of your servers, with a bar for every answer = A szerverei pingje, minden válaszhoz egy sávval
+by {name} = készítette: {name}
