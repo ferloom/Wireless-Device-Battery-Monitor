@@ -262,6 +262,13 @@ while True:
 From an unknown mouse to one that has its battery, its DPI levels and its polling rate in BatteryHub.
 The short version for a battery alone is the laptop example above.
 
+**A finished one to start from** is [addons/examples/logitech-mouse](../addons/examples/logitech-mouse): the battery,
+DPI levels and polling rate of Logitech's wireless mice, tried on a real one. To see it work, paste its link
+(`https://github.com/ferloom/Wireless-Device-Battery-Monitor/tree/main/addons/examples/logitech-mouse`) in *Add-ons* →
+*Unofficial*; it needs Python. For another maker's device keep `Channel` (talks to a HID device), `channels` (finds
+it; change the vendor `046d` and the usage page) and everything from `seen` on (what is told to BatteryHub, and when).
+`Mouse` is the part to write anew: it is all that knows Logitech's protocol.
+
 ### 1. Find out what the device is
 
 1. Connect the device and look whether BatteryHub knows it already. If it does, *Copy diagnostics* under its
