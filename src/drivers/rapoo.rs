@@ -125,9 +125,9 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// VT3 and VT7 Max: (receiver, cable, name). Report `07` on the 19-byte FF00:0002 collection as Rapoo
 /// Hub's VT_nrf54L decoder reads it, documented by the original C++ BatteryHub (GPL-3.0,
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
-/// battery or 2 charging (0 too on battery, as the VT3 Max Gen2 sends: a VT3S Max, #1288), byte 8 =
+/// battery, 2 or 3 charging (0 too on battery, as the VT3 Max Gen2 sends: a VT3S Max, #1288), byte 8 =
 /// level. Only listened to.
-const NORDIC: [(u16, u16, &str); 24] = [
+const NORDIC: [(u16, u16, &str); 48] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -153,21 +153,47 @@ const NORDIC: [(u16, u16, &str); 24] = [
     // battery, 85 % and 100 % while charging); bytes 13..14 name 46A5.
     (0x14A5, 0x46A5, "Rapoo VT3 Pro V2"),
     // The VT9 Pro V2 receiver (#1174): the same 19-byte FF00:0002 collection beside FF00:000E..0012 as the 14A5;
-    // no cable id known, not tried on hardware.
-    (0x14A9, 0x0000, "Rapoo VT9 Pro V2"),
+    // not tried on hardware.
+    (0x14A9, 0x46A9, "Rapoo VT9 Pro V2"),
     // The VT0 Air MAX receiver (Discord device request): the same 19-byte FF00:0002 collection. Its owner reads it (#1136)
     // and names the cable.
     (0x14A1, 0x46A1, "Rapoo VT0 Air MAX"),
     // Device requests with the same 19-byte FF00:0002 collection; not tried on hardware.
-    (0x1B0C, 0x0000, "Rapoo VT3 Air MAX V2"),
+    (0x1B0C, 0x4B0C, "Rapoo VT3 Air MAX V2"),
     (0x1B20, 0x0000, "Rapoo VT2 RT V2"),
+    // The first by its owner's captures (#1372). The rest are the other models of Rapoo Hub's own list, as
+    // BatteryTray (MIT, passive_mice.rs) and HaloBattery (MIT) have them; not tried on hardware.
+    (0x146D, 0x466D, "Rapoo VT3 Max Master V2"),
+    (0x146E, 0x466E, "Rapoo VT3S Max Master V2"),
+    (0x144A, 0x464A, "Rapoo VT0 Max Master"),
+    (0x1B0A, 0x4B0A, "Rapoo VT1S Max V2"),
+    (0x146A, 0x466A, "Rapoo VT1S V2"),
+    (0x1B12, 0x4B12, "Rapoo VT2 Air MAX V2"),
+    (0x1475, 0x4675, "Rapoo VT2 Max Master V2"),
+    (0x1B09, 0x4B09, "Rapoo VT2 Max V2"),
+    (0x1468, 0x4668, "Rapoo VT2 V2"),
+    (0x14A4, 0x46A4, "Rapoo VT2K Max"),
+    (0x1B13, 0x4B13, "Rapoo VT2S Air MAX V2"),
+    (0x1476, 0x4676, "Rapoo VT2S Max Master V2"),
+    (0x1B04, 0x4B04, "Rapoo VT2S Max V2"),
+    (0x145D, 0x465D, "Rapoo VT2S V2"),
+    (0x14A2, 0x46A2, "Rapoo VT3S Air MAX"),
+    (0x1B0D, 0x4B0D, "Rapoo VT3S Air MAX V2"),
+    (0x1B07, 0x4B07, "Rapoo VT3S Max V2"),
+    (0x14A6, 0x46A6, "Rapoo VT3S Pro V2"),
+    (0x1B14, 0x4B14, "Rapoo VT4 Air MAX V2"),
+    (0x1477, 0x4677, "Rapoo VT4 Max Master V2"),
+    (0x1B03, 0x4B03, "Rapoo VT4 Max V2"),
+    (0x145B, 0x465B, "Rapoo VT4 V2"),
+    (0x1451, 0x4651, "Rapoo VT6"),
+    (0x1452, 0x4652, "Rapoo VT6 Max"),
 ];
 
 /// `(percent, charging)` from a VT_nrf54L status report.
 pub fn decode_nordic(r: &[u8]) -> Option<(i32, bool)> {
     // State 0 is "on battery" as well: a VT3S Max on 24AE:1421 sends it while discharging (#1288),
     // the same tolerance decode_status has for the VT3 Max Gen2.
-    (r.len() >= 9 && r[0] == STATUS_ID && r[1] & 0x0F <= 2 && r[7] <= 2 && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] == 2))
+    (r.len() >= 9 && r[0] == STATUS_ID && r[1] & 0x0F <= 2 && r[7] <= 3 && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] >= 2))
 }
 
 /// `(percent, charging)` from a VT7 Gen-2 status report.
@@ -615,7 +641,8 @@ mod tests {
     fn nordic_reports() {
         assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 1, 64]), Some((64, false)));
         assert_eq!(decode_nordic(&[7, 0x02, 0, 0, 0, 0, 0, 2, 100]), Some((100, true)));
-        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 3, 64]), None); // state not valid
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 3, 64]), Some((64, true)));
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 4, 64]), None); // state not valid
         assert_eq!(decode_nordic(&[7, 0x23, 0, 0, 0, 0, 0, 1, 64]), None); // unknown link
         assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 1, 101]), None);
         assert_eq!(decode_nordic(&frame(50)), None);
