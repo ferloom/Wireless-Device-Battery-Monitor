@@ -210,13 +210,14 @@ fn status(base: DeviceStatus, a: Option<Answer>) -> Option<DeviceStatus> {
 const OWN_PID: u16 = 0x1A07;
 
 fn decode_own_dongle(r: &[u8]) -> Option<Answer> {
-    if r.first() != Some(&0) || r.len() < 10 {
+    // Without the report id 0, which HidDev::read has taken off (#1275).
+    if r.len() < 9 {
         return None;
     }
-    if is_error(r) {
+    if r[..2] == [0xFF, 0xAA] {
         return Some(Answer::Asleep);
     }
-    (r[1..3] == [0x12, 0x01] && r[6] <= 100).then(|| Answer::Battery(i32::from(r[6]), r[9] == 1))
+    (r[..2] == [0x12, 0x01] && r[5] <= 100).then(|| Answer::Battery(i32::from(r[5]), r[8] == 1))
 }
 
 fn poll_own_dongle(ctx: &mut PollContext) {
@@ -315,14 +316,15 @@ mod tests {
     }
 
     #[test]
-    fn the_own_dongle_answers_with_a_leading_zero() {
-        let mut r = vec![0u8; 65];
-        r[..11].copy_from_slice(&[0, 0x12, 0x01, 0, 0, 0, 0x4B, 2, 1, 0, 0x1E]);
+    fn the_own_dongle_answers_without_its_report_id() {
+        let mut r = vec![0u8; 64];
+        r[..10].copy_from_slice(&[0x12, 0x01, 0, 0, 0, 0x4B, 2, 1, 0, 0x1E]);
         assert_eq!(decode_own_dongle(&r), Some(Answer::Battery(75, false)));
-        r[9] = 1;
+        r[8] = 1;
         assert_eq!(decode_own_dongle(&r), Some(Answer::Battery(75, true)));
-        assert_eq!(decode_own_dongle(&[0, 0xFF, 0xAA, 0, 0, 0, 0, 0, 0, 0]), Some(Answer::Asleep));
-        assert_eq!(decode_own_dongle(&[2, 0x12, 0x01, 0, 0, 0, 0x4B, 0, 0, 0]), None);
+        assert_eq!(decode_own_dongle(&[0xFF, 0xAA, 0, 0, 0, 0, 0, 0, 0]), Some(Answer::Asleep));
+        // The error frame its owner saw now and then.
+        assert_eq!(decode_own_dongle(&[0xC0, 0x82, 0x85, 0, 0, 0x4B, 0, 0, 0]), None);
     }
 
     #[test]

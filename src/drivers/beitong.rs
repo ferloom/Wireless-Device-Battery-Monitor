@@ -1,4 +1,4 @@
-//! BEITONG KP20 (20BC:5128) and KP40D (20BC:515C) controllers on their 2.4 GHz receivers.
+//! BEITONG KP20 (20BC:5128), KP40D (20BC:515C) and KP40B2 (20BC:516A) controllers on their 2.4 GHz receivers.
 //!
 //! As the original C++ BatteryHub reads them (GPL-3.0, src/drivers/beitong.cpp, from BEITONG iControl
 //! and USB traffic of a KP20 receiver; the KP40D was not tested there). Vendor collection 00FF:0003,
@@ -7,13 +7,17 @@
 //!
 //!   request (plain)  02 15
 //!   reply   (plain)  02 15 LL .. CH          LL = level %, CH = 1 charging (KP40D: low nibble)
+//!
+//! The KP40B2 (#1227) is scrambled too in myfinder-device-battery (AGPL, facts only), where any set bit
+//! of the low nibble means charging; not confirmed.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 use crate::util::hex4;
 
 const VID: u16 = 0x20BC;
-const MODELS: [(u16, &str); 2] = [(0x5128, "BEITONG KP20"), (KP40D, "BEITONG KP40D")];
+const MODELS: [(u16, &str); 3] = [(0x5128, "BEITONG KP20"), (KP40D, "BEITONG KP40D"), (KP40B2, "BEITONG KP40B2")];
 const KP40D: u16 = 0x515C;
+const KP40B2: u16 = 0x516A;
 const REPORT: u8 = 0x02;
 const BASE_INFO: u8 = 0x15;
 const NIBBLE: [u8; 16] = [0x0, 0xA, 0x6, 0xF, 0x1, 0xC, 0x2, 0x9, 0xE, 0x3, 0x7, 0xD, 0x4, 0xB, 0x5, 0x8];
@@ -33,7 +37,11 @@ pub fn parse(r: &[u8], pid: u16) -> Option<(i32, bool)> {
         return None;
     }
     let state = decode(r[4]);
-    let state = if pid == KP40D { state & 0x0F } else { state };
+    let state = match pid {
+        KP40D => state & 0x0F,
+        KP40B2 => u8::from(state & 0x0F != 0),
+        _ => state,
+    };
     // Our request read back is padded with plain zeros, which decode as 08.
     if r[2..5] == [0, 0, 0] {
         return None;

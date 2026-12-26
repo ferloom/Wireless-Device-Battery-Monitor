@@ -7,7 +7,7 @@
 //!
 //! A sleeping mouse reads as 0 %, which is not shown.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{self, HidDev};
+use crate::hid::{self, HidColl, HidDev};
 
 const VID: u16 = 0x36F9;
 const PID: u16 = 0xAA20;
@@ -20,13 +20,17 @@ pub fn parse(r: &[u8]) -> Option<(i32, bool, bool)> {
     Some((i32::from(r[5]), r[4] == 1, r[2] > 2 && r.get(6) == Some(&1)))
 }
 
+pub(crate) fn read(c: &HidColl) -> Option<(i32, bool, bool)> {
+    HidDev::open(c)?.ask(&[0x00, 0xAA, 0x12, 0x00, 0x00], 1000, parse)
+}
+
 pub fn poll(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID) {
         return;
     }
     let colls = ctx.find(VID, PID, |c| c.page() == 0xFF0A && c.usage() == 0x0001 && c.in_len() >= 6 && c.out_len() >= 5);
     let Some(first) = colls.first() else { return };
-    let found = colls.iter().find_map(|c| HidDev::open(c)?.ask(&[0x00, 0xAA, 0x12, 0x00, 0x00], 1000, parse));
+    let found = colls.iter().find_map(read);
     let product = hid::product_string(first);
     let base = DeviceStatus {
         key: "crociris:x7".into(),

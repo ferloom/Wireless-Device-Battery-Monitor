@@ -23,15 +23,16 @@ use windows::core::{HSTRING, PCWSTR};
 
 /// GitHub repository the updates come from (owner/name).
 pub const REPO: &str = "ferloom/Wireless-Device-Battery-Monitor";
-/// Prefix of the setup file in a release ("BatteryHub-Taskbar-Setup-v1.1.exe").
-const SETUP_PREFIX: &str = "BatteryHub-Taskbar-Setup-";
-/// End of this build's setup: the ARM64 program updates itself with the ARM64 setup
-/// ("...-v1.1-arm64.exe"), the x64 one with the plain one, and neither takes the other's.
-const SETUP_SUFFIX: &str = if cfg!(target_arch = "aarch64") { "-arm64.exe" } else { ".exe" };
+/// How this processor's setup is named in a release, from 3.1 on: "BatteryHub-Taskbar-Setup-v3.2-x64.exe",
+/// "BatteryHub-Taskbar-Setup-v3.2-arm64.exe".
+const SETUP: (&str, &str) = ("BatteryHub-Taskbar-Setup-v", if cfg!(target_arch = "aarch64") { "-arm64.exe" } else { "-x64.exe" });
+/// How it was named before; taken only when a release has none of the name above. BatteryHub up to 2.9
+/// takes the first file that starts like the x64 one, so a release for it must keep these names.
+const OLD_SETUP: (&str, &str) = if cfg!(target_arch = "aarch64") { ("BatteryHub-Setup-v", "-arm64.exe") } else { ("BatteryHub-Taskbar-Setup-v", ".exe") };
 
-/// The version in the name of a setup for this processor ("BatteryHub-Taskbar-Setup-v2.9.exe").
-fn setup_version(name: &str) -> Option<&str> {
-    let version = name.strip_prefix(SETUP_PREFIX)?.strip_prefix('v')?.strip_suffix(SETUP_SUFFIX)?;
+/// The version in the file name `name` of a setup that is named like `like`.
+fn setup_version<'a>(name: &'a str, like: (&str, &str)) -> Option<&'a str> {
+    let version = name.strip_prefix(like.0)?.strip_suffix(like.1)?;
     let parts = version.split('.');
     (parts.clone().count() <= 4 && parts.clone().all(|part| part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok()))
         .then_some(version)
@@ -94,9 +95,10 @@ fn latest_release_with(mut fetch: impl FnMut(&str) -> Result<HttpBody, String>) 
 }
 
 fn release_from_sums(sums: &str, sums_url: &str) -> Option<Release> {
-    let mut setups = sums.lines().filter_map(checksum_entry).filter_map(|(_, name)| Some((name, setup_version(name)?)));
-    let (setup_name, version) = setups.next()?;
-    if setups.next().is_some() || expected_hash(sums, setup_name).is_none() {
+    let named = |like| sums.lines().filter_map(checksum_entry).filter_map(move |(_, name)| Some((name, setup_version(name, like)?)));
+    let like = if named(SETUP).next().is_some() { SETUP } else { OLD_SETUP };
+    let (setup_name, version) = named(like).next()?;
+    if named(like).nth(1).is_some() || expected_hash(sums, setup_name).is_none() {
         return None;
     }
     // Use version-specific URLs from here so a new latest release cannot change this download.
@@ -191,7 +193,8 @@ fn parse_release(json: &str) -> Option<Release> {
         .filter(|u| u.starts_with(&format!("https://github.com/{REPO}/releases/")) && https_target(u).is_ok())
         .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"));
     let urls: Vec<String> = json_strings(json, "browser_download_url").into_iter().filter(|u| is_release_asset(u)).collect();
-    let setup_url = urls.iter().find(|u| setup_version(file_name(u)).is_some())?.clone();
+    let named = |like| urls.iter().find(|u| setup_version(file_name(u), like).is_some());
+    let setup_url = named(SETUP).or_else(|| named(OLD_SETUP))?.clone();
     let sums_url = urls.iter().find(|u| file_name(u) == "SHA256SUMS.txt").cloned();
     let sig_url = urls.iter().find(|u| file_name(u) == "SHA256SUMS.txt.sig").cloned();
     let prerelease = json.contains("\"prerelease\": true") || json.contains("\"prerelease\":true");
@@ -361,7 +364,7 @@ pub fn release_key() -> Option<[u8; 64]> {
 }
 
 /// SHA256SUMS.txt.sig: the 64-byte signature (r || s), raw or as hex text.
-fn decode_sig(b: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_sig(b: &[u8]) -> Option<Vec<u8>> {
     if b.len() == 64 {
         return Some(b.to_vec());
     }
@@ -693,18 +696,41 @@ mod tests {
     #[test]
     fn each_processor_takes_only_its_own_setup() {
         let hash = "a".repeat(64);
-        let sums = format!("{hash}  BatteryHub-Taskbar-Setup-v2.9.exe\n{hash}  BatteryHub-Taskbar-Setup-v2.9-arm64.exe\n");
+        let sums = format!("{hash}  BatteryHub-Taskbar-Setup-v2.9.exe\n{hash}  BatteryHub-Setup-v2.9-arm64.exe\n");
         let url = format!("https://github.com/{REPO}/releases/download/v2.9/SHA256SUMS.txt");
         let r = release_from_sums(&sums, &url).unwrap();
-        let own = if cfg!(target_arch = "aarch64") { "BatteryHub-Taskbar-Setup-v2.9-arm64.exe" } else { "BatteryHub-Taskbar-Setup-v2.9.exe" };
+        let own = if cfg!(target_arch = "aarch64") { "BatteryHub-Setup-v2.9-arm64.exe" } else { "BatteryHub-Taskbar-Setup-v2.9.exe" };
         assert_eq!((r.setup_name.as_str(), r.version.as_str()), (own, "2.9"));
         let json = |names: &[&str]| {
             let urls: Vec<String> = names.iter().map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v2.9/{n}""#)).collect();
             format!(r#"{{"tag_name":"v2.9",{}}}"#, urls.join(","))
         };
-        assert_eq!(parse_release(&json(&["BatteryHub-Taskbar-Setup-v2.9-arm64.exe", "BatteryHub-Taskbar-Setup-v2.9.exe"])).unwrap().setup_name, own);
-        let other = if cfg!(target_arch = "aarch64") { "BatteryHub-Taskbar-Setup-v2.9.exe" } else { "BatteryHub-Taskbar-Setup-v2.9-arm64.exe" };
+        assert_eq!(parse_release(&json(&["BatteryHub-Setup-v2.9-arm64.exe", "BatteryHub-Taskbar-Setup-v2.9.exe"])).unwrap().setup_name, own);
+        let other = if cfg!(target_arch = "aarch64") { "BatteryHub-Taskbar-Setup-v2.9.exe" } else { "BatteryHub-Setup-v2.9-arm64.exe" };
         assert!(parse_release(&json(&[other])).is_none());
+    }
+
+    /// The names from 3.1 on and those before, in any order, also both in one release.
+    #[test]
+    fn the_setups_are_found_with_the_processor_in_their_names() {
+        let arm64 = cfg!(target_arch = "aarch64");
+        let old = ["BatteryHub-Taskbar-Setup-v3.2.exe", "BatteryHub-Setup-v3.2-arm64.exe"];
+        let new = ["BatteryHub-Taskbar-Setup-v3.2-x64.exe", "BatteryHub-Taskbar-Setup-v3.2-arm64.exe"];
+        let found = |names: &[&str]| {
+            let sums: String = names.iter().map(|n| format!("{}  {n}\n", "a".repeat(64))).collect();
+            let by_sums = release_from_sums(&sums, &format!("https://github.com/{REPO}/releases/download/v3.2/SHA256SUMS.txt")).map(|r| (r.setup_name, r.version));
+            let urls: Vec<String> = names.iter().map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v3.2/{n}""#)).collect();
+            assert_eq!(parse_release(&format!(r#"{{"tag_name":"v3.2",{}}}"#, urls.join(","))).map(|r| (r.setup_name, r.version)), by_sums);
+            by_sums.map(|r| r.0)
+        };
+        let own = usize::from(arm64);
+        for (names, wanted) in [(vec![new[0], new[1]], new), (vec![new[1], new[0]], new), (vec![old[0], old[1]], old), (vec![old[1], old[0]], old), (vec![old[0], old[1], new[1], new[0]], new)] {
+            assert_eq!(found(&names).as_deref(), Some(wanted[own]), "{names:?}");
+        }
+        assert_eq!(found(&[new[1 - own], old[1 - own]]), None);
+        // The files of this release: BatteryHub up to 2.9 takes the first that starts like the x64 one.
+        let script = include_str!("../build-release.ps1");
+        assert!(script.contains("'BatteryHub-Taskbar-Setup-{0}.exe'") && script.contains("'BatteryHub-Setup-{0}-arm64.exe'"));
     }
 
     #[test]
@@ -712,30 +738,31 @@ mod tests {
         let hash = |c: char| c.to_string().repeat(64);
         let names = [
             "BatteryHub-Taskbar-Setup-v2.9.exe",
+            "BatteryHub-Setup-v2.9-arm64.exe",
             "BatteryHub-Taskbar-Setup-v2.9-arm64.exe",
-            "BatteryHub-Taskbar-Setup-v2.9-x64.exe",
             "BatteryHub-Taskbar-Setup-v2.9-macos.dmg",
             "BatteryHub-Taskbar-Setup-v2.9-linux.tar.gz",
             "BatteryHub-Taskbar-Setup-v2.9-macos.exe",
-            "BatteryHub-Taskbar-Setup-v2.9-arm64.exe.sig",
+            "BatteryHub-Setup-v2.9-arm64.exe.sig",
             "Other-v2.9.exe",
         ];
         let sums = names.iter().zip("abcdefgh".chars()).map(|(n, c)| format!("{}  {n}\n", hash(c))).collect::<String>();
         let url = format!("https://github.com/{REPO}/releases/download/v2.9/SHA256SUMS.txt");
-        let own = if cfg!(target_arch = "aarch64") { names[1] } else { names[0] };
+        let own = if cfg!(target_arch = "aarch64") { names[2] } else { names[0] };
         let r = release_from_sums(&sums, &url).unwrap();
         assert_eq!(r.setup_name, own);
-        assert_eq!(expected_hash(&sums, &r.setup_name), Some(hash(if cfg!(target_arch = "aarch64") { 'b' } else { 'a' })));
+        assert_eq!(expected_hash(&sums, &r.setup_name), Some(hash(if cfg!(target_arch = "aarch64") { 'c' } else { 'a' })));
         // Without this processor's file nothing is chosen, however many others there are.
-        let without: String = sums.lines().filter(|l| !l.ends_with(own)).map(|l| format!("{l}\n")).collect();
+        let foreign = |n: &str| if cfg!(target_arch = "aarch64") { !n.ends_with("arm64.exe") } else { n != own };
+        let without: String = sums.lines().filter(|l| foreign(&l[66..])).map(|l| format!("{l}\n")).collect();
         assert!(release_from_sums(&without, &url).is_none());
         // The same through the release's asset list (the version list and the update check).
-        let json = |skip: &str| {
-            let urls: Vec<String> = names.iter().filter(|n| **n != skip).map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v2.9/{n}""#)).collect();
+        let json = |all: bool| {
+            let urls: Vec<String> = names.iter().filter(|n| all || foreign(n)).map(|n| format!(r#""browser_download_url":"https://github.com/{REPO}/releases/download/v2.9/{n}""#)).collect();
             format!(r#"{{"tag_name":"v2.9",{}}}"#, urls.join(","))
         };
-        assert_eq!(parse_release(&json("")).unwrap().setup_name, own);
-        assert!(parse_release(&json(own)).is_none());
+        assert_eq!(parse_release(&json(true)).unwrap().setup_name, own);
+        assert!(parse_release(&json(false)).is_none());
     }
 
     #[test]
@@ -829,7 +856,7 @@ mod tests {
 
     #[test]
     fn release_listing_reads_the_next_page_and_deduplicates_versions() {
-        let release = |v| format!(r#"{{"tag_name":"v1.{v}","browser_download_url":"https://github.com/{REPO}/releases/download/v1.{v}/{SETUP_PREFIX}v1.{v}.exe"}}"#);
+        let release = |v| format!(r#"{{"tag_name":"v1.{v}","browser_download_url":"https://github.com/{REPO}/releases/download/v1.{v}/{}1.{v}{}"}}"#, OLD_SETUP.0, OLD_SETUP.1);
         let first = (2..=51).rev().map(release).collect::<Vec<_>>().join(",");
         let mut requests = 0;
         let list = list_releases_with(|url| {

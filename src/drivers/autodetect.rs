@@ -33,23 +33,23 @@ struct Family {
     read: fn(&HidColl) -> Option<Option<(i32, bool)>>,
 }
 
-fn compx_layout(c: &HidColl) -> bool {
+pub(super) fn compx_layout(c: &HidColl) -> bool {
     c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() == 17 && c.out_len() == 17
 }
 
-fn raigor_layout(c: &HidColl) -> bool {
+pub(super) fn raigor_layout(c: &HidColl) -> bool {
     c.page() == 0xFFB5 && c.usage() == 0x0001 && c.in_len() == 8 && c.out_len() == 8
 }
 
-fn drivercore_layout(c: &HidColl) -> bool {
+pub(super) fn drivercore_layout(c: &HidColl) -> bool {
     c.page() == 0xFFFF && c.usage() == 0x0000 && c.in_len() == 0 && c.out_len() == 0 && c.feat_len() == 65
 }
 
-fn sinowealth_layout(c: &HidColl) -> bool {
+pub(super) fn sinowealth_layout(c: &HidColl) -> bool {
     c.iface == 1 && c.page() == 0xFF00 && c.usage() == 0x0001 && c.feat_len() == 8 && c.in_len() == 0 && c.out_len() == 0
 }
 
-fn semico_layout(c: &HidColl) -> bool {
+pub(super) fn semico_layout(c: &HidColl) -> bool {
     c.iface == 0 && c.page() == 0xFF02 && c.usage() == 0x0002 && c.in_len() == 65 && c.out_len() == 65
 }
 
@@ -57,7 +57,7 @@ fn nuphy_layout(c: &HidColl) -> bool {
     c.vid == 0x19F5 && c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() == 65 && c.out_len() == 65 && c.feat_len() == 0
 }
 
-fn raigor_read(c: &HidColl) -> Option<Option<(i32, bool)>> {
+pub(super) fn raigor_read(c: &HidColl) -> Option<Option<(i32, bool)>> {
     super::raigor::read(c).map(|(percent, connected)| (connected && percent > 0).then_some((percent, false)))
 }
 

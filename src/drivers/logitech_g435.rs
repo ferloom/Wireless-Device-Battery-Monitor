@@ -178,7 +178,17 @@ fn transact(d: &HidDev, cmd: u8, body: &[u8], wait_ms: u64, want_mv: bool) -> Op
     Some(None)
 }
 
+/// One more session when the first brings no level, as the reference does: the dongle misses some.
 fn read_mv(c: &HidColl) -> Option<Option<i32>> {
+    let got = match session(c) {
+        Some(Some(mv)) => Some(Some(mv)),
+        first => session(c).or(first),
+    };
+    crate::util::debug_log(|| format!("G435 046D:0ADF: {got:?} mV"));
+    got
+}
+
+fn session(c: &HidColl) -> Option<Option<i32>> {
     let d = HidDev::open(c)?;
     transact(&d, 0x84, &[0x01], 50, false)?;
     let mut seq: u8 = 2;
@@ -193,7 +203,7 @@ fn read_mv(c: &HidColl) -> Option<Option<i32>> {
         transact(&d, 0x80, &next(CAT_WIRELESS, 1, &[GET_MODE]), 120, false)?;
         transact(&d, 0x80, &next(CAT_WIRELESS, 2, &[SET_MODE, 0x01]), 120, false)?;
         transact(&d, 0x80, &next(CAT_WIRELESS, 1, &[GET_MODE]), 120, false)?;
-        transact(&d, 0x80, &next(CAT_OTA, 1, &[0x00, 0x31]), 250, true)
+        transact(&d, 0x80, &next(CAT_OTA, 1, &[0x00, 0x31]), 600, true)
     })();
     // The session is always closed once it was opened.
     let _ = transact(&d, 0x85, &[0x02], 50, false);

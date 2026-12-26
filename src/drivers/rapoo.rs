@@ -125,9 +125,9 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// VT3 and VT7 Max: (receiver, cable, name). Report `07` on the 19-byte FF00:0002 collection as Rapoo
 /// Hub's VT_nrf54L decoder reads it, documented by the original C++ BatteryHub (GPL-3.0,
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
-/// battery or 2 charging (0 too on battery, as the VT3 Max Gen2 sends: a VT3S Max, #1288), byte 8 =
+/// battery, 2 or 3 charging (0 too on battery, as the VT3 Max Gen2 sends: a VT3S Max, #1288), byte 8 =
 /// level. Only listened to.
-const NORDIC: [(u16, u16, &str); 23] = [
+const NORDIC: [(u16, u16, &str); 68] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -144,6 +144,7 @@ const NORDIC: [(u16, u16, &str); 23] = [
     (0x1B06, 0x4B06, "Rapoo VT3 Max V2"),
     (0x1462, 0x4662, "Rapoo VT3 V2"), // #890, the reporter's frames
     (0x1464, 0x4664, "Rapoo VT3S V2"), // #647, frames captured live on the mouse
+    (0x144B, 0x464B, "Rapoo VT3S Max V2"), // #1312, three frames from its owner; bytes 13..14 name 464B
     (0x1460, 0x4660, "Rapoo mouse"), // #1078, the reporter's capture; bytes 13..14 name 4660
     // A 13-byte FF00:0002 with the same report; no cable id known (the original C++ BatteryHub 1.1.3,
     // from a report; not tried on hardware).
@@ -152,20 +153,68 @@ const NORDIC: [(u16, u16, &str); 23] = [
     // battery, 85 % and 100 % while charging); bytes 13..14 name 46A5.
     (0x14A5, 0x46A5, "Rapoo VT3 Pro V2"),
     // The VT9 Pro V2 receiver (#1174): the same 19-byte FF00:0002 collection beside FF00:000E..0012 as the 14A5;
-    // no cable id known, not tried on hardware.
-    (0x14A9, 0x0000, "Rapoo VT9 Pro V2"),
-    // The VT0 Air MAX receiver (Discord device request): the same 19-byte FF00:0002 collection; not tried on hardware.
-    (0x14A1, 0x0000, "Rapoo VT0 Air MAX"),
+    // not tried on hardware.
+    (0x14A9, 0x46A9, "Rapoo VT9 Pro V2"),
+    // The VT0 Air MAX receiver (Discord device request): the same 19-byte FF00:0002 collection. Its owner reads it (#1136)
+    // and names the cable.
+    (0x14A1, 0x46A1, "Rapoo VT0 Air MAX"),
     // Device requests with the same 19-byte FF00:0002 collection; not tried on hardware.
-    (0x1B0C, 0x0000, "Rapoo VT3 Air MAX V2"),
-    (0x1B20, 0x0000, "Rapoo VT2 RT V2"),
+    (0x1B0C, 0x4B0C, "Rapoo VT3 Air MAX V2"),
+    (0x1B20, 0x4B20, "Rapoo VT2 RT V2"),
+    // The first by its owner's captures (#1372). The rest are the other models of Rapoo Hub's own list, as
+    // BatteryTray (MIT, passive_mice.rs) and HaloBattery (MIT) have them; not tried on hardware.
+    (0x146D, 0x466D, "Rapoo VT3 Max Master V2"),
+    (0x146E, 0x466E, "Rapoo VT3S Max Master V2"),
+    (0x144A, 0x464A, "Rapoo VT0 Max Master"),
+    (0x1B0A, 0x4B0A, "Rapoo VT1S Max V2"),
+    (0x146A, 0x466A, "Rapoo VT1S V2"),
+    (0x1B12, 0x4B12, "Rapoo VT2 Air MAX V2"),
+    (0x1475, 0x4675, "Rapoo VT2 Max Master V2"),
+    (0x1B09, 0x4B09, "Rapoo VT2 Max V2"),
+    (0x1468, 0x4668, "Rapoo VT2 V2"),
+    (0x14A4, 0x46A4, "Rapoo VT2K Max"),
+    (0x1B13, 0x4B13, "Rapoo VT2S Air MAX V2"),
+    (0x1476, 0x4676, "Rapoo VT2S Max Master V2"),
+    (0x1B04, 0x4B04, "Rapoo VT2S Max V2"),
+    (0x145D, 0x465D, "Rapoo VT2S V2"),
+    (0x14A2, 0x46A2, "Rapoo VT3S Air MAX"),
+    (0x1B0D, 0x4B0D, "Rapoo VT3S Air MAX V2"),
+    (0x1B07, 0x4B07, "Rapoo VT3S Max V2"),
+    (0x14A6, 0x46A6, "Rapoo VT3S Pro V2"),
+    (0x1B14, 0x4B14, "Rapoo VT4 Air MAX V2"),
+    (0x1477, 0x4677, "Rapoo VT4 Max Master V2"),
+    (0x1B03, 0x4B03, "Rapoo VT4 Max V2"),
+    (0x145B, 0x465B, "Rapoo VT4 V2"),
+    (0x1451, 0x4651, "Rapoo VT6"),
+    (0x1452, 0x4652, "Rapoo VT6 Max"),
+    // More of the same list, from Octans' table (facts only); not tried on hardware.
+    (0x14A7, 0x46A7, "Rapoo VT7 Pro V2"),
+    (0x14A8, 0x46A8, "Rapoo VT7S Pro V2"),
+    (0x1B0E, 0x4B0E, "Rapoo VT7 Air MAX V2"),
+    (0x1B02, 0x4B02, "Rapoo VT7S Max V2"),
+    (0x1B05, 0x4B05, "Rapoo VT7 Max V2"),
+    (0x1470, 0x4670, "Rapoo VT7 Max Master V2"),
+    (0x1B08, 0x4B08, "Rapoo VT9 Max V2"),
+    (0x1473, 0x4673, "Rapoo VT9 Max Master V2"),
+    (0x1459, 0x4659, "Rapoo VT7S V2"),
+    (0x1B15, 0x4B15, "Rapoo VT8 Air MAX V2"),
+    (0x1B10, 0x4B10, "Rapoo VT9 Air MAX V2"),
+    (0x1B0F, 0x4B0F, "Rapoo VT7S Air MAX V2"),
+    (0x1B11, 0x4B11, "Rapoo VT9S Air MAX V2"),
+    (0x1471, 0x4671, "Rapoo VT7S Max Master V2"),
+    (0x146C, 0x466C, "Rapoo VT8 V2"),
+    (0x1B0B, 0x4B0B, "Rapoo VT8 Max V2"),
+    (0x1478, 0x4678, "Rapoo VT8 Max Master V2"),
+    (0x1453, 0x4653, "Rapoo VT9S V2"),
+    (0x14AA, 0x46AA, "Rapoo VT9S Pro V2"),
+    (0x1B01, 0x4B01, "Rapoo VT9S Max V2"),
 ];
 
 /// `(percent, charging)` from a VT_nrf54L status report.
 pub fn decode_nordic(r: &[u8]) -> Option<(i32, bool)> {
     // State 0 is "on battery" as well: a VT3S Max on 24AE:1421 sends it while discharging (#1288),
     // the same tolerance decode_status has for the VT3 Max Gen2.
-    (r.len() >= 9 && r[0] == STATUS_ID && r[1] & 0x0F <= 2 && r[7] <= 2 && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] == 2))
+    (r.len() >= 9 && r[0] == STATUS_ID && r[1] & 0x0F <= 2 && r[7] <= 3 && (1..=100).contains(&r[8])).then(|| (r[8] as i32, r[7] >= 2))
 }
 
 /// `(percent, charging)` from a VT7 Gen-2 status report.
@@ -311,32 +360,34 @@ fn poll_all_pushed(ctx: &mut PollContext, quick: bool) {
     }
 }
 
+/// The Bloody R36 answers the VT3SE's exchange on its own receiver (myfinder-device-battery, AGPL,
+/// facts only); not confirmed.
+const TRIGGERED: [((u16, u16), &str, &str); 2] = [((VID, VT3SE), "rapoo:vt3se", "Rapoo VT3SE"), ((0x1956, 0x3001), "bloody:r36", "Bloody R36")];
+
 fn poll_vt3se(ctx: &mut PollContext, quick: bool) {
-    if ctx.is_claimed(VID, VT3SE) {
-        return;
+    for ((vid, pid), key, name) in TRIGGERED {
+        if ctx.is_claimed(vid, pid) {
+            continue;
+        }
+        let inputs = ctx.find(vid, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.in_len() >= 8);
+        let triggers = ctx.find(vid, pid, |c| c.page() == 0xFF02 && c.usage() == 0x0001 && c.feat_len() == TRIGGER.len() as u16);
+        let ms = if quick { VT3SE_QUICK_MS } else { VT3SE_REPLY_MS };
+        let Some(percent) = paired(&inputs, &triggers).iter().find_map(|(input, trigger)| read_vt3se(input, trigger, ms)) else { continue };
+        ctx.add(
+            DeviceStatus {
+                key: key.into(),
+                name: name.into(),
+                kind: DeviceKind::Mouse,
+                via: "2.4 GHz receiver".into(),
+                hw: Some((vid, pid)),
+                grace_sec: 1800,
+                percent,
+                ..Default::default()
+            },
+            vid,
+            pid,
+        );
     }
-    let inputs = ctx.find(VID, VT3SE, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.in_len() >= 8);
-    let triggers = ctx.find(VID, VT3SE, |c| c.page() == 0xFF02 && c.usage() == 0x0001 && c.feat_len() == TRIGGER.len() as u16);
-    let pairs = paired(&inputs, &triggers);
-    if pairs.is_empty() {
-        return;
-    }
-    let ms = if quick { VT3SE_QUICK_MS } else { VT3SE_REPLY_MS };
-    let Some(percent) = pairs.iter().find_map(|(input, trigger)| read_vt3se(input, trigger, ms)) else { return };
-    ctx.add(
-        DeviceStatus {
-            key: "rapoo:vt3se".into(),
-            name: "Rapoo VT3SE".into(),
-            kind: DeviceKind::Mouse,
-            via: "2.4 GHz receiver".into(),
-            hw: Some((VID, VT3SE)),
-            grace_sec: 1800,
-            percent,
-            ..Default::default()
-        },
-        VID,
-        VT3SE,
-    );
 }
 
 pub fn is_live_listener(vid: u16, pid: u16) -> bool {
@@ -611,7 +662,8 @@ mod tests {
     fn nordic_reports() {
         assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 1, 64]), Some((64, false)));
         assert_eq!(decode_nordic(&[7, 0x02, 0, 0, 0, 0, 0, 2, 100]), Some((100, true)));
-        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 3, 64]), None); // state not valid
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 3, 64]), Some((64, true)));
+        assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 4, 64]), None); // state not valid
         assert_eq!(decode_nordic(&[7, 0x23, 0, 0, 0, 0, 0, 1, 64]), None); // unknown link
         assert_eq!(decode_nordic(&[7, 0x20, 0, 0, 0, 0, 0, 1, 101]), None);
         assert_eq!(decode_nordic(&frame(50)), None);

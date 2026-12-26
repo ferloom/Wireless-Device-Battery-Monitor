@@ -159,6 +159,12 @@ fn poll_orbital(ctx: &mut PollContext) {
     ctx.add(status, VID, pid);
 }
 
+/// The receiver query for other mice of this platform; the M3 PRO Max answers with opcode 8E.
+pub(crate) fn read(c: &HidColl) -> Option<(i32, bool)> {
+    let d = HidDev::open(c)?;
+    read_report(&d, OP_RECEIVER, |r| level(r, OP_RECEIVER).or_else(|| orbital_level(r, OP_RECEIVER).map(|o| (o.percent, o.charging || o.full))))
+}
+
 pub fn poll(ctx: &mut PollContext) {
     poll_orbital(ctx);
     let cables = ctx.find(VID, CABLE, matching);

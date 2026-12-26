@@ -13,14 +13,20 @@
 //!            several reports, and queued ones are drained first (the original's 1.1.3, from a user
 //!            who debugged it on an AKG)
 //!
+//! The JBL Smart Tx (0ECB:214B, Tour Pro 3) has the same layout, and its owner reports that the original
+//! reads it, which it does with this query.
+//!
 //! There is no charging flag. Not confirmed on hardware here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::sleep_ms;
 
-/// (vid, pid, key, name)
-const MODELS: [(u16, u16, &str, &str); 2] =
-    [(0x3738, 0x0072, "endorfy:viro", "ENDORFY Viro Wireless"), (0x0ECB, 0x20D9, "akg:20d9", "AKG N9 Hybrid")];
+/// (vid, pid, key, name, kind)
+const MODELS: [(u16, u16, &str, &str, DeviceKind); 3] = [
+    (0x3738, 0x0072, "endorfy:viro", "ENDORFY Viro Wireless", DeviceKind::Headset),
+    (0x0ECB, 0x20D9, "akg:20d9", "AKG N9 Hybrid", DeviceKind::Headset),
+    (0x0ECB, 0x214B, "jbl:214b", "JBL Smart Tx", DeviceKind::Earbuds),
+];
 const LEN: u16 = 62;
 const IN_REPORT: u8 = 0x07;
 const REQUEST: [u8; 10] = [0x06, 0x07, 0x80, 0x05, 0x5A, 0x03, 0x00, 0xD6, 0x0C, 0x00];
@@ -101,12 +107,12 @@ fn read(c: &HidColl) -> Option<i32> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for (vid, pid, key, name) in MODELS {
-        poll_model(ctx, vid, pid, key, name);
+    for (vid, pid, key, name, kind) in MODELS {
+        poll_model(ctx, vid, pid, key, name, kind);
     }
 }
 
-fn poll_model(ctx: &mut PollContext, vid: u16, pid: u16, key: &str, name: &str) {
+fn poll_model(ctx: &mut PollContext, vid: u16, pid: u16, key: &str, name: &str, kind: DeviceKind) {
     if ctx.is_claimed(vid, pid) {
         return;
     }
@@ -121,7 +127,7 @@ fn poll_model(ctx: &mut PollContext, vid: u16, pid: u16, key: &str, name: &str) 
     let s = DeviceStatus {
         key: key.into(),
         name: name.into(),
-        kind: DeviceKind::Headset,
+        kind,
         via: "2.4 GHz dongle".into(),
         hw: Some((vid, pid)),
         // Multipoint and Bluetooth source switches leave a dongle without answers for a while.

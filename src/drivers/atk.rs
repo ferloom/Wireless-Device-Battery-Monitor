@@ -8,6 +8,7 @@
 //! collection (usage page FF05, usage 0001, 64-byte output report 08):
 //!
 //!   request  08 SS 72 02 00 01 CC 01 | 00 ...     SS = sum of bytes 2..63; target 01 = the mouse
+//!                                                 behind a receiver, 00 = the mouse on its cable
 //!            CC 07 = battery level, 0F = charging flag
 //!   reply    08 72 ST QQ 00 CC 01 VV ...          ST FF = error; VV = value (level 0..100 / 1 charging)
 //!
@@ -22,21 +23,21 @@ use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x373B;
 const NANO_DONGLE: u16 = 0x1216;
-/// The NANO dongle, and the Nearlink ids with the same collections (FF05:0001): the ATK A9 PLUS 2.0 NK
-/// (1263), A9 Pro Max 2.0 NK (1264) and VXE R1 SE+ (12DC), as OpenMouse's ATK catalog lists them
-/// (not tried on hardware). 133F is a VXE R1 SE+ "1k dongle" reported with the same collections (#1134).
-const IDS: [u16; 5] = [NANO_DONGLE, 0x1263, 0x1264, 0x12DC, 0x133F];
+/// The NANO dongle, and the Nearlink ids with the same collections (FF05:0001). More of them, and the
+/// mice on their own cables, are in known_receivers.rs. 11DC is the "NK mouse 8K NANO dongle", whose owner captured this exchange
+/// (#417). 133F is a VXE R1 SE+ "1k dongle" reported with the same collections (#1134).
+const IDS: [u16; 3] = [NANO_DONGLE, 0x133F, 0x11DC];
 pub const CMD_LEVEL: u8 = 0x07;
 pub const CMD_CHARGING: u8 = 0x0F;
 const REPLY_MS: u64 = 700;
 const ASLEEP_QUERY_EVERY: Duration = Duration::from_secs(60);
 
-pub fn request(cmd: u8) -> [u8; 64] {
+pub fn request(cmd: u8, target: u8) -> [u8; 64] {
     let mut r = [0u8; 64];
     r[0] = 0x08;
     r[2] = 0x72;
     r[3] = 0x02;
-    r[5] = 0x01;
+    r[5] = target;
     r[6] = cmd;
     r[7] = 0x01;
     r[1] = r[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
@@ -51,9 +52,9 @@ pub fn parse(r: &[u8], cmd: u8) -> Option<Option<u8>> {
     Some((r[2] != 0xFF).then_some(r[7]))
 }
 
-fn query(d: &HidDev, cmd: u8) -> Option<u8> {
+fn query(d: &HidDev, cmd: u8, target: u8) -> Option<u8> {
     d.flush();
-    if !d.write(&request(cmd)) {
+    if !d.write(&request(cmd, target)) {
         return None;
     }
     let end = Deadline::in_ms(REPLY_MS);
@@ -65,10 +66,10 @@ fn query(d: &HidDev, cmd: u8) -> Option<u8> {
     None
 }
 
-fn read(c: &HidColl) -> Option<(i32, bool)> {
+pub(crate) fn read(c: &HidColl, target: u8) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
-    let level = query(&d, CMD_LEVEL).filter(|l| (1..=100).contains(l))?;
-    Some((level as i32, query(&d, CMD_CHARGING) == Some(1)))
+    let level = query(&d, CMD_LEVEL, target).filter(|l| (1..=100).contains(l))?;
+    Some((level as i32, query(&d, CMD_CHARGING, target) == Some(1)))
 }
 
 static NEXT_TRY: Mutex<Option<Instant>> = Mutex::new(None);
@@ -87,7 +88,7 @@ pub fn poll(ctx: &mut PollContext) {
     if next.is_some_and(|t| Instant::now() < t) {
         return;
     }
-    let Some((level, charging)) = colls.iter().find_map(read) else {
+    let Some((level, charging)) = colls.iter().find_map(|c| read(c, 1)) else {
         *next = Some(Instant::now() + ASLEEP_QUERY_EVERY);
         return;
     };
@@ -112,11 +113,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn captured_on_the_8k_dongle() {
+        assert_eq!(request(CMD_LEVEL, 1)[..8], [0x08, 0x7D, 0x72, 0x02, 0x00, 0x01, 0x07, 0x01]);
+        assert_eq!(parse(&[0x08, 0x72, 0x00, 0x05, 0x00, 0x07, 0x01, 0x5B, 0xB3, 0x10], CMD_LEVEL), Some(Some(91)));
+    }
+
+    #[test]
     fn request_frames() {
-        let r = request(CMD_LEVEL);
+        let r = request(CMD_LEVEL, 1);
         assert_eq!(&r[..8], &[0x08, 0x7D, 0x72, 0x02, 0x00, 0x01, 0x07, 0x01]);
         assert!(r[8..].iter().all(|&b| b == 0));
-        assert_eq!(request(CMD_CHARGING)[1], 0x85);
+        assert_eq!(request(CMD_CHARGING, 1)[1], 0x85);
+        assert_eq!(request(CMD_LEVEL, 0)[..8], [0x08, 0x7C, 0x72, 0x02, 0x00, 0x00, 0x07, 0x01]); // on its cable
     }
 
     #[test]
@@ -129,7 +137,7 @@ mod tests {
     #[test]
     fn not_replies() {
         assert_eq!(parse(&[0x08, 0x72, 0x00, 0x05, 0x00, 0x0F, 0x01, 1], CMD_LEVEL), None); // other command
-        assert_eq!(parse(&request(CMD_LEVEL), CMD_LEVEL), None); // echo of the request
+        assert_eq!(parse(&request(CMD_LEVEL, 1), CMD_LEVEL), None); // echo of the request
         assert_eq!(parse(&[0x09, 0x72, 0x00, 0x05, 0x00, 0x07, 0x01, 50], CMD_LEVEL), None);
         assert_eq!(parse(&[0x08, 0x72, 0x00], CMD_LEVEL), None);
     }
