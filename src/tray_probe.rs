@@ -370,6 +370,17 @@ pub fn icons_end(bar: HWND, bar_rect: RECT, limit: i32, exclude: &[(i32, i32)], 
     Some(last_item_end(&v, bar_rect.left, limit, &skip))
 }
 
+/// Whether `bar` shows the Windows Widgets (weather) button. None until the first answer.
+pub fn has_widgets_button(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -> Option<bool> {
+    items(bar, bar_rect, notify, msg, max_age)?;
+    Some(LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(bar.0 as isize))?.widgets.iter().any(|w| w.1 > w.0))
+}
+
+/// Whether `bar` is drawn by Windows 11 (see `taskbar_elements`).
+pub fn has_island(bar: HWND) -> bool {
+    unsafe { FindWindowExW(Some(bar), None, ISLAND, None) }.is_ok_and(|h| !h.0.is_null())
+}
+
 /// Whether a taskbar element (automation id, class) is the Windows Widgets button.
 fn is_widgets_button(id: &str, class: &str) -> bool {
     matches!(id, "WidgetsButton" | "AugmentedEntryPointButton") || matches!(class, "AugmentedEntryPointButton" | "Taskbar.AugmentedEntryPointButton")

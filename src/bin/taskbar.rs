@@ -12,6 +12,8 @@ mod bar_space;
 use bar_space::{child_x, flipped, from_bar, mirrored, on_screen, point_on, rect_on, side_name, to_bar};
 #[path = "taskbar/menu_session.rs"]
 mod menu_session;
+#[path = "taskbar/protocol.rs"]
+mod protocol;
 #[path = "taskbar/sections.rs"]
 mod sections;
 #[path = "taskbar/preferences.rs"]
@@ -103,6 +105,8 @@ const WM_NOISE_DONE: u32 = WM_APP + 38;
 const WM_MOUSE_SETTING_DONE: u32 = WM_APP + 36;
 /// A background listener received the first reading or a level/charging change.
 const WM_RAPOO_PUSH: u32 = WM_APP + 35;
+/// The Taskbar Widgets protocol has another place for the widgets beside the clock (protocol.rs).
+const WM_SPOT: u32 = WM_APP + 55;
 
 thread_local! {
     /// The dashboard whose action is running: it owns the dialogs that action opens, so they show
@@ -1065,6 +1069,8 @@ struct App {
     sensor_tray: RefCell<HashSet<isize>>,
     /// Width a squeezed widget would have in the style the user chose.
     full_w: HashMap<isize, i32>,
+    /// Shares the room beside the clock with other programs' widgets.
+    protocol: Option<protocol::Protocol>,
     /// (strip's screen x, tries) to have a segmented taskbar take the strip in (#850).
     segment_tries: (i32, u32),
     /// The notification area's left edge and when it was last there (`hold_tray_edge`).
@@ -4017,10 +4023,24 @@ impl App {
         let key = strip.0 as isize;
         let squeezed = self.squeezed.borrow().contains_key(&key);
         let shown = unsafe { IsWindowVisible(strip).as_bool() };
-        let fits = self.fits_at(bar, br, left, top, w, right, lay, shown)?;
+        // The protocol gives all widgets beside the clock one place: room for all as chosen, or
+        // for all as rings.
+        let whole = match if lay.side == SIDE_RIGHT { self.spot(bar) } else { protocol::Spot::Unknown } {
+            protocol::Spot::Hidden => return Some(false),
+            protocol::Spot::At { whole, .. } => Some(whole),
+            protocol::Spot::Unknown => None,
+        };
         let lk = self.look_for_bar(bar);
-        let (now, room) = squeeze_step(!(lk.ring && !lk.ring_percent && !lk.show_bar), squeezed, fits, || {
+        let can_squeeze = !(lk.ring && !lk.ring_percent && !lk.show_bar);
+        let fits = match whole {
+            Some(whole) => whole || squeezed || !can_squeeze,
+            None => self.fits_at(bar, br, left, top, w, right, lay, shown)?,
+        };
+        let (now, room) = squeeze_step(can_squeeze, squeezed, fits, || {
             if !squeezed {
+                if whole.is_some() {
+                    return Some(true);
+                }
                 if self.is_sensor(strip) {
                     return Some(true);
                 }
@@ -4032,6 +4052,9 @@ impl App {
             // REGROW_AFTER instead of redrawing itself in a loop.
             if self.squeezed.borrow().get(&key).is_some_and(|since| since.elapsed() < REGROW_AFTER) {
                 return Some(false);
+            }
+            if whole.is_some() {
+                return whole;
             }
             let &full = self.full_w.get(&key)?;
             // `shown` false: only a real answer lets it grow again.
@@ -5089,6 +5112,10 @@ impl App {
                 held_x(lay.free_x, lay.dock, w, (&with_ends(self.icon_spans(bar, br), to_client(right), gap), to_client(right)), s).clamp(gap, (to_client(right) - w - gap / 3).max(gap))
             }
             _ => {
+                // Other programs' widgets are taken into account already.
+                if let protocol::Spot::At { gap, .. } = self.spot(bar) {
+                    return Some(to_client(right) - gap - w);
+                }
                 let mut left = to_client(right) - w - (2.0 * s) as i32;
                 // Optional extra gap (DPI-independent px), e.g. to sit next to another taskbar widget.
                 if lay.offset > 0 {
@@ -5346,6 +5373,92 @@ impl App {
             }
         }
         self.widget_left(bar, br, right, w, s, lay)
+    }
+
+    /// Where the protocol puts the widgets beside the clock of `bar`.
+    fn spot(&self, bar: HWND) -> protocol::Spot {
+        self.protocol.as_ref().map_or(protocol::Spot::Unknown, |p| p.spot(bar))
+    }
+
+    /// Tells the protocol how wide the widgets beside the clocks are.
+    fn sync_protocol(&mut self) {
+        // A menu is open: nothing moves now. Turning into rings or back: not drawn yet, so the
+        // widths are still the old ones (WM_RESQUEEZE).
+        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || !self.resqueezed.borrow().is_empty() {
+            return;
+        }
+        let wants = self.protocol_wants().unwrap_or_default();
+        if self.protocol.is_none() && !wants.is_empty() {
+            self.protocol = Some(protocol::Protocol::start(self.main, WM_SPOT));
+        }
+        if let Some(p) = &self.protocol {
+            p.set_wants(wants);
+        }
+    }
+
+    /// Our widgets on each taskbar as one block: its width as chosen and as rings. None when some
+    /// widget is not simply next to the clock. Other programs then step around our windows as they
+    /// do around any other; while we take part they don't look at them.
+    fn protocol_wants(&mut self) -> Option<protocol::Wants> {
+        if self.fallback || self.icons_mode || self.use_tray_space || self.strip_popup || self.strip.0.is_null() {
+            return None;
+        }
+        let main = (!self.primary_hidden).then_some((self.taskbar, self.strip));
+        let mut wants = protocol::Wants::new();
+        for (bar, devices) in main.into_iter().chain(self.mirrors.clone()) {
+            let mut br = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(bar, &mut br);
+            }
+            if br.bottom - br.top > br.right - br.left {
+                continue;
+            }
+            // Windows 11's own taskbar only. With its icons on the left the weather button stands
+            // by the clock, which the protocol knows no place beside.
+            if !batteryhub::tray_probe::has_island(bar)
+                || segmented(bar)
+                || mirrored(bar)
+                || (!taskbar_centred() && batteryhub::tray_probe::has_widgets_button(bar, br, self.main, WM_TRAY_PROBED, ROOM_AGE)?)
+            {
+                return None;
+            }
+            let look = self.look_for_bar(bar);
+            let can_squeeze = !(look.ring && !look.ring_percent && !look.show_bar);
+            let (mut full, mut rings, mut count) = (0, 0, 0);
+            let others: Vec<HWND> = self.sensor_strips.iter().filter(|m| m.0 == bar).map(|m| m.1).collect();
+            for strip in std::iter::once(devices).chain(others) {
+                let w = self.view(strip).map_or(0, |v| v.size.cx);
+                // One pixel wide when it shows nothing.
+                if w <= 1 || float::is_out(self, strip) || self.view(strip).is_some_and(|v| v.gone) {
+                    continue;
+                }
+                let lay = self.layout_of(strip);
+                if lay.side != SIDE_RIGHT || lay.offset > 0 {
+                    return None;
+                }
+                let key = strip.0 as isize;
+                if self.squeezed.borrow().contains_key(&key) {
+                    full += self.full_w.get(&key).copied().unwrap_or(w);
+                    rings += w;
+                } else {
+                    full += w;
+                    rings += if can_squeeze { self.ring_width(strip, bar, look.clone())? } else { w };
+                }
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            // spot_left keeps this much between the devices' widget and the others.
+            let gap = if count > 1 { (4.0 * bar_scale(bar)) as i32 } else { 0 };
+            let dpi = unsafe { GetDpiForWindow(bar) };
+            let (full, rings) = (protocol::logical(full + gap, dpi), protocol::logical(rings + gap, dpi));
+            if full > protocol::MAX_WIDTH {
+                return None;
+            }
+            wants.insert(bar.0 as isize, (full, rings.min(full)));
+        }
+        Some(wants)
     }
 
     /// The place of the sensor widget `strip` in the order of the readings.
@@ -5623,6 +5736,7 @@ impl App {
             if !self.fallback {
                 self.set_fallback(true);
             }
+            self.sync_protocol();
             return;
         }
         if self.ensure_strip() {
@@ -5639,6 +5753,7 @@ impl App {
                 self.place();
             }
             self.sync_mirrors();
+            self.sync_protocol();
             self.sync_crowded();
             self.sync_app_icon();
             self.keep_reveal_edges();
@@ -5647,6 +5762,7 @@ impl App {
             if self.fail_ticks >= FALLBACK_AFTER_TICKS {
                 self.set_fallback(true);
             }
+            self.sync_protocol();
         }
     }
 
@@ -6299,15 +6415,21 @@ impl App {
             // The next place to try: by the clock, left, by the icons, and last the notification area.
             let fallen = self.fell_right.borrow().get(&(strip.0 as isize)).copied().unwrap_or(0);
             let last = if self.device_strips.get(&(strip.0 as isize)).is_some_and(|k| !k.starts_with("addon:")) { 1 } else { 4 };
-            if !room && sensor && fallen < last {
+            // Hidden by the protocol: elsewhere it would take us out of the protocol again.
+            let hidden = lay.side == SIDE_RIGHT && self.spot(bar) == protocol::Spot::Hidden;
+            if !room && sensor && !hidden && fallen < last {
                 self.fell_right.borrow_mut().insert(strip.0 as isize, fallen + 1);
                 return true;
             }
-            if !room && sensor && float::jump_out(self, bar, strip, left) {
+            if !room && sensor && !hidden && float::jump_out(self, bar, strip, left) {
                 return false;
             }
             if !room {
-                if sensor && fallen == 4 {
+                if hidden {
+                    if self.device_strips.contains_key(&(strip.0 as isize)) {
+                        self.sensor_tray.borrow_mut().insert(strip.0 as isize);
+                    }
+                } else if sensor && fallen == 4 {
                     self.sensor_tray.borrow_mut().insert(strip.0 as isize);
                 } else if sensor && fallen == last {
                     // A device's: its own place is tried again at the next tick, an icon until then.
@@ -6710,7 +6832,7 @@ impl App {
             } else {
                 let since = *self.no_room_since.get_or_insert_with(Instant::now);
                 let shown = IsWindowVisible(self.strip).as_bool() && !self.leaving(self.strip);
-                if !(shown && since.elapsed() < NO_ROOM_GRACE) {
+                if !(shown && since.elapsed() < NO_ROOM_GRACE) || (lay.side == SIDE_RIGHT && self.spot(self.taskbar) == protocol::Spot::Hidden) {
                     self.glides.borrow_mut().retain(|g| g.strip != self.strip);
                     self.last_place = Default::default();
                     // Pops out (the same animation as everywhere else), then hides.
@@ -13981,6 +14103,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                             a.start_pop(strip, false);
                         }
                     }
+                    a.sync_protocol();
                 });
                 LRESULT(0)
             }
@@ -14263,6 +14386,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 });
                 LRESULT(0)
             }
+            WM_SPOT => {
+                with_app(|a| {
+                    a.place();
+                    a.sync_mirrors();
+                    a.sync_protocol();
+                });
+                LRESULT(0)
+            }
             WM_SHOW_UPDATED => {
                 // Shown outside the timer handler, so the app is not borrowed while the box is open.
                 if let Some(text) = batteryhub::window_results::take::<String>(hwnd, msg, wp) {
@@ -14477,6 +14608,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     for (_, f) in a.ring_fonts.drain(..) {
                         let _ = DeleteObject(HGDIOBJ(f.0));
                     }
+                    a.protocol = None;
                 });
                 PostQuitMessage(0);
                 LRESULT(0)
