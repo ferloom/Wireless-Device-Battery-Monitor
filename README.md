@@ -63,6 +63,7 @@ Extra widgets that you switch on only if you want them.
 - **Components:** CPU, GPU, RAM, network, disks and temperatures.
 - **Microphone:** mute and unmute with a click.
 - **Ping:** the ping of your servers, by [KimberlyWay](https://github.com/KimberlyWay).
+- **SoundSwap:** switch audio playback and recording devices from the taskbar, with a macOS-style device manager, by [SkyblueeeLabs](https://github.com/SkyblueeeLabs).
 
 <p align="center"><img src="res/screenshot-music.png" width="640" alt="The looks of the music widget off the taskbar, with the lyrics of the song"></p>
 
@@ -121,7 +122,8 @@ BatteryHub is made in our spare time. A tip is always voluntary, and it lets fer
 <td align="center" width="190"><b>Claude</b><br><sub>AI developer (Anthropic)</sub></td>
 </tr>
 <tr>
-<td align="center" colspan="4"><a href="https://github.com/KimberlyWay"><img src="https://github.com/KimberlyWay.png?size=96" width="64" height="64" alt="KimberlyWay"><br><b>KimberlyWay</b></a><br><sub>Author of the Ping add-on</sub></td>
+<td align="center" colspan="2"><a href="https://github.com/KimberlyWay"><img src="https://github.com/KimberlyWay.png?size=96" width="64" height="64" alt="KimberlyWay"><br><b>KimberlyWay</b></a><br><sub>Author of the Ping add-on</sub></td>
+<td align="center" colspan="2"><a href="https://github.com/SkyblueeeLabs"><img src="https://github.com/SkyblueeeLabs.png?size=96" width="64" height="64" alt="SkyblueeeLabs"><br><b>SkyblueeeLabs</b></a><br><sub>Author of the SoundSwap add-on</sub></td>
 </tr>
 </table>
 
