@@ -331,7 +331,7 @@ impl FamilyDriver for CompXFlashDriver {
             polling_writable: true,
             host_control: None,
             dpi_stages_max: 5,
-            lift_off_levels: vec![1, 3], // 1 mm / 2 mm
+            lift_off_levels: if ultra { vec![1, 2, 3] } else { vec![1, 3] }, // PAW3950 Ultra: 11 codes (0.7-1.7 mm) folded into Low / Medium / High
             auto_sleep_timeouts: if wireless && has_sleep { SLEEP_TIMEOUTS.to_vec() } else { Vec::new() },
             low_battery_thresholds: Vec::new(),
         };
@@ -392,11 +392,17 @@ impl FamilyDriver for CompXFlashDriver {
         requested.is_none_or(|r| r == got).then_some(got)
     }
 
-    fn lift_off(&self, _coll: &HidColl, io: &dyn HidIo, requested: Option<u16>) -> Option<u16> {
+    fn lift_off(&self, coll: &HidColl, io: &dyn HidIo, requested: Option<u16>) -> Option<u16> {
+        // The PAW3950 Ultra keeps 11 lift-off codes (1-11 = 0.7-1.7 mm in 0.1 mm steps); the page
+        // offers Low / Medium / High, written as the ends and the middle (1, 6, 11).
+        let ultra = ultra(coll.vid, coll.pid);
         if let Some(lvl) = requested {
-            let code = match lvl {
-                1 => 1u8,
-                3 => 2u8,
+            let code = match (ultra, lvl) {
+                (true, 1) => 1u8,
+                (true, 2) => 6,
+                (true, 3) => 11,
+                (false, 1) => 1,
+                (false, 3) => 2,
                 _ => return None,
             };
             if !write_flash(io, ADDR_LOD, &scalar_pair(code)) {
@@ -404,10 +410,20 @@ impl FamilyDriver for CompXFlashDriver {
             }
         }
         let raw = read_flash(io, ADDR_LOD, 2)?;
-        let got = match unpack_scalar(raw[0], raw[1])? {
-            1 => 1,
-            2 => 3,
-            _ => return None,
+        let code = unpack_scalar(raw[0], raw[1])?;
+        let got = if ultra {
+            match code {
+                1..=4 => 1,
+                5..=8 => 2,
+                9..=11 => 3,
+                _ => return None,
+            }
+        } else {
+            match code {
+                1 => 1,
+                2 => 3,
+                _ => return None,
+            }
         };
         requested.is_none_or(|r| r == got).then_some(got)
     }
@@ -542,5 +558,47 @@ mod tests {
         assert_eq!(DRIVER.auto_sleep(&c, &io, Some(300)), Some(300));
         let added = DRIVER.change_dpi(&c, &io, StageChange::Add(3200)).unwrap();
         assert_eq!(added.stages, vec![(1, 800), (2, 1600), (3, 3200)]);
+    }
+
+    /// The ATK X1 Ultimate 2.0 (PAW3950 Ultra) keeps 11 lift-off codes (1-11 = 0.7-1.7 mm);
+    /// the measured flash held 6 (1.2 mm) and the page shows Low / Medium / High.
+    #[test]
+    fn compx_flash_ultra_lift_off_maps_the_paw3950_ultra_codes() {
+        let flash = Rc::new(RefCell::new(vec![0u8; 256]));
+        {
+            let mut f = flash.borrow_mut();
+            f[0..2].copy_from_slice(&scalar_pair(0x10)); // 2000 Hz
+            f[2..4].copy_from_slice(&scalar_pair(2));
+            f[4..6].copy_from_slice(&scalar_pair(0));
+            f[0x0A..0x0C].copy_from_slice(&scalar_pair(6)); // 1.2 mm
+            f[0x0C..0x10].copy_from_slice(&encode_ultra_stage(800).unwrap());
+            f[0x10..0x14].copy_from_slice(&encode_ultra_stage(1600).unwrap());
+        }
+        let flash_c = Rc::clone(&flash);
+        let io = MockHid::new().on_feature(move |req, q| {
+            let mut f = flash_c.borrow_mut();
+            let cmd = req[1];
+            let addr = usize::from(u16::from_be_bytes([req[3], req[4]]));
+            let len = usize::from(req[5]);
+            let mut r = vec![0u8; 17];
+            r[0] = REPORT_RESP;
+            r[1] = cmd;
+            r[4] = (addr & 0xFF) as u8;
+            r[5] = len as u8;
+            match cmd {
+                CMD_READ_FLASH => r[6..6 + len].copy_from_slice(&f[addr..addr + len]),
+                CMD_WRITE_FLASH => f[addr..addr + len].copy_from_slice(&req[6..6 + len]),
+                _ => {}
+            }
+            q.push_back(r);
+        });
+        let c = coll(0x373B, 0x11D9, 0xFF02, 2, 17, 17, 17);
+        let st = DRIVER.probe(&c, &io, "Wireless mouse 8k dongle-L").unwrap();
+        assert_eq!(st.caps.dpi, Some((ULTRA_DPI_MIN, ULTRA_DPI_MAX, 50)));
+        assert_eq!(st.caps.lift_off_levels, vec![1, 2, 3]);
+        assert_eq!(DRIVER.lift_off(&c, &io, None), Some(2)); // 6 = 1.2 mm
+        assert_eq!(DRIVER.lift_off(&c, &io, Some(3)), Some(3));
+        assert_eq!(DRIVER.lift_off(&c, &io, None), Some(3));
+        assert_eq!(DRIVER.lift_off(&c, &io, Some(1)), Some(1));
     }
 }
