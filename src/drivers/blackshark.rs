@@ -25,11 +25,12 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::hex4;
 
 const VID: u16 = 0x1532;
-/// (dongle, cable, name). The V3 Pro ids (and the Xbox edition's) take the same query: OpenRazer
-/// PR #2794 documents it on the V3 Pro, as the original C++ BatteryHub reads them (#858).
-const MODELS: [(u16, u16, &str); 4] = [
+/// (dongle, cable, name). The V3 Pro editions use the same battery query (OpenRazer
+/// PR #2794, #858). Confirmed on the PlayStation receiver; its cable is untested.
+const MODELS: [(u16, u16, &str); 5] = [
     (0x057A, 0x0579, "Razer BlackShark V3"),
     (0x0577, 0x0576, "Razer BlackShark V3 Pro"),
+    (0x101B, 0x101C, "Razer BlackShark V3 Pro for PlayStation"),
     (0x0A55, 0x0A4E, "Razer BlackShark V3 Pro for Xbox"),
     (0x0A58, 0x0A51, "Razer BlackShark V3 for Xbox"),
 ];
@@ -190,9 +191,13 @@ fn listener(c: HidColl, is_dongle: bool) {
     }
 }
 
+fn model(pid: u16) -> Option<(u16, u16, &'static str)> {
+    MODELS.iter().copied().find(|m| pid == m.0 || pid == m.1)
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for (vid, pid) in ctx.products(VID) {
-        let Some(&(dongle, cable, name)) = MODELS.iter().find(|m| pid == m.0 || pid == m.1) else { continue };
+        let Some((dongle, cable, name)) = model(pid) else { continue };
         let Some(c) = ctx.find(vid, pid, |c| c.page() == 0xFF14 && c.in_len() == 64 && c.out_len() == 64).into_iter().next() else {
             continue;
         };
@@ -270,6 +275,14 @@ mod tests {
         assert_eq!(decode(&rep(0x2A, 0x00, 0x00, 1)), Some(Report::Charging(true)));
         assert_eq!(decode(&rep(0x21, 0x01, 0x01, 150)), None);
         assert_eq!(decode(&rep(0x20, 0x01, 0x01, 50)), None);
+    }
+
+    #[test]
+    fn playstation_pro_receiver_and_cable() {
+        let ps = Some((0x101B, 0x101C, "Razer BlackShark V3 Pro for PlayStation"));
+        assert_eq!(model(0x101B), ps);
+        assert_eq!(model(0x101C), ps);
+        assert_eq!(model(0x101D), None); // Bluetooth
     }
 
     #[test]
