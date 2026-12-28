@@ -9,7 +9,7 @@ use super::{
     parse_ambient, parse_auto_off, parse_balance, parse_mic, parse_sidetone, parse_volume, volume_param, with_serial,
 };
 use crate::drivers::atk_serial::Serial;
-use crate::drivers::sony_mdr::noise::{Caps, Error, Mode, Reading};
+use crate::drivers::sony_mdr::noise::{Error, Mode, Reading};
 use crate::drivers::sony_mdr::owner::Reply;
 use crate::util::Deadline;
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
@@ -322,7 +322,7 @@ fn read_all(s: &Serial) -> Answer {
 }
 
 fn noise(wanted: Option<Mode>) -> Reply {
-    let caps = Some(Caps::inzone());
+    let caps = Some(super::caps());
     let result = with_serial(|s| Some(noise_on(s, wanted))).unwrap_or(Err(Error::Unavailable));
     Reply { result, caps }
 }

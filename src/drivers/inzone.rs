@@ -23,6 +23,7 @@
 //!   0x21 headphone volume   [mute, value, percent]               value 0-30
 //!   0x22 game/chat balance  [value]                              0-100
 //!   0x23 sidetone           [value, percent]                     value 0-10
+//!   0x24 microphone mute    [mute, value, percent]               mute 0 or 1 (the boom switch)
 //!   0x41 ambient setting    [mode, level, percent, voice focus]
 //!                           mode 0 off, 1 noise cancelling, 2 ambient sound; level 1-20
 //!   0x81 auto power off     [minutes]                            0 (never), 5, 15, 30, 60, 180
@@ -36,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::drivers::atk_serial::{Serial, com_ports};
+use crate::drivers::sony_mdr::Version;
 use crate::drivers::sony_mdr::noise::{Caps, Mode, Reading};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
@@ -68,6 +70,12 @@ pub const EID_SIDETONE: u8 = 0x23;
 pub const EID_MIC: u8 = 0x24;
 pub const EID_AMBIENT: u8 = 0x41;
 pub const EID_AUTO_OFF: u8 = 0x81;
+/// The noise control's type: the HCI event the ambient setting is read and set with (`0x41`).
+/// The sound page carries the dongle's headset as a V2 `Caps` of this kind (`caps()`), so the
+/// noise control that serves Sony's Bluetooth pairs serves this one too; the packets live here.
+/// The V2 is only what a `Caps` can carry: `Caps::encode` reads "V2,65,1", the prefix the
+/// dashboard knows a Sony headset with noise control by.
+pub const KIND: u8 = EID_AMBIENT;
 
 static TID: AtomicU16 = AtomicU16::new(2);
 
@@ -361,10 +369,15 @@ pub(crate) fn learned_mic(muted: Option<bool>) {
     }
 }
 
+/// What the dongle's headset can do: noise cancelling, ambient sound, voice focus (see `KIND`).
+pub fn caps() -> Caps {
+    Caps { version: Version::V2, kind: KIND, write: true }
+}
+
 /// What the dongle's headset told about its noise control: the H9 answers type 0x41, an H7 does
 /// not, so nothing is offered before that answer arrives.
 pub fn noise_caps() -> Option<Caps> {
-    AMBIENT.load(Ordering::Relaxed).then(Caps::inzone)
+    AMBIENT.load(Ordering::Relaxed).then(caps)
 }
 
 /// The device key of the dongle: the sound page and the noise channel are its.
@@ -645,5 +658,10 @@ mod tests {
         assert_eq!(parse_auto_off(&[15]), Some(15));
         assert_eq!(parse_auto_off(&[180]), Some(180));
         assert_eq!(parse_auto_off(&[7]), None);
+        // The microphone's mute flag; the two bytes after it are the firmware's 0xFF.
+        assert_eq!(parse_mic(&[0, 0xFF, 0xFF]), Some(false));
+        assert_eq!(parse_mic(&[1, 0xFF, 0xFF]), Some(true));
+        assert_eq!(parse_mic(&[2, 0xFF, 0xFF]), None);
+        assert_eq!(parse_mic(&[]), None);
     }
 }

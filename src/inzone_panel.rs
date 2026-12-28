@@ -1,9 +1,11 @@
 //! The H9's settings on the sound page, beside the noise control: headphone volume, game/chat
-//! balance, sidetone and auto power off (the first-generation H9 / H7 dongle, see drivers::inzone).
+//! balance, sidetone (off while the boom microphone is muted), the microphone's own state and
+//! auto power off; at the end the sound page's Diagnostics block (the first-generation H9 / H7
+//! dongle, see drivers::inzone).
 //!
-//! The controls are the sound page's own: the same cards, sliders and buttons. A click asks the
-//! taskbar program (the dongle's channel) or the dongle itself when it does not run, and only
-//! what the headset answers is shown.
+//! The controls are the settings pages' own (see mouse_panel.rs): segment rows, sliders, a list
+//! button and the Diagnostics bar. A click asks the taskbar program (the dongle's channel) or
+//! the dongle itself when it does not run, and only what the headset answers is shown.
 use super::*;
 use crate::drivers::inzone::settings::{self, Answer, Ask, Request, State};
 use crate::drivers::sony_mdr::noise::{Error, Mode};

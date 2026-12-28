@@ -78,12 +78,6 @@ const V2_KINDS: [(u8, u8, bool); 11] = [
 ];
 /// V1: noise cancelling with ambient sound, noise cancelling, ambient sound. ANC alone has no proven write.
 const V1_KINDS: [(u8, u8, bool); 3] = [(0x62, 0x02, true), (0x63, 0x03, true), (0x61, 0x01, false)];
-/// The INZONE headsets' noise control (H5/H9 II on their HID collection, the first H9/H7 on the
-/// dongle's serial port): one type, 0x41, `[mode, level, percent, voice focus]`, read and set on
-/// their HCI channel. It is carried as a V2 `Caps` so the same capabilities, modes and readings
-/// serve every Sony headset the program controls; its packets live in `drivers::inzone`.
-pub const INZONE: u8 = 0x41;
-
 impl Caps {
     /// From the answer to 06 00. None when it is not one.
     pub(super) fn from_functions(version: Version, reply: &[u8]) -> Option<Self> {
@@ -98,14 +92,10 @@ impl Caps {
         Some(Self { version, kind: found.map_or(0, |k| k.1), write: found.is_some_and(|k| k.2) })
     }
 
-    /// What an INZONE headset on its dongle can do: noise cancelling, ambient sound, voice focus.
-    pub const fn inzone() -> Self {
-        Self { version: Version::V2, kind: INZONE, write: true }
-    }
-
-    /// The card and the headphones tab offer the switch.
+    /// The card and the headphones tab offer the switch. The kinds are the Bluetooth pairs';
+    /// 0x41 is the INZONE headsets' own type (`drivers::inzone::KIND`).
     pub fn switchable(self) -> bool {
-        self.write && matches!((self.version, self.kind), (Version::V1, 2 | 3) | (Version::V2, 0x17 | 0x19 | 0x22 | INZONE))
+        self.write && matches!((self.version, self.kind), (Version::V1, 2 | 3) | (Version::V2, 0x17 | 0x19 | 0x22 | 0x41))
     }
 
     pub fn segments(self) -> usize {

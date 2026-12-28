@@ -697,6 +697,7 @@ fn reports() -> impl std::ops::DerefMut<Target = HashMap<String, String>> {
 
 /// Cache only. No worker submission, connection, disk lookup or SET command.
 pub fn report(key: &str) -> String {
+    // Routing: the dongle's headset (drivers::inzone) keeps its own report.
     if crate::drivers::inzone::owns(key) {
         return crate::drivers::inzone::report();
     }
@@ -727,6 +728,7 @@ fn submit(key: &str, job: Job) {
 
 /// Reads the mode of the pair `key` (None), or sets it. `done` runs on the pair's worker.
 pub fn request(key: &str, wanted: Option<Mode>, click: Option<Click>, done: impl FnOnce(Reply) + Send + 'static) {
+    // Routing: the dongle's headset reads and sets it in drivers::inzone.
     if crate::drivers::inzone::owns(key) {
         crate::drivers::inzone::settings::request_noise(wanted, done);
         return;
@@ -748,6 +750,7 @@ pub fn charge(key: &str) -> Option<(i32, bool)> {
 
 /// What the pair `key` told it can do. None: not a Sony pair, or not asked yet.
 pub fn caps(key: &str) -> Option<Caps> {
+    // Routing: what the dongle's headset told about its noise control.
     if crate::drivers::inzone::owns(key) {
         return crate::drivers::inzone::noise_caps();
     }
