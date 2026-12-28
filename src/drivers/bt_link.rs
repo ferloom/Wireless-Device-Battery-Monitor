@@ -425,7 +425,8 @@ pub(super) struct Model {
 }
 
 /// The first match reads the device, so the broad name matches come last.
-const MODELS: [Model; 7] = [sony_mdr::MODEL, nothing_ear::MODEL, soundcore::MODEL, marshall::MODEL, jbl_flip7::MODEL, galaxy_buds::MODEL, oppo_melody::MODEL];
+const MODELS: [Model; 8] =
+    [sony_mdr::MODEL, nothing_ear::MODEL, soundcore::MOTION_BOOM, soundcore::MODEL, marshall::MODEL, jbl_flip7::MODEL, galaxy_buds::MODEL, oppo_melody::MODEL];
 
 pub fn poll(ctx: &mut PollContext) {
     READS.fetch_add(1, Ordering::Relaxed);
@@ -461,6 +462,16 @@ mod tests {
         assert_eq!(service_node(local), Some((0x001122334455, SPP, false)));
         assert_eq!(service_node(r"BTHENUM\DEV_AC800A123456\8&1&0&BLUETOOTHDEVICE_AC800A123456"), None);
         assert_eq!(service_node(r"BTHENUM\{short"), None);
+    }
+
+    #[test]
+    fn soundcore_speaker_is_not_read_as_a_headset() {
+        let kind = |name: &str| {
+            let d = Device { name: name.into(), class: 0x240414, ..Default::default() };
+            MODELS.iter().find(|m| (m.matches)(&d)).map(|m| m.kind)
+        };
+        assert_eq!(kind("Soundcore Motion Boom"), Some(DeviceKind::Speaker));
+        assert_eq!(kind("Soundcore Life Q30"), Some(DeviceKind::Headset));
     }
 
     #[test]
