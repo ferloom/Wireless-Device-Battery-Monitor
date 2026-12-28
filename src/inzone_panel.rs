@@ -174,89 +174,77 @@ impl Dash {
     }
 
     /// The settings below the noise control on the sound page, from `y` down. Returns where the
-    /// part ended.
+    /// part ended. Laid out as the settings pages (see mouse_panel.rs): a name line with its value
+    /// on the right, the slider under it; the auto power off choice as segments.
     pub(super) fn draw_inzone(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32) -> i32 {
         let t = self.theme;
-        let title = self.fonts.get(self.px(17.0), 600, Face::Text);
-        let body = self.fonts.get(self.px(14.0), 400, Face::Text);
-        let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-        let width = (w - 2 * pad).max(1);
-        let gap = self.px(10.0);
-        let inset = self.px(18.0);
-        let x = pad + inset;
-        let inner = (width - inset * 2).max(1);
-        let radius = self.px(9.0) as f32;
-        let height = self.px(38.0);
+        let s = self.s;
+        let name = self.fonts.get(self.px(13.0), 600, Face::Text);
+        let value_f = self.fonts.get(self.px(14.0), 600, Face::Text);
+        let body = self.fonts.get(self.px(12.0), 400, Face::Text);
+        let line = DT_VCENTER | DT_SINGLELINE;
+        let left = pad;
+        let right = w - pad;
+        let width = (right - left).max(1);
         let state = self.sound.inzone.state;
         let live = self.sound_live();
         let ready = live && state.is_some() && self.sound.inzone.pending.is_none();
+        let row_h = self.px(30.0);
+        let bar_h = self.px(28.0);
         let mut top = y;
 
-        // Volume, game/chat balance and sidetone: the bar of the ambient level, one card each.
-        for (id, name, max, value) in [
-            (VOLUME, tr("Headphone volume"), 30u8, state.map(|s| s.volume)),
-            (BALANCE, tr("Game / chat"), 100, state.map(|s| s.balance)),
-            (SIDETONE, tr("Sidetone"), 10, state.map(|s| s.sidetone)),
+        // Volume, game/chat balance and sidetone: the value on the right, the slider below.
+        for (id, title, max, value) in [
+            (VOLUME, "Headphone volume", 30u8, state.map(|s| s.volume)),
+            (BALANCE, "Game / chat", 100, state.map(|s| s.balance)),
+            (SIDETONE, "Sidetone", 10, state.map(|s| s.sidetone)),
         ] {
-            b.card(pad as f32, top as f32, width as f32, self.px(105.0) as f32, radius, t.card, t.stroke);
-            let row = rect(x, top + self.px(12.0), inner, height);
-            let track = rect(x, top + self.px(51.0), inner, self.px(34.0));
+            let row = rect(left, top, width, row_h);
+            let track = rect(left, top + row_h, width, bar_h);
             let hover = self.mouse.filter(|_| ready && self.hover == Some(id)).map(|pt| {
                 let v = value_at(track, pt.x, max);
                 if id == BALANCE {
-                    crate::drivers::inzone::settings::snap_balance(v)
+                    settings::snap_balance(v)
                 } else {
                     v
                 }
             });
             let shown = hover.or(value);
-            b.text(&name, title, t.text, row, flags);
+            b.text(&tr(title), name, t.text, row, DT_LEFT | line);
             let text = match shown {
                 Some(v) => format!("{v} / {max}"),
                 None => "—".to_string(),
             };
-            b.text(&text, title, t.accent, row, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            b.text(&text, value_f, t.accent, row, DT_RIGHT | line);
             let at = shown.unwrap_or(0);
-            let h = self.px(7.0) as f32;
             let cy = (track.top + track.bottom) as f32 / 2.0;
-            let span = (inner - 1) as f32;
-            let filled = span * f32::from(at) / f32::from(max);
-            b.rrect(x as f32, cy - h / 2.0, span, h, h / 2.0, t.track, 1.0);
-            if at > 0 {
-                b.rrect(x as f32, cy - h / 2.0, filled, h, h / 2.0, t.accent, 1.0);
-            }
-            let r = self.px(8.0) as f32;
-            b.rrect(x as f32 + filled - r, cy - r, 2.0 * r, 2.0 * r, r, t.accent, 1.0);
-            if let Some(v) = hover {
-                let mid = x as f32 + span * f32::from(v) / f32::from(max);
-                b.rrect(mid - h / 2.0, cy - h / 2.0, h, h, h / 2.0, t.text, 1.0);
-            }
+            let (from, to) = (track.left, track.right);
+            let knob = from as f32 + (to - from) as f32 * f32::from(at) / f32::from(max);
+            controls::slider(b, &t, s, (from, to), cy, knob, ready && self.hover == Some(id), ready);
             if ready {
                 self.hits.add(track, id);
             }
-            top += self.px(105.0 + 14.0);
+            top = track.bottom + self.px(12.0);
         }
 
-        // Auto power off: a choice of minutes, one button each.
-        let state_off = state.map(|s| s.auto_off);
-        b.card(pad as f32, top as f32, width as f32, self.px(115.0) as f32, radius, t.card, t.stroke);
-        let row = rect(x, top + self.px(12.0), inner, height);
-        b.text(&tr("Auto power off"), title, t.text, row, flags);
-        let shown = match state_off {
+        // Auto power off: its minutes on the right, the choices as segments.
+        b.fill(left, top, width, 1, t.stroke);
+        top += self.px(14.0);
+        let row = rect(left, top, width, row_h);
+        b.text(&tr("Auto power off"), name, t.text, row, DT_LEFT | line);
+        let shown = match state.map(|s| s.auto_off) {
             Some(0) => tr("Never"),
             Some(m) => format!("{m} {}", tr("min")),
             None => "—".to_string(),
         };
-        b.text(&shown, title, t.accent, row, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        let count = crate::drivers::inzone::AUTO_OFF.len() as i32;
-        let bw = (inner - (count - 1) * gap) / count;
-        for (i, &minutes) in crate::drivers::inzone::AUTO_OFF.iter().enumerate() {
-            let label = if minutes == 0 { tr("Never") } else { format!("{minutes} {}", tr("min")) };
-            let r = rect(x + i as i32 * (bw + gap), top + self.px(64.0), bw, self.px(34.0));
-            let selected = state_off == Some(minutes);
-            self.sound_button(b, AUTO_OFF + i as u32, r, &label, selected, ready && !selected);
-        }
-        top += self.px(115.0 + 14.0);
+        b.text(&shown, value_f, t.accent, row, DT_RIGHT | line);
+        top += row_h;
+        let labels: Vec<String> = crate::drivers::inzone::AUTO_OFF
+            .iter()
+            .map(|&m| if m == 0 { tr("Never") } else { format!("{m} {}", tr("min")) })
+            .collect();
+        let chosen = state.map(|s| s.auto_off).and_then(|m| crate::drivers::inzone::AUTO_OFF.iter().position(|&x| x == m));
+        top = self.segments(b, (left, right), (top, self.px(6.0)), 0, AUTO_OFF, &labels, chosen, ready, 0.0);
 
         // What is happening, in the noise control's words.
         let message = if !live {
@@ -274,8 +262,9 @@ impl Dash {
             None
         };
         if let Some((label, color)) = message {
-            b.text(&label, body, color, rect(pad, top, width, height), flags);
-            top += height;
+            top += self.px(6.0);
+            b.text(&label, body, color, rect(left, top, width, self.px(22.0)), DT_LEFT | line);
+            top += self.px(22.0);
         }
         top
     }
