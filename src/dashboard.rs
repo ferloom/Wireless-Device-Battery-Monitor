@@ -4572,6 +4572,22 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0] != w[1]), "{all:?}");
     }
 
+    /// The INZONE page's controls must not fall where another control's ids are taken: the
+    /// preferences' (11_000 up to the keyboard's 20_000) sent these clicks to `settings_click`.
+    #[test]
+    fn the_inzone_controls_keep_out_of_the_other_ids() {
+        let ids = inzone_panel::ACTIONS;
+        for id in [*ids.start(), *ids.end()] {
+            assert!(!(ID_PREFS_SHIELD..keyboard::FIRST_ID).contains(&id), "{id}");
+            assert!(!keyboard::ACTIONS.contains(&id), "{id}");
+            assert!(!tuning::ACTIONS.contains(&id) && !tuning::MODES.contains(&id), "{id}");
+            assert!(!(ID_DEVICE..ID_SESSION_ROW).contains(&id), "{id}");
+            assert!(!addons_page::owns(id) && !widget_overview::owns(id), "{id}");
+        }
+        // Every control of the page fits in the range.
+        assert!(ids.start() <= &inzone_panel::VOLUME && ids.end() >= &(inzone_panel::AUTO_OFF + 5));
+    }
+
     use super::*;
 
     #[test]

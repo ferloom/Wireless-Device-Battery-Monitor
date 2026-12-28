@@ -9,11 +9,12 @@ use crate::drivers::inzone::settings::{self, Answer, Ask, Request, State};
 use crate::drivers::sony_mdr::noise::Error;
 
 /// The ids of the page's controls: the three sliders, and one per auto power off choice (in the
-/// order of `inzone::AUTO_OFF`).
-pub(super) const VOLUME: u32 = 13_000;
-pub(super) const BALANCE: u32 = 13_001;
-pub(super) const SIDETONE: u32 = 13_002;
-pub(super) const AUTO_OFF: u32 = 13_010;
+/// order of `inzone::AUTO_OFF`). Well clear of the preferences (11_000-20_000, which
+/// `settings_click` takes) and of the keyboard's own (20_000 up).
+pub(super) const VOLUME: u32 = 40_000;
+pub(super) const BALANCE: u32 = 40_001;
+pub(super) const SIDETONE: u32 = 40_002;
+pub(super) const AUTO_OFF: u32 = 40_010;
 pub(super) const ACTIONS: std::ops::RangeInclusive<u32> = VOLUME..=(AUTO_OFF + 5);
 /// TIMER of the page: an answer that has not come by then is lost.
 pub(super) const TIMER: usize = 10;
