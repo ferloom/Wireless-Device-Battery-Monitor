@@ -15809,6 +15809,11 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     let started = batteryhub::drivers::sony_mdr::owner::Request::decode(data)
                         .is_some_and(|request| with_app(|a| a.noise_for_dashboard(HWND(wp.0 as *mut _), request)).unwrap_or(false));
                     return LRESULT(if started { batteryhub::dashboard::COPY_SOUND_STARTED as isize } else { 0 });
+                } else if cds.dwData == batteryhub::dashboard::COPY_INZONE && !cds.lpData.is_null() {
+                    let data = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                    let started = batteryhub::drivers::inzone::settings::Request::decode(data)
+                        .is_some_and(|request| with_app(|a| a.inzone_for_dashboard(HWND(wp.0 as *mut _), request)).unwrap_or(false));
+                    return LRESULT(if started { batteryhub::dashboard::COPY_SOUND_STARTED as isize } else { 0 });
                 } else if cds.dwData == batteryhub::dashboard::COPY_SONY_REPORT && !cds.lpData.is_null() && cds.cbData <= 1024 {
                     let data = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
                     if let Ok(key) = std::str::from_utf8(data)
