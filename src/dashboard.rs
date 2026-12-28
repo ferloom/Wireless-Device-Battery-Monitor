@@ -122,6 +122,8 @@ const WM_DASH_REDRAW: u32 = WM_APP + 48;
 /// The sound page of the dongle (INZONE H9 / H7): its settings are asked for.
 const WM_DASH_INZONE_SEND: u32 = WM_APP + 55;
 pub const WM_DASH_INZONE_DONE: u32 = WM_APP + 56;
+/// The dongle's microphone switch (its mute flag) flipped: wparam the key, lparam muted.
+const WM_DASH_INZONE_MIC: u32 = WM_APP + 57;
 const COPY_STATUSES: usize = 1;
 /// To the taskbar program: delete the measurements of the device whose key is the data.
 pub const COPY_RESET: usize = 2;
@@ -422,6 +424,15 @@ pub fn noise_ability(key: &str) -> Option<crate::drivers::sony_mdr::noise::Caps>
         let _ = tx.send(reply);
     });
     rx.recv_timeout(std::time::Duration::from_secs(15)).ok()?.caps
+}
+
+/// Tells open dashboards that the dongle's microphone switch (its mute flag) flipped.
+pub fn send_inzone_mic(key: &str, muted: bool) {
+    for h in dashboards() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_DASH_INZONE_MIC, WPARAM(crate::util::fnv1a(key) as usize | 1), LPARAM(isize::from(muted)));
+        }
+    }
 }
 
 /// Tells open dashboards the mode the pair `key` is in now.
@@ -3976,8 +3987,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 inzone_panel::send_inzone_request(hwnd, wp.0 as u32);
                 LRESULT(0)
             }
+            WM_DASH_INZONE_MIC => {
+                with(|d| d.inzone_mic_seen(wp.0, lp.0 == 1));
+                LRESULT(0)
+            }
             WM_DASH_INZONE_DONE => {
-                with(|d| d.finish_inzone(wp.0 as u32, crate::drivers::inzone::settings::Answer::unpack(lp.0 as u32)));
+                with(|d| d.finish_inzone(wp.0 as u32, crate::drivers::inzone::settings::Answer::unpack(lp.0 as u64)));
                 LRESULT(0)
             }
             WM_DASH_SOUND_DONE => {

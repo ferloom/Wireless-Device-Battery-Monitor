@@ -207,6 +207,19 @@ impl Dash {
         }
     }
 
+    /// WM_DASH_INZONE_MIC: the dongle's microphone switch flipped (the poll heard it change).
+    pub(super) fn inzone_mic_seen(&mut self, id: usize, muted: bool) {
+        if (crate::util::fnv1a(&self.status.key) as usize | 1) != id {
+            return;
+        }
+        if let Some(state) = &mut self.sound.inzone.state
+            && state.mic_muted != muted
+        {
+            state.mic_muted = muted;
+            self.invalidate();
+        }
+    }
+
     /// The diagnostics' report: what the dongle is and what it answered (the lines the block
     /// below the settings shows, as text for the clipboard).
     fn copy_inzone_diagnostics(&mut self) {
@@ -240,6 +253,9 @@ impl Dash {
         let state = self.sound.inzone.state;
         let live = self.sound_live();
         let ready = live && state.is_some() && self.sound.inzone.pending.is_none();
+        // The boom microphone muted (its switch, read with the settings): sidetone is not
+        // available then, as in INZONE Hub.
+        let mic_muted = state.is_some_and(|s| s.mic_muted);
         let row_h = self.px(30.0);
         let bar_h = self.px(28.0);
         let mut top = y;
@@ -250,9 +266,11 @@ impl Dash {
             (BALANCE, "Game / chat", 100, state.map(|s| s.balance)),
             (SIDETONE, "Sidetone", 10, state.map(|s| s.sidetone)),
         ] {
+            let off = id == SIDETONE && mic_muted;
+            let row_ready = ready && !off;
             let row = rect(left, top, width, row_h);
             let track = rect(left, top + row_h, width, bar_h);
-            let hover = self.mouse.filter(|_| ready && self.hover == Some(id)).map(|pt| {
+            let hover = self.mouse.filter(|_| row_ready && self.hover == Some(id)).map(|pt| {
                 let v = value_at(track, pt.x, max);
                 if id == BALANCE {
                     settings::snap_balance(v)
@@ -261,22 +279,33 @@ impl Dash {
                 }
             });
             let shown = hover.or(value);
-            b.text(&tr(title), name, t.text, row, DT_LEFT | line);
+            b.text(&tr(title), name, if off { t.faint } else { t.text }, row, DT_LEFT | line);
             let text = match shown {
                 Some(v) => format!("{v} / {max}"),
                 None => "—".to_string(),
             };
-            b.text(&text, value_f, t.accent, row, DT_RIGHT | line);
+            b.text(&text, value_f, if off { t.faint } else { t.accent }, row, DT_RIGHT | line);
             let at = shown.unwrap_or(0);
             let cy = (track.top + track.bottom) as f32 / 2.0;
             let (from, to) = (track.left, track.right);
             let knob = from as f32 + (to - from) as f32 * f32::from(at) / f32::from(max);
-            controls::slider(b, &t, s, (from, to), cy, knob, ready && self.hover == Some(id), ready);
-            if ready {
+            controls::slider(b, &t, s, (from, to), cy, knob, row_ready && self.hover == Some(id), row_ready);
+            if row_ready {
                 self.hits.add(track, id);
             }
             top = track.bottom + self.px(12.0);
         }
+
+        // The boom microphone: on while flipped down, off (muted) against the earcup.
+        let row = rect(left, top, width, row_h);
+        b.text(&tr("Microphone"), name, t.text, row, DT_LEFT | line);
+        let mic_text = match state {
+            Some(s) if s.mic_muted => tr("Off"),
+            Some(_) => tr("On"),
+            None => "—".to_string(),
+        };
+        b.text(&mic_text, value_f, if mic_muted { t.dim } else { t.accent }, row, DT_RIGHT | line);
+        top += row_h;
 
         // Auto power off: the reading in a list button on the right, as the mouse's settings have it.
         b.fill(left, top, width, 1, t.stroke);
@@ -351,6 +380,7 @@ impl Dash {
             DiagnosticRow::info(tr("Build version"), crate::install::build_text()),
             DiagnosticRow::info(tr("Noise control"), caps),
             DiagnosticRow::info(tr("Noise mode"), mode),
+            DiagnosticRow::info(tr("Microphone"), state.map(|s| if s.mic_muted { tr("Off") } else { tr("On") }).unwrap_or_else(|| tr("Could not read"))),
             DiagnosticRow::setting(tr("Headphone volume"), true, state.map(|s| format!("{} / 30", s.volume)), reading, unconfirmed),
             DiagnosticRow::setting(tr("Game / chat"), true, state.map(|s| format!("{} / 100", s.balance)), reading, unconfirmed),
             DiagnosticRow::setting(tr("Sidetone"), true, state.map(|s| format!("{} / 10", s.sidetone)), reading, unconfirmed),
@@ -469,7 +499,7 @@ mod tests {
     fn answers_merge_into_the_settings_shown() {
         let mut p = Panel::default();
         p.place("sony:inzone-0e53");
-        let all = State { volume: 12, mute: false, balance: 50, sidetone: 4, auto_off: 15 };
+        let all = State { volume: 12, mute: false, balance: 50, sidetone: 4, auto_off: 15, mic_muted: false };
         p.learn(Ask::All, all);
         assert_eq!(p.state, Some(all));
         p.learn(Ask::Volume(20), State { volume: 20, mute: true, ..Default::default() });

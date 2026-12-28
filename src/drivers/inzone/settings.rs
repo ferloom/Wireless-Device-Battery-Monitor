@@ -5,8 +5,8 @@
 //! `with_serial`, which the battery poll shares), reads what it needs, writes a change and reads
 //! it back until the headset shows it. The event ids, parameters and ranges are in `inzone.rs`.
 use super::{
-    AUTO_OFF, EID_AMBIENT, EID_AUTO_OFF, EID_BALANCE, EID_SIDETONE, EID_VOLUME, GET, SET, ambient_param, ask, parse_ambient,
-    parse_auto_off, parse_balance, parse_sidetone, parse_volume, volume_param, with_serial,
+    AUTO_OFF, EID_AMBIENT, EID_AUTO_OFF, EID_BALANCE, EID_MIC, EID_SIDETONE, EID_VOLUME, GET, SET, ambient_param, ask,
+    parse_ambient, parse_auto_off, parse_balance, parse_mic, parse_sidetone, parse_volume, volume_param, with_serial,
 };
 use crate::drivers::atk_serial::Serial;
 use crate::drivers::sony_mdr::noise::{Caps, Error, Mode, Reading};
@@ -29,6 +29,8 @@ pub struct State {
     pub sidetone: u8,
     /// Minutes, 0-180: one of `inzone::AUTO_OFF`.
     pub auto_off: u8,
+    /// The boom microphone is muted (its switch: flipped up against the earcup).
+    pub mic_muted: bool,
 }
 
 /// What the page asks the H9: every setting it shows, or one setting to change.
@@ -75,9 +77,10 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// Packed into the 32 bits a window message carries: from the lowest, the ask 3 bits, the
-    /// error 3, confirmed 1, volume 5, mute 1, balance 7, sidetone 4, auto power off 8.
-    pub fn pack(&self) -> u32 {
+    /// Packed into the 64 bits a window message carries: from the lowest, the ask 3 bits, the
+    /// error 3, confirmed 1, volume 5, mute 1, balance 7, sidetone 4, auto power off 8 and the
+    /// microphone's mute flag.
+    pub fn pack(&self) -> u64 {
         let (kind, _) = self.ask.parts();
         let error: u32 = match self.result {
             Ok(_) => 0,
@@ -87,17 +90,18 @@ impl Answer {
             Err(Error::Unsupported) => 4,
         };
         let s = self.result.unwrap_or_default();
-        u32::from(kind)
-            | u32::from(error) << 3
-            | u32::from(self.confirmed) << 6
-            | u32::from(s.volume & 31) << 7
-            | u32::from(s.mute) << 12
-            | u32::from(s.balance & 127) << 13
-            | u32::from(s.sidetone & 15) << 20
-            | u32::from(s.auto_off) << 24
+        u64::from(kind)
+            | u64::from(error) << 3
+            | u64::from(self.confirmed) << 6
+            | u64::from(s.volume & 31) << 7
+            | u64::from(s.mute) << 12
+            | u64::from(s.balance & 127) << 13
+            | u64::from(s.sidetone & 15) << 20
+            | u64::from(s.auto_off) << 24
+            | u64::from(s.mic_muted) << 32
     }
 
-    pub fn unpack(v: u32) -> Self {
+    pub fn unpack(v: u64) -> Self {
         let ask = Ask::from_parts((v & 7) as u8, 0).unwrap_or(Ask::All);
         let state = State {
             volume: ((v >> 7) & 31) as u8,
@@ -105,6 +109,7 @@ impl Answer {
             balance: ((v >> 13) & 127) as u8,
             sidetone: ((v >> 20) & 15) as u8,
             auto_off: (v >> 24) as u8,
+            mic_muted: (v >> 32) & 1 == 1,
         };
         let result = match (v >> 3) & 7 {
             0 => Ok(state),
@@ -307,7 +312,8 @@ fn read_all(s: &Serial) -> Answer {
         let balance = ask_ret(s, EID_BALANCE).and_then(|(_, p)| parse_balance(&p))?;
         let sidetone = ask_ret(s, EID_SIDETONE).and_then(|(_, p)| parse_sidetone(&p))?;
         let auto_off = ask_ret(s, EID_AUTO_OFF).and_then(|(_, p)| parse_auto_off(&p))?;
-        Some(State { volume, mute, balance, sidetone, auto_off })
+        let mic_muted = ask_ret(s, EID_MIC).and_then(|(_, p)| parse_mic(&p))?;
+        Some(State { volume, mute, balance, sidetone, auto_off, mic_muted })
     };
     match read() {
         Some(state) => Answer { ask: Ask::All, result: Ok(state), confirmed: true },
@@ -355,7 +361,7 @@ mod tests {
 
     #[test]
     fn asks_and_answers_pack() {
-        let state = State { volume: 23, mute: true, balance: 80, sidetone: 6, auto_off: 30 };
+        let state = State { volume: 23, mute: true, balance: 80, sidetone: 6, auto_off: 30, mic_muted: true };
         for ask in [Ask::All, Ask::Volume(12), Ask::Balance(50), Ask::Sidetone(4), Ask::AutoOff(180)] {
             let a = Answer { ask, result: Ok(state), confirmed: true };
             let b = Answer::unpack(a.pack());

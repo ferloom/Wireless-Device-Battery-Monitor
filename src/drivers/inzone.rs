@@ -63,6 +63,9 @@ pub const KEY: &str = "sony:inzone-0e53";
 pub const EID_VOLUME: u8 = 0x21;
 pub const EID_BALANCE: u8 = 0x22;
 pub const EID_SIDETONE: u8 = 0x23;
+/// The microphone: the mute flag of the boom (flipped up: muted). The dongle pushes a change
+/// (type 0xA0, tid 1) when the boom is flipped.
+pub const EID_MIC: u8 = 0x24;
 pub const EID_AMBIENT: u8 = 0x41;
 pub const EID_AUTO_OFF: u8 = 0x81;
 
@@ -276,6 +279,13 @@ pub fn parse_sidetone(p: &[u8]) -> Option<u8> {
     (value <= 10).then_some(value)
 }
 
+/// Whether the microphone reads muted from an answer `[mute, value, percent]`: the boom mic's
+/// switch. On the H9 only the mute flag is reported; the other two bytes are 0xFF.
+pub fn parse_mic(p: &[u8]) -> Option<bool> {
+    let &mute = p.first()?;
+    (mute <= 1).then_some(mute == 1)
+}
+
 /// The minutes auto power off offers: never, and 5 to 180 minutes.
 pub const AUTO_OFF: [u8; 6] = [0, 5, 15, 30, 60, 180];
 
@@ -335,6 +345,22 @@ pub(crate) fn learned_ambient(reading: Option<Reading>) {
     }
 }
 
+/// The microphone's mute flag last read without being asked (the poll); a change is told to the
+/// dashboards.
+static LAST_MIC: Mutex<Option<bool>> = Mutex::new(None);
+
+/// The microphone's mute flag as the poll read it: a different value than the last is told to the
+/// dashboards (the sound page greys its sidetone out while the boom is muted).
+pub(crate) fn learned_mic(muted: Option<bool>) {
+    let Some(muted) = muted else { return };
+    let mut last = LAST_MIC.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != Some(muted) {
+        *last = Some(muted);
+        drop(last);
+        crate::dashboard::send_inzone_mic(KEY, muted);
+    }
+}
+
 /// What the dongle's headset told about its noise control: the H9 answers type 0x41, an H7 does
 /// not, so nothing is offered before that answer arrives.
 pub fn noise_caps() -> Option<Caps> {
@@ -369,6 +395,7 @@ pub fn report() -> String {
             let _ = writeln!(out, "Headphone volume: {} / 30{}", s.volume, if s.mute { " (muted)" } else { "" });
             let _ = writeln!(out, "Game/chat balance: {} / 100", s.balance);
             let _ = writeln!(out, "Sidetone: {} / 10", s.sidetone);
+            let _ = writeln!(out, "Microphone: {}", if s.mic_muted { "muted" } else { "on" });
             let _ = writeln!(out, "Auto power off: {}", if s.auto_off == 0 { "never".to_string() } else { format!("{} min", s.auto_off) });
         }
         None => out.push_str("Settings: not read yet\n"),
@@ -383,12 +410,14 @@ fn poll_serial(ctx: &mut PollContext) {
     }
     // In one opening of the port: the battery, and the ambient setting when the headset answers
     // it (that answer is what tells an H9 from an H7, see `noise_caps`).
-    let Some((found, ambient)) = with_serial(|s| {
+    let Some((found, ambient, mic)) = with_serial(|s| {
         let found = read_battery(s)?;
         let ambient = ask(s, EID_AMBIENT, GET, &[]).and_then(|(_, p)| parse_ambient(&p));
-        Some((found, ambient))
+        let mic = ask(s, EID_MIC, GET, &[]).and_then(|(_, p)| parse_mic(&p));
+        Some((found, ambient, mic))
     }) else { return };
     learned_ambient(ambient);
+    learned_mic(mic);
     let base = DeviceStatus {
         key: KEY.into(),
         name: "Sony INZONE H9 / H7".into(),
