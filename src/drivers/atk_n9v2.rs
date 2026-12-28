@@ -10,6 +10,7 @@
 //!
 //! Dark Project HS5 V2 shares 10D6:B011 with Havit but echoes 01 before the level.
 //! Hardware report: https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/pull/4484
+//! Red Square RSQ-31019 has the same reply format, verified on hardware at 93% and 100%.
 //! Only the battery query is sent.
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -22,6 +23,7 @@ const VID: u16 = 0x373B;
 const LEN: usize = 64;
 pub const SHARED_RECEIVER: (u16, u16) = (0x10D6, 0xB011);
 pub const HS5_KEY: &str = "darkproject:hs5v2";
+const RSQ_KEY: &str = "redsquare:rsq-31019";
 pub const READ_BATTERY: &[u8] = &[0x55, 0x65, 0x01];
 pub const REPLY_MS: u64 = 1000;
 /// A "listed only once it answers" dongle that never has is asked again only this much later.
@@ -72,6 +74,10 @@ pub fn hs5_product(product: &str) -> bool {
     name.eq_ignore_ascii_case("DP-HS-1015") || name.eq_ignore_ascii_case("HS5")
 }
 
+fn rsq_product(product: &str) -> bool {
+    product.trim().eq_ignore_ascii_case("RSQ-31019")
+}
+
 pub fn parse_hs5(r: &[u8]) -> Option<Reply> {
     match r {
         [0x55, 0x0A, ..] => Some(Reply::Off),
@@ -99,12 +105,30 @@ fn poll_with(
         }
         let colls = ctx.find(vid, pid, battery_channel);
         // Identify the receiver before applying the experimental Havit cooldown.
-        // Keep separate collections if both models are plugged in at once.
-        let (hs5, other): (Vec<_>, Vec<_>) = colls.iter().partition(|c| (vid, pid) == SHARED_RECEIVER && hs5_product(&product(c)));
-        if let Some(c) = hs5.first() {
+        // These products share a VID/PID but not the generic ATK/Havit decoder.
+        let (mut hs5, mut rsq, mut other) = (None, None, None);
+        for c in &colls {
+            if (vid, pid) == SHARED_RECEIVER {
+                let name = product(c);
+                if hs5_product(&name) {
+                    hs5.get_or_insert(c);
+                    continue;
+                }
+                if rsq_product(&name) {
+                    rsq.get_or_insert(c);
+                    continue;
+                }
+            }
+            other.get_or_insert(c);
+        }
+        for (channel, native_key, native_name) in [
+            (hs5, HS5_KEY, "Dark Project HS5 V2"),
+            (rsq, RSQ_KEY, "Red Square RSQ-31019"),
+        ] {
+            let Some(c) = channel else { continue };
             let mut s = DeviceStatus {
-                key: HS5_KEY.into(),
-                name: "Dark Project HS5 V2".into(),
+                key: native_key.into(),
+                name: native_name.into(),
                 kind: DeviceKind::Headset,
                 via: "2.4 GHz receiver".into(),
                 hw: Some((vid, pid)),
@@ -117,7 +141,7 @@ fn poll_with(
             }
             ctx.add(s, vid, pid);
         }
-        let Some(first) = other.first() else { continue };
+        let Some(first) = other else { continue };
         if needs_reply && resting(HEARD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(&pid), Instant::now()) {
             continue;
         }
@@ -245,6 +269,76 @@ mod tests {
         assert_eq!(ctx.out.len(), 2);
         let hs5 = ctx.out.iter().find(|s| s.key == "darkproject:hs5v2").unwrap();
         let havit = ctx.out.iter().find(|s| s.key == "havit:h2039bg").unwrap();
+        assert_eq!((hs5.percent, hs5.charging), (3, false));
+        assert_eq!((havit.percent, havit.charging), (1, true));
+    }
+
+    #[test]
+    fn rsq_product_is_specific() {
+        for name in ["RSQ-31019", " rsq-31019 "] {
+            assert!(rsq_product(name));
+        }
+        for name in ["", "RSQ-31018", "RSQ-310190", "Havit H2039BG", "DP-HS-1015"] {
+            assert!(!rsq_product(name));
+        }
+    }
+
+    #[test]
+    fn rsq_levels_and_invalid_responses() {
+        // 93 and 100 were observed on hardware.
+        // 2..4 and 26 must NOT become ATK state codes.
+        for level in [1, 2, 3, 4, 16, 17, 26, 27, 37, 49, 86, 93, 100] {
+            let mut ctx = PollContext {
+                colls: vec![HidColl { usage_page: 0xFF82, ..receiver("other") }, receiver("rsq")],
+                ..Default::default()
+            };
+            let mut queries = 0;
+            poll_with(
+                &mut ctx,
+                |_| "RSQ-31019".into(),
+                |c, request, parse| {
+                    queries += 1;
+                    assert_eq!(c.path, "rsq");
+                    assert_eq!(request, READ_BATTERY);
+                    Ok(parse(&report(1, level)))
+                },
+            );
+            assert_eq!(queries, 1);
+            assert_eq!(ctx.out.len(), 1);
+            let s = &ctx.out[0];
+            assert_eq!(s.key, RSQ_KEY);
+            assert_eq!(s.name, "Red Square RSQ-31019");
+            assert_eq!(s.hw, Some(SHARED_RECEIVER));
+            assert_eq!(s.percent, i32::from(level));
+            assert!(s.connected && !s.charging && !s.full && !s.charging_estimated);
+        }
+        for level in [0, 101, 255] {
+            assert_eq!(parse_hs5(&report(1, level)), None);
+        }
+    }
+
+    #[test]
+    fn rsq_no_reply_is_not_a_fake_level() {
+        let mut ctx = PollContext { colls: vec![receiver("rsq")], ..Default::default() };
+        poll_with(&mut ctx, |_| "RSQ-31019".into(), |_, _, _| Ok(None));
+        assert_eq!(ctx.out.len(), 1);
+        assert_eq!(ctx.out[0].key, RSQ_KEY);
+        assert_eq!(ctx.out[0].percent, -1);
+        assert!(!ctx.out[0].connected);
+    }
+
+    #[test]
+    fn rsq_hs5_and_havit_are_kept_separate() {
+        let mut ctx = PollContext {
+            colls: vec![receiver("Havit H2039BG"), receiver("RSQ-31019"), receiver("HS5")],
+            ..Default::default()
+        };
+        poll_with(&mut ctx, |c| c.path.clone(), |_, _, parse| Ok(parse(&report(1, 3))));
+        assert_eq!(ctx.out.len(), 3);
+        let rsq = ctx.out.iter().find(|s| s.key == RSQ_KEY).unwrap();
+        let hs5 = ctx.out.iter().find(|s| s.key == HS5_KEY).unwrap();
+        let havit = ctx.out.iter().find(|s| s.key == "havit:h2039bg").unwrap();
+        assert_eq!((rsq.percent, rsq.charging), (3, false));
         assert_eq!((hs5.percent, hs5.charging), (3, false));
         assert_eq!((havit.percent, havit.charging), (1, true));
     }
