@@ -25,11 +25,12 @@ pub struct Official {
     was: &'static [&'static str],
 }
 
-pub const OFFICIAL: [Official; 4] = [
+pub const OFFICIAL: [Official; 5] = [
     Official { id: "components", name: n_("Components"), description: n_("CPU, GPU, RAM, temperatures and network speed on the taskbar"), glyph: "\u{E950}", file: "Components", built_with: option_env!("BH_ADDON_SHA_COMPONENTS"), by: None, was: &["SystemStats", "CpuTemperature", "GpuTemperature", "NetworkSpeed"] },
     Official { id: "music", name: n_("Music"), description: n_("What is playing, with the player's buttons"), glyph: "\u{E8D6}", file: "Music", built_with: option_env!("BH_ADDON_SHA_MUSIC"), by: None, was: &["MusicWidget"] },
     Official { id: "microphone", name: n_("Microphone"), description: n_("Your microphone on the taskbar: a click mutes and unmutes it"), glyph: "\u{E720}", file: "Microphone", built_with: option_env!("BH_ADDON_SHA_MICROPHONE"), by: None, was: &[] },
     Official { id: "ping", name: n_("Ping"), description: n_("Ping of your servers, with a bar for every answer"), glyph: "\u{E9D9}", file: "Ping", built_with: option_env!("BH_ADDON_SHA_PING"), by: Some(("KimberlyWay", "https://github.com/KimberlyWay")), was: &[] },
+    Official { id: "soundswap", name: n_("SoundSwap"), description: n_("Switch audio playback and recording devices by double-click or hotkey"), glyph: "\u{E7F5}", file: "SoundSwap", built_with: option_env!("BH_ADDON_SHA_SOUNDSWAP"), by: Some(("SkyblueeeLabs", "https://github.com/SkyblueeeLabs")), was: &[] },
 ];
 
 fn official(id: &str) -> Option<&'static Official> {
@@ -741,7 +742,7 @@ mod tests {
 
     #[test]
     fn official_add_ons_say_who_they_are() {
-        for (o, src) in OFFICIAL.iter().zip([include_str!("../addons/components/src/lib.rs"), include_str!("../addons/music/src/widget.rs"), include_str!("../addons/microphone/src/lib.rs"), include_str!("../addons/ping/src/lib.rs")]) {
+        for (o, src) in OFFICIAL.iter().zip([include_str!("../addons/components/src/lib.rs"), include_str!("../addons/music/src/widget.rs"), include_str!("../addons/microphone/src/lib.rs"), include_str!("../addons/ping/src/lib.rs"), include_str!("../addons/soundswap/src/lib.rs")]) {
             let says = format!("\"name\":\"{}\",\"description\":\"{}\",\"icon\":\"{:X}\"", o.name, o.description, o.glyph.chars().next().unwrap() as u32);
             assert!(src.contains(&says), "{says}");
         }

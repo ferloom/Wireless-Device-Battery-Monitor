@@ -64,6 +64,7 @@ Extra widgets that you switch on only if you want them.
 - **Components:** CPU, GPU, RAM, network, disks and temperatures.
 - **Microphone:** mute and unmute with a click.
 - **Ping:** the ping of your servers, by [KimberlyWay](https://github.com/KimberlyWay).
+- **SoundSwap:** switch audio playback and recording devices from the taskbar, with a macOS-style device manager, by [SkyblueeeLabs](https://github.com/SkyblueeeLabs).
 
 <p align="center"><img src="res/screenshot-music.png" width="640" alt="The looks of the music widget off the taskbar, with the lyrics of the song"></p>
 
@@ -118,21 +119,25 @@ If you use BatteryHub, an honest review or a like on [AlternativeTo](https://alt
 
 <table align="center" width="100%">
   <tr>
-    <td align="center" valign="top" width="25%">
+    <td align="center" valign="top" width="20%">
       <a href="https://github.com/ferloom"><img src="https://github.com/ferloom.png?size=96" width="64" height="64" alt="ferloom"><br><b>ferloom</b></a><br>
       <sub>Main creator and developer</sub>
     </td>
-    <td align="center" valign="top" width="25%">
+    <td align="center" valign="top" width="20%">
       <a href="https://github.com/s1xrr"><img src="https://github.com/s1xrr.png?size=96" width="64" height="64" alt="s1xrr"><br><b>s1xrr</b></a><br>
       <sub>UI creator, helps develop device support</sub>
     </td>
-    <td align="center" valign="top" width="25%">
+    <td align="center" valign="top" width="20%">
       <a href="https://github.com/ner0nch"><img src="https://github.com/ner0nch.png?size=96" width="64" height="64" alt="ner0nch"><br><b>ner0nch</b></a><br>
       <sub>UI creator, helps develop device support</sub>
     </td>
-    <td align="center" valign="top" width="25%">
+    <td align="center" valign="top" width="20%">
       <a href="https://github.com/KimberlyWay"><img src="https://github.com/KimberlyWay.png?size=96" width="64" height="64" alt="KimberlyWay"><br><b>KimberlyWay</b></a><br>
       <sub>Author of the Ping add-on</sub>
+    </td>
+    <td align="center" valign="top" width="20%">
+      <a href="https://github.com/SkyblueeeLabs"><img src="https://github.com/SkyblueeeLabs.png?size=96" width="64" height="64" alt="SkyblueeeLabs"><br><b>SkyblueeeLabs</b></a><br>
+      <sub>Author of the SoundSwap add-on</sub>
     </td>
   </tr>
 </table>
