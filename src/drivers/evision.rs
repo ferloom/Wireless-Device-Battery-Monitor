@@ -307,13 +307,30 @@ fn slow_read(c: &HidColl) -> Option<(i32, bool)> {
 /// the same Evision report 04 / command 1A request, but this firmware never echoes the sequence
 /// (bytes 1-2 are always 00 00) and never reports a charging state (byte 9 stays 1; ATK HUB's own
 /// parser treats only 2 as charging). Byte 8 is the percent, byte 7 the reply status (0x01).
+///
+/// The receiver does not say which keyboard is linked. The L80 answers with bytes 8 and 9 both 0,
+/// also when charged (#1401): that is no reading, so it is shown without a level and not as an F97.
 const IQUNIX: (u16, u16) = (0x320F, 0x5048);
 
+/// Some(Some(level)) for a reading, Some(None) for a reply that carries none, None for any other report.
 fn parse_iqunix(r: &[u8]) -> Option<Option<i32>> {
     if r.len() < 10 || r[0] != REPORT || r[1] != 0 || r[2] != 0 || r[3] != CMD_BATTERY || r[4] != 0 || r[5] != 0 || r[6] != 0 || r[7] != 0x01 {
         return None;
     }
-    Some((r[8] <= 100).then_some(r[8] as i32))
+    Some((r[8] <= 100 && r[9] != 0).then_some(r[8] as i32))
+}
+
+fn iqunix_status(level: Option<i32>) -> DeviceStatus {
+    DeviceStatus {
+        key: "iqunix:320f:5048".into(),
+        name: if level.is_some() { "IQUNIX F97" } else { "IQUNIX keyboard" }.into(),
+        kind: DeviceKind::Keyboard,
+        via: "2.4 GHz receiver".into(),
+        hw: Some(IQUNIX),
+        grace_sec: 1800,
+        percent: level.unwrap_or(-1),
+        ..Default::default()
+    }
 }
 
 fn poll_iqunix(ctx: &mut PollContext) {
@@ -324,21 +341,10 @@ fn poll_iqunix(ctx: &mut PollContext) {
     let colls = ctx.find(vid, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.out_len() == 64 && c.in_len() == 64);
     let found = colls.iter().find_map(|c| {
         let ask = request(0, false);
-        HidDev::open(c)?.ask(&ask, 1000, parse_iqunix).flatten()
+        HidDev::open(c)?.ask(&ask, 1000, parse_iqunix)
     });
-    let Some(percent) = found else { return };
-    let s = DeviceStatus {
-        key: "iqunix:320f:5048".into(),
-        name: "IQUNIX F97".into(),
-        kind: DeviceKind::Keyboard,
-        via: "2.4 GHz receiver".into(),
-        hw: Some((vid, pid)),
-        grace_sec: 1800,
-        percent,
-        charging: false,
-        ..Default::default()
-    };
-    ctx.add(s, vid, pid);
+    let Some(level) = found else { return };
+    ctx.add(iqunix_status(level), vid, pid);
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -442,6 +448,21 @@ mod tests {
         no_status[8] = 58;
         no_status[7] = 0;
         assert_eq!(parse_iqunix(&no_status), None);
+    }
+
+    #[test]
+    fn iqunix_l80_reply_is_no_level_and_no_f97() {
+        // The L80 at about 90 % by its own indicator (#1401).
+        let mut r = [0u8; 64];
+        r[..10].copy_from_slice(&[0x04, 0x00, 0x00, 0x1A, 0x00, 0, 0, 0x01, 0x00, 0x00]);
+        assert_eq!(parse_iqunix(&r), Some(None));
+        let s = iqunix_status(None);
+        assert_eq!((s.name.as_str(), s.percent, s.level().as_str(), s.connected), ("IQUNIX keyboard", -1, "?", true));
+        // The F97's state byte stays 1 (#1318): a 0 % that comes with it is a level.
+        r[9] = 0x01;
+        assert_eq!(parse_iqunix(&r), Some(Some(0)));
+        let s = iqunix_status(Some(0));
+        assert_eq!((s.name.as_str(), s.percent, s.key.as_str()), ("IQUNIX F97", 0, "iqunix:320f:5048"));
     }
 
     #[test]
