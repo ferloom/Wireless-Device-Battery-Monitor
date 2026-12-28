@@ -2481,11 +2481,11 @@ fn half_mask(m: &Mask, right: bool) -> Mask {
     Mask { w, h: m.h, a }
 }
 
-/// The caption of every device whose kind another one shares (the add-ons' readings have none), by
-/// its key. `items` are those of all widgets: each device may have one of its own (#1405).
-fn device_captions(items: &[Item]) -> HashMap<String, String> {
+/// The caption of every device whose kind another one shares, by its key. `devices` are those of all
+/// widgets: each may have one of its own (#1405). What the add-ons show has none (see `alike`).
+fn device_captions<'a>(devices: impl Iterator<Item = &'a DeviceStatus>) -> HashMap<String, String> {
     let mut kinds: Vec<(DeviceKind, Vec<&DeviceStatus>)> = Vec::new();
-    for d in items.iter().filter_map(|it| it.dev.as_ref()).filter(|d| !d.is_system()) {
+    for d in devices.filter(|d| !d.is_system() && !addon_host::is_device_key(&d.key)) {
         match kinds.iter_mut().find(|k| k.0 == d.kind) {
             Some(k) => k.1.push(d),
             None => kinds.push((d.kind, vec![d])),
@@ -3135,6 +3135,10 @@ impl App {
         if self.crowded && !self.fallback {
             self.sync_tray();
         }
+        if self.fallback || self.strip.0.is_null() {
+            // Widgets off the taskbar are still drawn.
+            self.captions = device_captions(self.visible().iter());
+        }
         if self.fallback {
             self.sync_tray();
             // Nothing is drawn: the animation frames stop once their time is up.
@@ -3158,7 +3162,7 @@ impl App {
         self.pool_hidden = hidden.unwrap_or_else(|| self.hidden.clone());
         let devices: Vec<DeviceStatus> = self.connected().into_iter().filter(|s| !self.pool_hidden.contains(&s.key)).collect();
         let items = self.strip_items(&devices);
-        self.captions = device_captions(&items);
+        self.captions = device_captions(items.iter().filter_map(|it| it.dev.as_ref()));
         if std::mem::take(&mut self.reordered) {
             self.mv.reordered = true;
             for v in self.views.values_mut() {
@@ -17995,10 +17999,10 @@ mod tests {
 
     #[test]
     fn only_devices_sharing_a_kind_get_a_caption() {
-        let item = |d: DeviceStatus| Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
         let named = |name: &str, kind| DeviceStatus { key: name.into(), name: name.into(), kind, ..speaker(50) };
-        let items = [item(named("Viper V2", DeviceKind::Mouse)), item(named("Speaker", DeviceKind::Speaker)), item(named("Viper V3", DeviceKind::Mouse))];
-        let c = device_captions(&items);
+        // An add-on's device is numbered, not captioned: the speaker stays alone of its kind.
+        let devices = [named("Viper V2", DeviceKind::Mouse), named("Speaker", DeviceKind::Speaker), named("Viper V3", DeviceKind::Mouse), named("addon:timer", DeviceKind::Speaker)];
+        let c = device_captions(devices.iter());
         assert_eq!((c.len(), c["Viper V2"].as_str(), c["Viper V3"].as_str()), (2, "V2", "V3"));
         let icon = Mask { w: 4, h: 4, a: vec![255; 16] };
         let m = captioned(&icon, &Mask { w: 2, h: 2, a: vec![9; 4] });
