@@ -27,7 +27,7 @@ pub(super) fn supported(status: &DeviceStatus) -> bool {
 
 #[derive(Default)]
 pub(super) struct Panel {
-    control: Control,
+    pub(super) control: Control,
     pub(super) copied: Option<(String, bool)>,
     /// When the mode on its way was clicked (timing::now_us), 0 for a reading.
     clicked_us: u64,

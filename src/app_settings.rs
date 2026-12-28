@@ -126,6 +126,10 @@ impl Dash {
                 self.close_choice();
                 self.choose_setting(setting, i);
             }
+            choices::Chosen::InzoneAutoOff => {
+                self.close_choice();
+                self.choose_inzone_auto_off(i);
+            }
             choices::Chosen::Tuning => {
                 self.close_choice();
                 self.choose_tuning(i);

@@ -4585,7 +4585,7 @@ mod tests {
             assert!(!addons_page::owns(id) && !widget_overview::owns(id), "{id}");
         }
         // Every control of the page fits in the range.
-        assert!(ids.start() <= &inzone_panel::VOLUME && ids.end() >= &(inzone_panel::AUTO_OFF + 5));
+        assert!(ids.start() <= &inzone_panel::VOLUME && ids.end() >= &inzone_panel::AUTO_OFF);
     }
 
     use super::*;

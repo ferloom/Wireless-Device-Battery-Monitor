@@ -6,16 +6,17 @@
 //! what the headset answers is shown.
 use super::*;
 use crate::drivers::inzone::settings::{self, Answer, Ask, Request, State};
-use crate::drivers::sony_mdr::noise::Error;
+use crate::drivers::sony_mdr::noise::{Error, Mode};
 
-/// The ids of the page's controls: the three sliders, and one per auto power off choice (in the
-/// order of `inzone::AUTO_OFF`). Well clear of the preferences (11_000-20_000, which
+/// The ids of the page's controls: the three sliders, the diagnostics' copy button and the
+/// auto power off list button. Well clear of the preferences (11_000-20_000, which
 /// `settings_click` takes) and of the keyboard's own (20_000 up).
 pub(super) const VOLUME: u32 = 40_000;
 pub(super) const BALANCE: u32 = 40_001;
 pub(super) const SIDETONE: u32 = 40_002;
+const COPY_DIAGNOSTICS: u32 = 40_003;
 pub(super) const AUTO_OFF: u32 = 40_010;
-pub(super) const ACTIONS: std::ops::RangeInclusive<u32> = VOLUME..=(AUTO_OFF + 5);
+pub(super) const ACTIONS: std::ops::RangeInclusive<u32> = VOLUME..=AUTO_OFF;
 /// TIMER of the page: an answer that has not come by then is lost.
 pub(super) const TIMER: usize = 10;
 const LOST_MS: u32 = 25_000;
@@ -70,6 +71,15 @@ impl Panel {
 fn value_at(track: RECT, x: i32, max: u8) -> u8 {
     let width = (track.right - track.left - 1).max(1);
     (((x - track.left).clamp(0, width) * i32::from(max) + width / 2) / width) as u8
+}
+
+/// What an auto power off choice reads as: "Never" or its minutes.
+fn auto_off_label(minutes: u8) -> String {
+    if minutes == 0 {
+        tr("Never")
+    } else {
+        format!("{minutes} {}", tr("min"))
+    }
 }
 
 impl Dash {
@@ -132,6 +142,14 @@ impl Dash {
     }
 
     pub(super) fn inzone_click(&mut self, id: u32, x: i32) {
+        if id == AUTO_OFF {
+            self.open_inzone_auto_off();
+            return;
+        }
+        if id == COPY_DIAGNOSTICS {
+            self.copy_inzone_diagnostics();
+            return;
+        }
         if !crate::drivers::inzone::owns(&self.status.key) || !self.sound_live() || self.sound.inzone.pending.is_some() {
             return;
         }
@@ -161,16 +179,49 @@ impl Dash {
                 }
                 Ask::Sidetone(value)
             }
-            _ if (AUTO_OFF..=AUTO_OFF + 5).contains(&id) => {
-                let minutes = crate::drivers::inzone::AUTO_OFF[(id - AUTO_OFF) as usize];
-                if minutes == state.auto_off {
-                    return;
-                }
-                Ask::AutoOff(minutes)
-            }
             _ => return,
         };
         self.begin_inzone(ask, crate::drivers::sony_mdr::timing::now_us());
+    }
+
+    /// The auto power off list: the button opens it, the rows are the dongle's choices.
+    fn open_inzone_auto_off(&mut self) {
+        if !crate::drivers::inzone::owns(&self.status.key) || !self.sound_live() || self.sound.inzone.pending.is_some() {
+            return;
+        }
+        let Some(state) = self.sound.inzone.state else { return };
+        let items: Vec<(String, Option<COLORREF>)> = crate::drivers::inzone::AUTO_OFF.iter().map(|&m| (auto_off_label(m), None)).collect();
+        let current = crate::drivers::inzone::AUTO_OFF.iter().position(|&m| m == state.auto_off);
+        self.open_choice(choices::Chosen::InzoneAutoOff, AUTO_OFF, items, current);
+    }
+
+    /// Row `i` of that list was taken: asks for its minutes, unless the dongle already has them.
+    pub(super) fn choose_inzone_auto_off(&mut self, i: usize) {
+        let Some(&minutes) = crate::drivers::inzone::AUTO_OFF.get(i) else { return };
+        if !self.sound_live() || self.sound.inzone.pending.is_some() {
+            return;
+        }
+        let Some(state) = self.sound.inzone.state else { return };
+        if minutes != state.auto_off {
+            self.begin_inzone(Ask::AutoOff(minutes), crate::drivers::sony_mdr::timing::now_us());
+        }
+    }
+
+    /// The diagnostics' report: what the dongle is and what it answered (the lines the block
+    /// below the settings shows, as text for the clipboard).
+    fn copy_inzone_diagnostics(&mut self) {
+        let mut text = format!("BatteryHub \u{00B7} {}\n", tr("Diagnostics"));
+        for row in self.inzone_diagnostic_rows() {
+            text.push_str(&format!("{}: {}\n", row.label, row.value));
+        }
+        let copied = gui::copy_to_clipboard(self.hwnd, &text);
+        self.diagnostics_copied = Some(copied);
+        if copied && !self.hwnd.0.is_null() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_COPIED, COPIED_MS, None);
+            }
+        }
+        self.invalidate();
     }
 
     /// The settings below the noise control on the sound page, from `y` down. Returns where the
@@ -227,24 +278,21 @@ impl Dash {
             top = track.bottom + self.px(12.0);
         }
 
-        // Auto power off: its minutes on the right, the choices as segments.
+        // Auto power off: the reading in a list button on the right, as the mouse's settings have it.
         b.fill(left, top, width, 1, t.stroke);
         top += self.px(14.0);
-        let row = rect(left, top, width, row_h);
-        b.text(&tr("Auto power off"), name, t.text, row, DT_LEFT | line);
+        let height = self.px(54.0);
+        let text_f = self.fonts.get(self.px(13.0), 400, Face::Text);
         let shown = match state.map(|s| s.auto_off) {
-            Some(0) => tr("Never"),
-            Some(m) => format!("{m} {}", tr("min")),
+            Some(m) => auto_off_label(m),
             None => "—".to_string(),
         };
-        b.text(&shown, value_f, t.accent, row, DT_RIGHT | line);
-        top += row_h;
-        let labels: Vec<String> = crate::drivers::inzone::AUTO_OFF
-            .iter()
-            .map(|&m| if m == 0 { tr("Never") } else { format!("{m} {}", tr("min")) })
-            .collect();
-        let chosen = state.map(|s| s.auto_off).and_then(|m| crate::drivers::inzone::AUTO_OFF.iter().position(|&x| x == m));
-        top = self.segments(b, (left, right), (top, self.px(6.0)), 0, AUTO_OFF, &labels, chosen, ready, 0.0);
+        let bw = (b.measure(&shown, text_f).cx + self.px(50.0)).max(self.px(99.0));
+        b.text(&tr("Auto power off"), name, t.text, rect(left, top, width - bw - self.px(14.0), height), DT_LEFT | line);
+        let r = rect(right - bw, top + (height - self.px(33.0)) / 2, bw, self.px(33.0));
+        let open = self.choice.as_ref().is_some_and(|c| c.chosen == choices::Chosen::InzoneAutoOff);
+        self.list_box(b, r, AUTO_OFF, &shown, open, ready);
+        top += height;
 
         // What is happening, in the noise control's words.
         let message = if !live {
@@ -266,7 +314,114 @@ impl Dash {
             b.text(&label, body, color, rect(left, top, width, self.px(22.0)), DT_LEFT | line);
             top += self.px(22.0);
         }
-        top
+        top += self.px(10.0);
+        self.draw_inzone_diagnostics(b, pad, top, w)
+    }
+
+    /// What the Diagnostics block lists: what the dongle is and what it answered.
+    fn inzone_diagnostic_rows(&self) -> Vec<DiagnosticRow> {
+        let d = &self.status;
+        let unknown = || tr("Unknown");
+        let model = diagnostic_label(&self.reported).map(str::to_owned).unwrap_or_else(|| tr("Unknown device"));
+        let hw = d.hw_text().unwrap_or_else(unknown);
+        let connection = diagnostic_label(&d.via).map(tr).unwrap_or_else(unknown);
+        let caps = match d.noise {
+            Some(c) => format!("0x{:02X} \u{00B7} {}", c.kind, c.version.name()),
+            None => tr("Not supported by this profile"),
+        };
+        let mode = match self.sound.control.current {
+            Some(Mode::Ambient { level, voice }) => format!(
+                "{} \u{00B7} {level} / 20 \u{00B7} {} {}",
+                tr("Ambient sound"),
+                tr("Focus on voice"),
+                if voice { tr("On") } else { tr("Off") }
+            ),
+            Some(Mode::Cancel) => tr("Noise cancelling"),
+            Some(Mode::Off) => tr("Off"),
+            None => tr("Could not read"),
+        };
+        let state = self.sound.inzone.state;
+        let reading = self.sound.inzone.pending.is_some();
+        let unconfirmed = self.sound.inzone.error == Some(Error::Unconfirmed);
+        let auto_off = state.map(|s| auto_off_label(s.auto_off));
+        vec![
+            DiagnosticRow::info(tr("Model"), model),
+            DiagnosticRow::info("VID/PID".into(), hw),
+            DiagnosticRow::info(tr("Connection"), connection),
+            DiagnosticRow::info(tr("Build version"), crate::install::build_text()),
+            DiagnosticRow::info(tr("Noise control"), caps),
+            DiagnosticRow::info(tr("Noise mode"), mode),
+            DiagnosticRow::setting(tr("Headphone volume"), true, state.map(|s| format!("{} / 30", s.volume)), reading, unconfirmed),
+            DiagnosticRow::setting(tr("Game / chat"), true, state.map(|s| format!("{} / 100", s.balance)), reading, unconfirmed),
+            DiagnosticRow::setting(tr("Sidetone"), true, state.map(|s| format!("{} / 10", s.sidetone)), reading, unconfirmed),
+            DiagnosticRow::setting(tr("Auto power off"), true, auto_off, reading, unconfirmed),
+        ]
+    }
+
+    /// "Diagnostics": a bar that opens a report of what the dongle answered, with a button that
+    /// copies it. The same bar as the mouse's settings page.
+    fn draw_inzone_diagnostics(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32) -> i32 {
+        let t = self.theme;
+        let s = self.s;
+        let width = w - 2 * pad;
+        if width <= 0 {
+            return y;
+        }
+        let line = DT_VCENTER | DT_SINGLELINE;
+        let bar = rect(pad, y, width, self.px(38.0));
+        let fill = if self.hover == Some(ID_DIAGNOSTICS) { t.button_hover } else { t.button };
+        b.rrect(pad as f32, y as f32, width as f32, 38.0 * s, 10.0 * s, fill, 1.0);
+        let icons = self.fonts.get(self.px(15.0), 400, Face::Icons);
+        let strong = self.fonts.get(self.px(13.0), 600, Face::Text);
+        b.text("\u{E9D9}", icons, t.accent, RECT { left: pad + self.px(13.0), right: pad + self.px(29.0), ..bar }, DT_CENTER | line);
+        b.text(&tr("Diagnostics"), strong, t.text, RECT { left: pad + self.px(38.0), right: bar.right - self.px(34.0), ..bar }, DT_LEFT | DT_END_ELLIPSIS | line);
+        let arrows = self.fonts.get(self.px(11.0), 400, Face::Icons);
+        let arrow = if self.diagnostics_expanded { "\u{E70E}" } else { "\u{E70D}" };
+        b.text(arrow, arrows, t.dim, RECT { left: bar.right - self.px(30.0), right: bar.right - self.px(12.0), ..bar }, DT_CENTER | line);
+        self.hits.add(bar, ID_DIAGNOSTICS);
+        if !self.diagnostics_expanded {
+            return bar.bottom;
+        }
+
+        // Two columns: what it is, and what the dongle answered.
+        let body = self.fonts.get(self.px(13.0), 400, Face::Text);
+        let mut top = bar.bottom + self.px(12.0);
+        let left = pad + self.px(10.0);
+        let label_w = self.px(151.0).max((width - self.px(20.0)) * 3 / 10).min(width / 2);
+        let value_x = left + label_w + self.px(14.0);
+        let value_w = (pad + width - self.px(10.0) - value_x).max(1);
+        let least = self.px(18.0);
+        let read = format!("{} \u{00B7} ", tr("Read"));
+        for row in self.inzone_diagnostic_rows() {
+            let height = b.wrapped_height(&row.label, body, label_w).max(b.wrapped_height(&row.value, strong, value_w)).max(least);
+            b.text(&row.label, body, t.dim, rect(left, top, label_w, height), DT_LEFT | DT_WORDBREAK);
+            let c = if row.error { t.red } else { t.text };
+            // "Read" steps back behind the value, as long as both stay on one line.
+            match row.value.strip_prefix(&read).filter(|value| b.measure(&read, body).cx + b.measure(value, strong).cx <= value_w) {
+                Some(value) => {
+                    let read_w = b.text_at(&read, body, t.dim, value_x, top);
+                    b.text(value, strong, c, rect(value_x + read_w, top, value_w - read_w, height), DT_LEFT | DT_SINGLELINE);
+                }
+                None => b.text(&row.value, strong, c, rect(value_x, top, value_w, height), DT_LEFT | DT_WORDBREAK),
+            }
+            top += height + self.px(7.0);
+        }
+
+        let small = self.fonts.get(self.px(12.0), 600, Face::Text);
+        let label = tr("Copy diagnostics");
+        let button = rect(pad, top + self.px(7.0), (b.measure(&label, small).cx + self.px(50.0)).min(width), self.px(33.0));
+        let fill = if self.hover == Some(COPY_DIAGNOSTICS) { t.button_hover } else { t.button };
+        b.rrect(pad as f32, button.top as f32, (button.right - button.left) as f32, 33.0 * s, 9.0 * s, fill, 1.0);
+        b.text("\u{E8C8}", icons, t.text, RECT { left: pad + self.px(12.0), right: pad + self.px(28.0), ..button }, DT_CENTER | line);
+        b.text(&label, small, t.text, RECT { left: pad + self.px(36.0), right: button.right - self.px(8.0), ..button }, DT_LEFT | DT_END_ELLIPSIS | line);
+        self.hits.add(button, COPY_DIAGNOSTICS);
+        if let Some(ok) = self.diagnostics_copied {
+            let (text, c) = if ok { (tr("Diagnostics copied."), t.accent) } else { (tr("Could not copy diagnostics."), t.red) };
+            let f = self.fonts.get(self.px(12.0), 400, Face::Text);
+            let x = button.right + self.px(10.0);
+            b.text(&text, f, c, RECT { left: x, right: (pad + width).max(x), ..button }, DT_LEFT | DT_END_ELLIPSIS | line);
+        }
+        button.bottom
     }
 }
 

@@ -41,6 +41,8 @@ pub(super) enum Chosen {
     Theme,
     /// A setting of the shown mouse.
     Setting(MouseSetting),
+    /// The auto power off of the INZONE dongle's settings.
+    InzoneAutoOff,
     Tuning,
     /// What the keyboard's lighting does.
     Effect,
