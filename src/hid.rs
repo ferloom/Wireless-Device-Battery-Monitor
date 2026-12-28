@@ -263,6 +263,11 @@ impl HidDev {
         &self.c
     }
 
+    /// Every request to the device passes here first: its answer may count as input (`crate::quiet`).
+    fn note_request(&self) {
+        crate::quiet::asked((self.c.vid, self.c.pid));
+    }
+
     /// Waits for one overlapped operation. On timeout exactly this operation is cancelled
     /// (CancelIoEx with its OVERLAPPED), and the wait for its completion that follows is required:
     /// the buffer and the OVERLAPPED belong to the caller's stack frame, so the kernel must be done
@@ -302,6 +307,7 @@ impl HidDev {
         buf[..n].copy_from_slice(&data[..n]);
         let Some(ev) = Event::new() else { return WriteStatus::NotSent };
         let mut ov = OVERLAPPED { hEvent: ev.0, ..Default::default() };
+        self.note_request();
         unsafe {
             let r = WriteFile(self.h, Some(&buf), None, Some(&mut ov));
             if r.is_err() && GetLastError() != ERROR_IO_PENDING {
@@ -376,6 +382,7 @@ impl HidDev {
             if r.is_err() && GetLastError() != ERROR_IO_PENDING {
                 return None;
             }
+            self.note_request();
             let sent = HidD_SetOutputReport(self.h, out.as_ptr() as *const c_void, out.len() as u32);
             let got = self.wait_io(&mut ov, &ev, if sent { timeout_ms } else { 0 })?;
             if !sent {
@@ -419,6 +426,7 @@ impl HidDev {
         let mut buf = vec![0u8; len];
         let n = data.len().min(len);
         buf[..n].copy_from_slice(&data[..n]);
+        self.note_request();
         unsafe { HidD_SetFeature(self.h, buf.as_ptr() as *const c_void, buf.len() as u32) }
     }
 
@@ -429,6 +437,7 @@ impl HidDev {
         if data.is_empty() {
             return false;
         }
+        self.note_request();
         unsafe { HidD_SetFeature(self.h, data.as_ptr() as *const c_void, data.len() as u32) }
     }
 
@@ -440,6 +449,7 @@ impl HidDev {
         }
         let mut out = vec![0u8; len];
         out[0] = report_id;
+        self.note_request();
         unsafe { HidD_GetFeature(self.h, out.as_mut_ptr() as *mut c_void, len as u32) }.then_some(out)
     }
 
@@ -451,6 +461,7 @@ impl HidDev {
         }
         let mut out = vec![0u8; len];
         out[0] = report_id;
+        self.note_request();
         unsafe { HidD_GetFeature(self.h, out.as_mut_ptr() as *mut c_void, len as u32) }.then_some(out)
     }
 
@@ -462,6 +473,7 @@ impl HidDev {
         }
         let mut out = vec![0u8; len];
         out[0] = report_id;
+        self.note_request();
         unsafe { HidD_GetInputReport(self.h, out.as_mut_ptr() as *mut c_void, len as u32) }.then_some(out)
     }
 }

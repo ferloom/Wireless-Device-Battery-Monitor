@@ -938,6 +938,8 @@ struct App {
     hover_waiting: Option<usize>,
     /// Whether the only input Windows saw came from our own reads (#1244).
     quiet: batteryhub::quiet::InputWatch,
+    /// Hardware the full read that is running does not ask, as it was left alone when it started.
+    not_asked: HashSet<(u16, u16)>,
     tracking: bool,
     taskbar_created: u32,
     use_tray_space: bool,
@@ -8937,9 +8939,9 @@ impl App {
         let rescan = !self.scanned || self.devchange || self.forget;
         self.scanned = true;
         dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} min)", self.devchange, refresh_minutes()));
-        if let Some((now, _)) = input_clock() {
-            self.quiet.read_started(now);
-        }
+        self.quiet.read_started();
+        let known = self.devices.values().filter_map(|t| t.status.hw).chain(self.offline_hw.iter().copied());
+        self.not_asked = known.filter(|&hw| batteryhub::device::is_left_alone(hw)).collect();
         ui::poll_async(self.main, WM_POLL_DONE, rescan);
         if self.manual {
             self.paint(); // shows the ↻ indicator
@@ -8977,9 +8979,7 @@ impl App {
         }));
         // Their answers reset Windows' idle timer: while nobody is at the PC, leave them alone or it
         // never turns the display off or sleeps (#1244).
-        if batteryhub::device::is_quiet() {
-            ids.retain(|hw| !batteryhub::device::answers_as_input(hw.0, hw.1));
-        }
+        ids.retain(|&hw| !batteryhub::device::is_left_alone(hw));
         ids
     }
 
@@ -9025,9 +9025,7 @@ impl App {
         if !ids.is_empty() || airpods {
             dbg_log(&format!("quick read of {ids:04X?}{}", if airpods { " + AirPods" } else { "" }));
         }
-        if let Some((now, _)) = input_clock() {
-            self.quiet.read_started(now);
-        }
+        self.quiet.read_started();
         batteryhub::window_results::spawn(self.main, WM_QUICK_DONE, move || {
             let dpi = watched
                 .into_iter()
@@ -10278,6 +10276,20 @@ impl App {
         }
     }
 
+    /// Leaves the devices whose answers are the only input alone, until the user is back.
+    fn watch_input(&mut self, last_input: u64, requests: &[batteryhub::quiet::Request]) {
+        let before = self.quiet.settled().then(|| self.quiet.answering().clone());
+        let settled = self.quiet.settle(last_input, requests);
+        let now = settled.then(|| self.quiet.answering().clone());
+        if now != before {
+            match &now {
+                Some(products) => dbg_log(&format!("only our own reads reset the idle timer: leaving {products:04X?} alone")),
+                None => dbg_log("the user is back: reading every device again"),
+            }
+            batteryhub::device::set_left_alone(now);
+        }
+    }
+
     /// Someone is at the PC: read again the devices left alone because their answers reset the
     /// idle timer (#1244).
     fn wake_reads(&mut self) {
@@ -10285,7 +10297,7 @@ impl App {
             dbg_log("the user is back: reading the devices that answer as input again");
             self.quiet.resume();
         }
-        batteryhub::device::set_quiet(false);
+        batteryhub::device::set_left_alone(None);
     }
 
     /// Menu refresh: `devices` = full rescan that drops devices that are gone right away;
@@ -10319,6 +10331,7 @@ impl App {
         //    period. Silence can mean sleep or, for passive reports, a read to retry;
         //  * Bluetooth / BLE / XInput devices are only reported while connected, so missing
         //    means disconnected: removed at once.
+        let not_asked = std::mem::take(&mut self.not_asked);
         self.devices.retain(|k, t| {
             if self.merged.contains_key(k) {
                 return false; // a joined connection is now part of its target (#644)
@@ -10331,9 +10344,15 @@ impl App {
                 return false;
             }
             let present = batteryhub::device::hid_device_present(&t.status);
+            // Not asked while nobody was at the PC (#1244): it did not miss anything.
+            if present && t.status.hw.is_some_and(|hw| not_asked.contains(&hw)) {
+                t.seen = Instant::now(); // its grace period starts when it is asked again
+                return true;
+            }
             t.keep_after_missed_read(present, self.kept.contains(k), self.keep_hours)
         });
-        self.offline_hw.clear();
+        // One that was not asked is looked for again as soon as the user is back.
+        self.offline_hw.retain(|hw| not_asked.contains(hw));
         self.offline_hs5 = None;
         self.vibrations.clear_deadlines();
         // The log notes each device that appears or changes (connection, level, charging).
@@ -11033,12 +11052,11 @@ fn app_icon() -> Option<HICON> {
     }
 }
 
-/// `GetTickCount` and `GetLastInputInfo().dwTime`, both on the same millisecond clock.
-fn input_clock() -> Option<(u64, u64)> {
-    use windows::Win32::System::SystemInformation::GetTickCount;
+/// `GetLastInputInfo().dwTime`: when Windows last saw input, on the `GetTickCount` clock.
+fn last_input() -> Option<u64> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    unsafe { GetLastInputInfo(&mut info) }.as_bool().then(|| (u64::from(unsafe { GetTickCount() }), u64::from(info.dwTime)))
+    unsafe { GetLastInputInfo(&mut info) }.as_bool().then(|| u64::from(info.dwTime))
 }
 
 /// A good moment for a reminder: someone at the keyboard or mouse in the last five minutes, and
@@ -15492,9 +15510,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     TIMER_QUICK => {
                         // Was the last idle reset our own read or the user? Decide before reading
                         // again, so a PC whose only "input" is BatteryHub's may sleep (#1244).
-                        if let Some((_, last_input)) = input_clock() {
-                            let settled = a.quiet.settle(last_input);
-                            batteryhub::device::set_quiet(settled);
+                        if let Some(last_input) = last_input() {
+                            a.watch_input(last_input, &batteryhub::quiet::requests());
                         }
                         if !a.game_pause(paused_for_game()) {
                             a.start_quick();
@@ -18104,6 +18121,27 @@ mod tests {
         app.on_quick_result(vec![], &[hw]);
         assert!(app.offline_hs5.is_none());
         assert!(!app.quick_hardware().contains(&hw));
+    }
+
+    /// A device whose answers are the only input Windows sees is left alone, whatever it is, until
+    /// the user is back (#1404).
+    #[test]
+    fn a_device_that_keeps_the_pc_awake_is_not_read_while_nobody_is_there() {
+        use batteryhub::quiet::{Request, SETTLED_READS};
+        let (waking, other) = ((0xFFFF, 0x1404), (0xFFFF, 0x1405));
+        let mut app = App::default();
+        app.offline_hw.extend([waking, other]);
+        let mut now = 0;
+        for _ in 0..SETTLED_READS {
+            assert!(app.quick_hardware().contains(&waking));
+            now += 10_000;
+            app.quiet.read_started();
+            app.watch_input(now + 80, &[Request { at: now, product: other }, Request { at: now + 50, product: waking }]);
+        }
+        assert_eq!(app.quick_hardware(), HashSet::from([other]));
+        // The mouse moves.
+        app.watch_input(now + 5_000, &[Request { at: now + 50, product: waking }]);
+        assert_eq!(app.quick_hardware(), HashSet::from([waking, other]));
     }
 
     #[test]

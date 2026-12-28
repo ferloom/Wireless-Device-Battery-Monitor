@@ -14,6 +14,8 @@ Already installed? Use *Check for updates...* in the right-click menu (v1.1 and 
 
 ## Unreleased
 
+- The display turns off and the PC sleeps again with devices whose battery answers Windows takes for input: any such device is now noticed and left alone while nobody is at the PC, not only the MOONDROP GM01 Pro ([#1404](../../issues/1404)).
+
 - Add-on hover card buttons and reading clicks now work.
 - Icon-only add-on readings no longer leave an empty text gap.
 

@@ -566,32 +566,33 @@ fn quick_poll_context(
 fn poll_collections(colls: Vec<HidColl>, ignored: &[(u16, u16)], wanted: impl Fn((u16, u16)) -> bool) -> Vec<HidColl> {
     colls.into_iter().filter(|c| {
         let id = (c.vid, c.pid);
-        wanted(id) && !ignored.contains(&id) && !NEVER_TOUCH.contains(&id) && asking(id)
+        wanted(id) && !ignored.contains(&id) && !NEVER_TOUCH.contains(&id) && !is_left_alone(id)
     }).collect()
 }
 
-/// Drivers that ask a device on a collection Windows counts as input: every answer resets the idle
-/// timer, so a read every ten seconds keeps the display on and the PC awake (#1244). A driver whose
-/// device answers that way is listed here (see `quiet`).
-pub fn answers_as_input(vid: u16, pid: u16) -> bool {
+/// Devices known to answer on a collection Windows counts as input: every answer resets the idle
+/// timer, so a read every ten seconds keeps the display on and the PC awake (#1244). Others are
+/// found while they do it (see `quiet`).
+fn answers_as_input(vid: u16, pid: u16) -> bool {
     (vid, pid) == (drivers::moondrop::VID, drivers::moondrop::PID)
 }
 
-/// Set while the PC is unattended: see `quiet::InputWatch`.
-static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// While the PC is unattended, the products whose answers were its only input: see
+/// `quiet::InputWatch`. None while someone is there.
+static LEFT_ALONE: std::sync::Mutex<Option<BTreeSet<(u16, u16)>>> = std::sync::Mutex::new(None);
 
-pub fn set_quiet(quiet: bool) {
-    QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
+pub fn set_left_alone(products: Option<BTreeSet<(u16, u16)>>) {
+    *LEFT_ALONE.lock().unwrap_or_else(|e| e.into_inner()) = products;
 }
 
-pub fn is_quiet() -> bool {
-    QUIET.load(std::sync::atomic::Ordering::Relaxed)
+/// Whether this product must not be asked now: a device that answers with an input report is left
+/// alone while nobody is at the PC, or its answers would keep it awake.
+pub fn is_left_alone(id: (u16, u16)) -> bool {
+    leaves_alone(LEFT_ALONE.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), id)
 }
 
-/// Whether this product may be asked now: a device that answers with an input report is left alone
-/// while nobody is at the PC, or its answers would keep it awake.
-fn asking((vid, pid): (u16, u16)) -> bool {
-    !is_quiet() || !answers_as_input(vid, pid)
+fn leaves_alone(products: Option<&BTreeSet<(u16, u16)>>, id: (u16, u16)) -> bool {
+    products.is_some_and(|p| p.contains(&id) || answers_as_input(id.0, id.1))
 }
 
 fn hid_collections(rescan: bool) -> Vec<HidColl> {
@@ -709,6 +710,7 @@ pub fn is_ignored(vid: u16, pid: u16) -> bool {
 /// behind a plugged-in receiver was switched on or woke up, which Windows does not report.
 /// Bluetooth, BLE and XInput are not touched.
 pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
+    let _read = crate::quiet::BatteryRead::start();
     let mut ctx = quick_poll_context(ids, hid_collections(false), &ignored_devices(), drivers::logitech_g435::poll_acb);
     if ctx.colls.is_empty() {
         return ctx.out;
@@ -993,6 +995,7 @@ fn in_mta(f: impl FnOnce() -> Vec<DeviceStatus>) -> Vec<DeviceStatus> {
 }
 
 fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
+    let _read = crate::quiet::BatteryRead::start();
     let mut ctx = PollContext { colls: poll_collections(colls, &ignored_devices(), |_| true), ..Default::default() };
     // Vendor drivers first, generic fallbacks last (same order as the original chain).
     drivers::razer_blackshark_ps::poll(&mut ctx);
@@ -1211,6 +1214,15 @@ pub fn dump_hid_collections() -> String {
 mod missing_tests {
     use super::*;
     const RX: Option<(u16, u16)> = Some((0x046D, 0xC543));
+
+    #[test]
+    fn only_devices_that_answer_as_input_are_left_alone_and_only_while_nobody_is_there() {
+        let (waking, other) = ((0x046D, 0xC547), (0x1532, 0x00A6));
+        let listed = (drivers::moondrop::VID, drivers::moondrop::PID);
+        assert!([waking, other, listed].iter().all(|&id| !leaves_alone(None, id)));
+        let products = BTreeSet::from([waking]);
+        assert_eq!([waking, other, listed].map(|id| leaves_alone(Some(&products), id)), [true, false, true]);
+    }
 
     #[test]
     fn live_reading_gets_a_time_but_cached_and_asleep_readings_do_not_get_restamped() {

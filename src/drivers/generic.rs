@@ -47,6 +47,7 @@ fn read_battery(c: &HidColl) -> Option<i32> {
                 }
                 let mut buf = vec![0u8; len as usize];
                 buf[0] = v.ReportID;
+                crate::quiet::asked((c.vid, c.pid));
                 let got = if ty == HidP_Feature {
                     HidD_GetFeature(h, buf.as_mut_ptr() as *mut c_void, len as u32)
                 } else {
