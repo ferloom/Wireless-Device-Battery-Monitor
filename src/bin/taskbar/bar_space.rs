@@ -185,6 +185,46 @@ mod tests {
         }
     }
 
+    /// Each device has a widget of its own, and two of a kind still get their captions (#1405).
+    #[test]
+    fn two_mice_in_widgets_of_their_own_have_captions() {
+        let (bar, _) = bar(WINDOW_EX_STYLE(0), false);
+        let mut a = App { loaded: true, split_devices: true, split_home: Some("home".into()), mirrors_ready: true, taskbar: bar, ..Default::default() };
+        a.strip = create_strip(bar).unwrap();
+        for (key, name, kind) in [("home", "Viper V2", DeviceKind::Mouse), ("own", "Viper V3", DeviceKind::Mouse), ("keys", "K70", DeviceKind::Keyboard)] {
+            let status = DeviceStatus { key: key.into(), name: name.into(), kind, percent: 50, ..Default::default() };
+            a.devices.insert(key.into(), Tracked { status, seen: Instant::now(), reported: name.into() });
+            a.order.push(key.into());
+        }
+        a.paint();
+        a.sync_sensor_strips();
+        // What the widgets of the first mouse, the second one and the keyboard show, once nothing moves any more.
+        let mut shown = |captions_off: bool| {
+            a.captions_off = captions_off;
+            let mut last = Default::default();
+            for _ in 0..30 {
+                a.paint();
+                let of = |key: &str| a.sensor_strips.iter().find(|m| a.device_strips.get(&(m.1.0 as isize)).is_some_and(|k| k == key)).and_then(|m| a.view(m.1)).unwrap().px.clone();
+                let now = [a.mv.px.clone(), of("own"), of("keys")];
+                if now == last && a.presence.is_empty() {
+                    return now;
+                }
+                last = now;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("the widgets do not come to rest");
+        };
+        let (with, without) = (shown(false), shown(true));
+        assert!(with.iter().chain(&without).all(|px| px.iter().any(|&p| p >> 24 > 100)));
+        assert_eq!([0, 1, 2].map(|i| with[i] != without[i]), [true, true, false]);
+        assert_ne!(with[0], with[1], "V2 and V3");
+        assert_eq!(without[0], without[1]);
+        unsafe {
+            let _ = DestroyWindow(a.strip);
+            let _ = DestroyWindow(bar);
+        }
+    }
+
     /// The way the program goes: put there, moved with its animation, asked where it is.
     #[test]
     fn a_widget_goes_where_it_is_sent_at_either_end() {
