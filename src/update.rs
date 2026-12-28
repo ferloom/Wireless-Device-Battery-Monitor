@@ -15,11 +15,14 @@
 //! Uses WinHTTP (part of Windows, loaded only when the user checks) and BCrypt.
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
-use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::System::Diagnostics::Debug::{FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// GitHub repository the updates come from (owner/name).
 pub const REPO: &str = "ferloom/Wireless-Device-Battery-Monitor";
@@ -73,7 +76,7 @@ pub fn check() -> Check {
 }
 
 fn latest_release() -> Result<Release, String> {
-    latest_release_with(http_get_response)
+    latest_release_with(|url| http_get_response(url, ACCEPT_JSON))
 }
 
 fn latest_release_with(mut fetch: impl FnMut(&str) -> Result<HttpBody, String>) -> Result<Release, String> {
@@ -92,6 +95,39 @@ fn latest_release_with(mut fetch: impl FnMut(&str) -> Result<HttpBody, String>) 
         }
         Err(error) => Err(error),
     }
+}
+
+/// A file of this project's repository, as it is on the main branch. GitHub has it in two places: its
+/// file server (raw.githubusercontent.com), which some networks block, and its API. Where one cannot
+/// be reached or has had too many requests, the other is asked (#1380).
+pub fn repository_file(path: &str) -> Result<Vec<u8>, String> {
+    // The file server did not work and the API did: the next file is not made to wait for it again.
+    static API_FIRST: AtomicBool = AtomicBool::new(false);
+    repository_file_with(path, &API_FIRST, |url, accept| Ok(http_get_response(url, accept)?.body))
+}
+
+fn repository_file_with(path: &str, api_first: &AtomicBool, mut fetch: impl FnMut(&str, &str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let server = (format!("https://github.com/{REPO}/raw/main/{path}"), ACCEPT_JSON);
+    let api = (format!("https://api.github.com/repos/{REPO}/contents/{path}?ref=main"), ACCEPT_FILE);
+    let was_api = api_first.load(Ordering::Relaxed);
+    let (first, second) = if was_api { (api, server) } else { (server, api) };
+    let error = match fetch(&first.0, first.1) {
+        Err(e) if is_worth_another_try(&e) => e,
+        done => return done,
+    };
+    let data = fetch(&second.0, second.1).map_err(|e| format!("{error}; {e}"))?;
+    crate::applog::info("add-ons", &format!("{path} was taken from {}: {error}", if was_api { "GitHub's file server" } else { "GitHub's API" }));
+    api_first.store(!was_api, Ordering::Relaxed);
+    Ok(data)
+}
+
+/// What `http_get` says when a server was not reached, or did not answer to the end.
+const NO_CONNECTION: &str = "no connection to";
+const NO_ANSWER: &str = "no answer from";
+
+/// Whether another of GitHub's servers may do better after the error `e`.
+fn is_worth_another_try(e: &str) -> bool {
+    e.starts_with(NO_CONNECTION) || e.starts_with(NO_ANSWER) || matches!(e, "HTTP 403" | "HTTP 429")
 }
 
 fn release_from_sums(sums: &str, sums_url: &str) -> Option<Release> {
@@ -476,12 +512,34 @@ struct HttpBody {
     first_redirect: Option<String>,
 }
 
-/// HTTPS GET. Every redirect stays on an allowed GitHub host. Errors on non-200 answers and on bodies over MAX_BODY.
-pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
-    Ok(http_get_response(url)?.body)
+/// What GitHub's API is asked to answer with: JSON, or a file of the repository as it is.
+const ACCEPT_JSON: &str = "application/vnd.github+json";
+const ACCEPT_FILE: &str = "application/vnd.github.raw+json";
+
+/// What went wrong with a request. WinHTTP's errors are not in Windows' list of messages, where
+/// `Error::message` looks, but in winhttp.dll: without this the reason was left empty.
+fn reason(e: &windows::core::Error) -> String {
+    let code = e.code().0 as u32 & 0xFFFF;
+    let mut buf = [0u16; 512];
+    let len = unsafe {
+        GetModuleHandleW(windows::core::w!("winhttp.dll")).map_or(0, |winhttp| {
+            let from = FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS;
+            FormatMessageW(from, Some(winhttp.0), code, 0, PWSTR(buf.as_mut_ptr()), buf.len() as u32, None)
+        })
+    };
+    let text = if len > 0 { String::from_utf16_lossy(&buf[..len as usize]) } else { e.message() };
+    match text.trim().trim_end_matches(['.', '。']) {
+        "" => format!("error {code}"),
+        text => format!("{text}, error {code}"),
+    }
 }
 
-fn http_get_response(url: &str) -> Result<HttpBody, String> {
+/// HTTPS GET. Every redirect stays on an allowed GitHub host. Errors on non-200 answers and on bodies over MAX_BODY.
+pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    Ok(http_get_response(url, ACCEPT_JSON)?.body)
+}
+
+fn http_get_response(url: &str, accept: &str) -> Result<HttpBody, String> {
     https_target(url)?;
     unsafe {
         let session = Handle(WinHttpOpen(
@@ -518,10 +576,10 @@ fn http_get_response(url: &str) -> Result<HttpBody, String> {
             if request.0.is_null() {
                 return Err("cannot create the request".into());
             }
-            let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
+            let headers: Vec<u16> = format!("Accept: {accept}\r\n").encode_utf16().collect();
             let _ = WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD);
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| format!("no connection ({})", e.message()))?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("no answer ({})", e.message()))?;
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| format!("{NO_CONNECTION} {host} ({})", reason(&e)))?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("{NO_ANSWER} {host} ({})", reason(&e)))?;
             let response = checked_response(
                 host,
                 || query_http_string("the response URL", |buf, len| {
@@ -556,7 +614,7 @@ fn http_get_response(url: &str) -> Result<HttpBody, String> {
                     let mut buf = vec![0u8; 64 * 1024];
                     loop {
                         let mut read = 0u32;
-                        WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read).map_err(|e| e.message().to_string())?;
+                        WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read).map_err(|e| format!("{NO_ANSWER} {host} ({})", reason(&e)))?;
                         if read == 0 {
                             return Ok(Response::Body(body));
                         }
@@ -647,6 +705,60 @@ mod tests {
             assert_eq!(calls, 1);
             assert_eq!(release.map(|r| r.version), api.map(|_| String::from("1.5")));
         }
+    }
+
+    /// Asks for `path` twice on a network where `answer` is what each URL gives: the results, and what was asked.
+    fn ask_twice(answer: impl Fn(&str) -> Result<Vec<u8>, String>) -> ([Result<Vec<u8>, String>; 2], Vec<String>) {
+        let (api_first, mut asked) = (AtomicBool::new(false), Vec::new());
+        let got = [(); 2].map(|_| {
+            repository_file_with("addons/dist/v3.1/a.dll", &api_first, |url, accept| {
+                assert_eq!(accept == ACCEPT_FILE, url.starts_with("https://api.github.com/"), "{url}");
+                asked.push(url.to_string());
+                answer(url)
+            })
+        });
+        (got, asked)
+    }
+
+    #[test]
+    fn a_repository_file_comes_from_the_api_where_the_file_server_is_blocked() {
+        let server = format!("https://github.com/{REPO}/raw/main/addons/dist/v3.1/a.dll");
+        let api = format!("https://api.github.com/repos/{REPO}/contents/addons/dist/v3.1/a.dll?ref=main");
+        assert!(https_target(&server).is_ok() && https_target(&api).is_ok());
+        for blocked in ["no connection to raw.githubusercontent.com (error 12029)", "no answer from github.com (error 12002)", "HTTP 429"] {
+            let (got, asked) = ask_twice(|url| if url == server { Err(blocked.into()) } else { Ok(b"MZ".to_vec()) });
+            assert_eq!(got, [Ok(b"MZ".to_vec()), Ok(b"MZ".to_vec())]);
+            // The second file does not wait for the blocked server again.
+            assert_eq!(asked, [server.clone(), api.clone(), api.clone()], "{blocked}");
+        }
+        // Reachable: the API, which allows few requests, is left alone. So it is when there is no such file.
+        for answer in [Ok(b"MZ".to_vec()), Err("no release found".to_string())] {
+            let (got, asked) = ask_twice(|_| answer.clone());
+            assert_eq!(got, [answer.clone(), answer]);
+            assert_eq!(asked, [server.clone(), server.clone()]);
+        }
+        // Offline: both servers are named.
+        let (got, asked) = ask_twice(|url| Err(format!("{NO_CONNECTION} {}", https_target(url).unwrap().0)));
+        assert_eq!(got[0], Err("no connection to github.com; no connection to api.github.com".into()));
+        assert_eq!(asked, [server.clone(), api.clone(), server.clone(), api.clone()]);
+        // The API has had enough requests: back to the file server.
+        let api_first = AtomicBool::new(true);
+        let got = repository_file_with("addons/dist/v3.1/a.dll", &api_first, |url, _| if url == api { Err("HTTP 403".into()) } else { Ok(b"MZ".to_vec()) });
+        assert!(got.is_ok() && !api_first.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_failed_request_says_why() {
+        // Loads winhttp.dll, where the messages are.
+        drop(Handle(unsafe { WinHttpOpen(None, WINHTTP_ACCESS_TYPE_NO_PROXY, None, None, 0) }));
+        let error = |code: u32| windows::core::Error::from_hresult(windows::Win32::Foundation::WIN32_ERROR(code).to_hresult());
+        assert!(error(ERROR_WINHTTP_CANNOT_CONNECT).message().is_empty(), "Windows knows it: `reason` is not needed any more");
+        for code in [ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_TIMEOUT, ERROR_WINHTTP_SECURE_FAILURE] {
+            let said = reason(&error(code));
+            let text = said.strip_suffix(&format!(", error {code}")).unwrap_or_else(|| panic!("{said}"));
+            assert!(text.len() > 5 && !text.contains(['\r', '\n']), "{said}");
+        }
+        assert_eq!(reason(&error(0xFFF0)), "error 65520");
     }
 
     #[test]

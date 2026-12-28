@@ -159,7 +159,7 @@ pub fn older(id: &str) -> Vec<(&'static str, &'static str)> {
 /// Downloads one of `older`: only the file this BatteryHub knows the checksum of.
 pub fn download_older(id: &str, (version, sha): (&str, &str)) -> Result<Vec<u8>, String> {
     let name = asset(id).ok_or("unknown add-on")?;
-    let data = crate::update::http_get(&format!("https://github.com/{}/raw/main/addons/dist/{version}/{name}", crate::update::REPO))?;
+    let data = crate::update::repository_file(&format!("addons/dist/{version}/{name}"))?;
     if !crate::update::sha256_hex(&data)?.eq_ignore_ascii_case(sha) {
         return Err("checksum mismatch".into());
     }
@@ -207,10 +207,10 @@ fn another_file_is_not_an_official_add_on() {
 
 /// The checksums of this version's add-ons, signature checked like a setup's.
 fn release_sums() -> Result<String, String> {
-    let base = source_url();
-    let sums = crate::update::http_get(&format!("{base}/SHA256SUMS.txt"))?;
+    let base = source();
+    let sums = crate::update::repository_file(&format!("{base}/SHA256SUMS.txt"))?;
     if let Some(key) = crate::update::release_key() {
-        let sig = crate::update::http_get(&format!("{base}/SHA256SUMS.txt.sig"))?;
+        let sig = crate::update::repository_file(&format!("{base}/SHA256SUMS.txt.sig"))?;
         if !crate::update::decode_sig(&sig).is_some_and(|s| crate::update::verify_signature(&sums, &s, &key)) {
             return Err("the release signature does not match this program's release key".into());
         }
@@ -220,8 +220,8 @@ fn release_sums() -> Result<String, String> {
 
 /// Add-ons live in the repository, not on the release page, in a folder per version. An update of
 /// one is a new file and new signed checksums in that folder.
-fn source_url() -> String {
-    format!("https://github.com/{}/raw/main/addons/dist/{}", crate::update::REPO, tag(crate::install::VERSION))
+fn source() -> String {
+    format!("addons/dist/{}", tag(crate::install::VERSION))
 }
 
 /// The release's tag, as build-release.ps1 names it: 3.0.0 is v3.0, 3.0.1 is v3.0.1.
@@ -246,7 +246,7 @@ pub fn download(id: &str) -> Result<Vec<u8>, String> {
     let Some(name) = asset(id) else { return Ok(Vec::new()) };
     let got = (|| {
         let expected = expected(&release_sums()?, id)?;
-        let data = crate::update::http_get(&format!("{}/{name}", source_url()))?;
+        let data = crate::update::repository_file(&format!("{}/{name}", source()))?;
         if crate::update::sha256_hex(&data)? != expected {
             return Err("checksum mismatch".to_owned());
         }
