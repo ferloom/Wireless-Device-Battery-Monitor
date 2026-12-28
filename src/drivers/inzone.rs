@@ -324,7 +324,7 @@ static LAST_AMBIENT: Mutex<Option<Reading>> = Mutex::new(None);
 
 /// The headset answered the ambient setting: noise control is there. A different mode than the
 /// last one heard without a request is told to the listeners (the card, dashboards).
-fn learned_ambient(reading: Option<Reading>) {
+pub(crate) fn learned_ambient(reading: Option<Reading>) {
     let Some(reading) = reading else { return };
     AMBIENT.store(true, Ordering::Relaxed);
     let mut last = LAST_AMBIENT.lock().unwrap_or_else(|e| e.into_inner());

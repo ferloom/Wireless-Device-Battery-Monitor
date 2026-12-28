@@ -324,6 +324,9 @@ fn noise(wanted: Option<Mode>) -> Reply {
 fn noise_on(s: &Serial, wanted: Option<Mode>) -> Result<Reading, Error> {
     let Some((_, p)) = ask_ret(s, EID_AMBIENT) else { return Err(Error::Unavailable) };
     let Some(current) = parse_ambient(&p) else { return Err(Error::Unsupported) };
+    // The diagnostics report reads the last ambient setting heard; a read through the settings
+    // channel (a dashboard working on its own) hears it as well as the battery poll does.
+    super::learned_ambient(Some(current));
     let Some(want) = wanted else { return Ok(current) };
     // The level never goes below 1 on this headset: 0 is taken as 1.
     let want = match want {
