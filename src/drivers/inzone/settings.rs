@@ -261,9 +261,9 @@ fn apply(s: &Serial, ask: Ask) -> Answer {
             changed(ask, state, heard)
         }
         Ask::Balance(v) => {
-            if v > 100 {
-                return refused(ask, Error::Unsupported);
-            }
+            // The headset keeps the balance in steps of ten (it reads back 40 for 45): take the
+            // nearest step and ask for that.
+            let v = snap_balance(v);
             let state = State { balance: v, ..Default::default() };
             let ok = |p: &[u8]| parse_balance(p) == Some(v);
             let heard = change(s, EID_BALANCE, &[v], ok);
@@ -288,6 +288,12 @@ fn apply(s: &Serial, ask: Ask) -> Answer {
             changed(ask, state, heard)
         }
     }
+}
+
+/// The game / chat balance the headset keeps nearest to `v`: it stores steps of ten (45 reads
+/// back as 40), so both the page and the request round to one.
+pub(crate) fn snap_balance(v: u8) -> u8 {
+    (((u16::from(v.min(100)) + 5) / 10) * 10) as u8
 }
 
 /// One GET of `eid` whose answer is a parameter (type RET: a notification is not a reading).
@@ -378,6 +384,14 @@ mod tests {
         for (ask, got) in [(Ask::Volume(31), Error::Unsupported), (Ask::Sidetone(11), Error::Unsupported), (Ask::AutoOff(7), Error::Unsupported)] {
             let a = Answer { ask, result: Err(got), confirmed: false };
             assert_eq!(Answer::unpack(a.pack()).result, Err(got));
+        }
+    }
+
+    #[test]
+    fn the_balance_keeps_its_steps_of_ten() {
+        // Measured on an INZONE H9: sending 45 reads back 40, sending 12 reads back 10.
+        for (asked, kept) in [(0, 0), (12, 10), (45, 50), (100, 100), (200, 100)] {
+            assert_eq!(snap_balance(asked), kept, "{asked}");
         }
     }
 }

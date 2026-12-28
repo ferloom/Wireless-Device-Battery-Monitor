@@ -146,7 +146,7 @@ impl Dash {
             }
             BALANCE => {
                 let Some(track) = self.hits.rect_of(BALANCE) else { return };
-                let value = value_at(track, x, 100);
+                let value = crate::drivers::inzone::settings::snap_balance(value_at(track, x, 100));
                 if value == state.balance {
                     return;
                 }
@@ -200,7 +200,14 @@ impl Dash {
             b.card(pad as f32, top as f32, width as f32, self.px(105.0) as f32, radius, t.card, t.stroke);
             let row = rect(x, top + self.px(12.0), inner, height);
             let track = rect(x, top + self.px(51.0), inner, self.px(34.0));
-            let hover = self.mouse.filter(|_| ready && self.hover == Some(id)).map(|pt| value_at(track, pt.x, max));
+            let hover = self.mouse.filter(|_| ready && self.hover == Some(id)).map(|pt| {
+                let v = value_at(track, pt.x, max);
+                if id == BALANCE {
+                    crate::drivers::inzone::settings::snap_balance(v)
+                } else {
+                    v
+                }
+            });
             let shown = hover.or(value);
             b.text(&name, title, t.text, row, flags);
             let text = match shown {
