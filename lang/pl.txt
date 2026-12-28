@@ -967,3 +967,4 @@ Game / chat = Game / chat
 Headphone volume = Headphone volume
 Auto power off = Auto power off
 No response. Close INZONE Hub and refresh. = No response. Close INZONE Hub and refresh.
+Noise mode = Tryb hałasu

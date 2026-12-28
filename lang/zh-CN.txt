@@ -967,3 +967,4 @@ Game / chat = 游戏/聊天
 Headphone volume = 耳机音量
 Auto power off = 自动关机
 No response. Close INZONE Hub and refresh. = 无响应，请关闭 INZONE Hub 后刷新。
+Noise mode = 噪声模式

@@ -300,7 +300,8 @@ impl Dash {
 
         // The boom microphone: on while flipped down, off (muted) against the earcup.
         let row = rect(left, top, width, row_h);
-        b.text(&tr("Microphone"), name, t.text, row, DT_LEFT | line);
+        // The kind's own name (DeviceKind::Microphone), as the taskbar names what it measures.
+        b.text(&DeviceKind::Microphone.label(), name, t.text, row, DT_LEFT | line);
         let mic_text = match state {
             Some(s) if s.mic_muted => tr("Off"),
             Some(_) => tr("On"),
@@ -382,7 +383,7 @@ impl Dash {
             DiagnosticRow::info(tr("Build version"), crate::install::build_text()),
             DiagnosticRow::info(tr("Noise control"), caps),
             DiagnosticRow::info(tr("Noise mode"), mode),
-            DiagnosticRow::info(tr("Microphone"), state.map(|s| if s.mic_muted { tr("Off") } else { tr("On") }).unwrap_or_else(|| tr("Could not read"))),
+            DiagnosticRow::info(DeviceKind::Microphone.label(), state.map(|s| if s.mic_muted { tr("Off") } else { tr("On") }).unwrap_or_else(|| tr("Could not read"))),
             DiagnosticRow::setting(tr("Headphone volume"), true, state.map(|s| format!("{} / 30", s.volume)), reading, unconfirmed),
             DiagnosticRow::setting(tr("Game / chat"), true, state.map(|s| format!("{} / 100", s.balance)), reading, unconfirmed),
             DiagnosticRow::setting(tr("Sidetone"), true, state.map(|s| format!("{} / 10", s.sidetone)), reading, unconfirmed),
