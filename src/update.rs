@@ -115,7 +115,7 @@ fn repository_file_with(path: &str, api_first: &AtomicBool, mut fetch: impl FnMu
         Err(e) if is_worth_another_try(&e) => e,
         done => return done,
     };
-    let data = fetch(&second.0, second.1).map_err(|e| format!("{error}; {e}"))?;
+    let data = fetch(&second.0, second.1).map_err(|e| format!("{}; {}", with_server(&first.0, &error), with_server(&second.0, &e)))?;
     crate::applog::info("add-ons", &format!("{path} was taken from {}: {error}", if was_api { "GitHub's file server" } else { "GitHub's API" }));
     api_first.store(!was_api, Ordering::Relaxed);
     Ok(data)
@@ -127,7 +127,15 @@ const NO_ANSWER: &str = "no answer from";
 
 /// Whether another of GitHub's servers may do better after the error `e`.
 fn is_worth_another_try(e: &str) -> bool {
-    e.starts_with(NO_CONNECTION) || e.starts_with(NO_ANSWER) || matches!(e, "HTTP 403" | "HTTP 429")
+    e.starts_with(NO_CONNECTION) || e.starts_with(NO_ANSWER) || matches!(e, "HTTP 403" | "HTTP 429") || e.starts_with("HTTP 5")
+}
+
+/// The error `e` of `url`, with the server that a bare status ("HTTP 403") is from.
+fn with_server(url: &str, e: &str) -> String {
+    match https_target(url) {
+        Ok((host, _)) if e.starts_with("HTTP ") => format!("{host}: {e}"),
+        _ => e.to_string(),
+    }
 }
 
 fn release_from_sums(sums: &str, sums_url: &str) -> Option<Release> {
@@ -725,7 +733,7 @@ mod tests {
         let server = format!("https://github.com/{REPO}/raw/main/addons/dist/v3.1/a.dll");
         let api = format!("https://api.github.com/repos/{REPO}/contents/addons/dist/v3.1/a.dll?ref=main");
         assert!(https_target(&server).is_ok() && https_target(&api).is_ok());
-        for blocked in ["no connection to raw.githubusercontent.com (error 12029)", "no answer from github.com (error 12002)", "HTTP 429"] {
+        for blocked in ["no connection to raw.githubusercontent.com (error 12029)", "no answer from github.com (error 12002)", "HTTP 429", "HTTP 503"] {
             let (got, asked) = ask_twice(|url| if url == server { Err(blocked.into()) } else { Ok(b"MZ".to_vec()) });
             assert_eq!(got, [Ok(b"MZ".to_vec()), Ok(b"MZ".to_vec())]);
             // The second file does not wait for the blocked server again.
@@ -741,10 +749,15 @@ mod tests {
         let (got, asked) = ask_twice(|url| Err(format!("{NO_CONNECTION} {}", https_target(url).unwrap().0)));
         assert_eq!(got[0], Err("no connection to github.com; no connection to api.github.com".into()));
         assert_eq!(asked, [server.clone(), api.clone(), server.clone(), api.clone()]);
-        // The API has had enough requests: back to the file server.
-        let api_first = AtomicBool::new(true);
-        let got = repository_file_with("addons/dist/v3.1/a.dll", &api_first, |url, _| if url == api { Err("HTTP 403".into()) } else { Ok(b"MZ".to_vec()) });
-        assert!(got.is_ok() && !api_first.load(Ordering::Relaxed));
+        // The API has had enough requests, or is out of order: back to the file server.
+        for refused in ["HTTP 403", "HTTP 503"] {
+            let api_first = AtomicBool::new(true);
+            let got = repository_file_with("addons/dist/v3.1/a.dll", &api_first, |url, _| if url == api { Err(refused.into()) } else { Ok(b"MZ".to_vec()) });
+            assert!(got.is_ok() && !api_first.load(Ordering::Relaxed));
+            // Both fail: it is said which of them refused.
+            let (got, _) = ask_twice(|url| Err(if url == api { refused.into() } else { format!("{NO_CONNECTION} github.com") }));
+            assert_eq!(got[0], Err(format!("no connection to github.com; api.github.com: {refused}")));
+        }
     }
 
     #[test]
