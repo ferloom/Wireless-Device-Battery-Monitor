@@ -20,6 +20,8 @@ mod panel_settings;
 mod cards;
 #[path = "taskbar/float.rs"]
 mod float;
+#[path = "taskbar/rustyfiles.rs"]
+mod rustyfiles;
 #[path = "taskbar/addon_devices.rs"]
 mod addon_devices;
 #[path = "taskbar/addon_host.rs"]
@@ -165,6 +167,8 @@ const TIMER_NOISE: usize = 34;
 const TIMER_EXIT: usize = 36;
 /// The first read of the batteries: once the widget is on screen, not in the same moment.
 const TIMER_FIRST_POLL: usize = 37;
+const TIMER_RUSTY_MENU: usize = 38;
+const TIMER_RUSTY_HOVER: usize = 39;
 /// Private memory the widget may always keep resident.
 const KEEP_RESIDENT: usize = 1280 * 1024;
 const CHARGE_FRAME_MS: u32 = 40;
@@ -369,10 +373,15 @@ static MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// even if opening the menu returns early.
 /// A window right-clicked while a menu was open: that menu closes and this one's opens after it.
 static MENU_WANTED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(test)]
+static MENU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MENU_REOPEN_POSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn menu_later(from: HWND) {
-    MENU_WANTED.store(from.0 as isize, std::sync::atomic::Ordering::SeqCst);
+    let old = MENU_WANTED.swap(from.0 as isize, std::sync::atomic::Ordering::SeqCst);
+    if old != 0 && old != from.0 as isize {
+        rustyfiles::take_press(HWND(old as *mut _));
+    }
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::EndMenu();
     }
@@ -384,6 +393,7 @@ fn menu_wanted_now() {
     if h != 0 {
         MENU_REOPEN_POSTED.store(true, std::sync::atomic::Ordering::SeqCst);
         if unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_OPEN_QUEUED_MENU, WPARAM(0), LPARAM(0)) }.is_err() {
+            rustyfiles::take_press(HWND(h as *mut _));
             MENU_REOPEN_POSTED.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -393,7 +403,9 @@ struct MenuGuard;
 
 impl MenuGuard {
     fn enter() -> Option<Self> {
-        (!MENU_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst)).then_some(Self)
+        // then_some would construct and drop a second guard on re-entry,
+        // accidentally clearing the first menu's flag.
+        (!MENU_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| Self)
     }
 }
 
@@ -860,6 +872,10 @@ struct App {
     /// Main strip uses a topmost popup owned by `Shell_TrayWnd` (e.g. when Start11's SDTaskbar
     /// sits inside `Shell_TrayWnd` and fights child-window Z-order).
     strip_popup: bool,
+    // A RustyFiles strip uses our own hidden main window as its owner.
+    rusty: Option<rustyfiles::Dock>,
+    rusty_x: Option<i32>,
+    rusty_grab: Option<i32>,
     /// Main taskbar's notification area, to notice when it changes (see tray_probe).
     main_tray: RECT,
     /// Every copy on another monitor knows its place: the strips appear on all taskbars together.
@@ -3162,11 +3178,16 @@ impl App {
             }
         }
         // The main taskbar's widget.
-        let target = self.bar_target(self.taskbar);
+        let target = self.rusty.map_or_else(|| self.bar_target(self.taskbar), |d| d.target());
         let mut mv = std::mem::take(&mut self.mv);
         let before = mv.size;
         let list = self.widget_items(&items, &float::hidden_on(self, self.taskbar, &self.hidden));
+        // Only the Dock's device strip should have no plate. Keep the user's
+        // regular taskbar, add-on and desktop widget settings intact.
+        let background = self.background;
+        self.background &= self.rusty.is_none();
         self.render(&mut mv, list, target, self.strip);
+        self.background = background;
         let resized = before != mv.size;
         self.mv = mv;
         if !self.popping(self.strip) {
@@ -3555,7 +3576,8 @@ impl App {
         // the taskbar and comes back with it. As a window of its own it flashed over the game and
         // stayed away when the taskbar came up. A segmented taskbar would cut a child off. On the
         // others only while they hide themselves, like the devices' copies there.
-        let (taskbar, popup, hides) = (self.taskbar, self.strip_popup, taskbar_autohides());
+        let hides = (self.rusty.is_none() || bars.iter().any(|&b| b != self.taskbar)) && taskbar_autohides();
+        let (taskbar, popup) = (self.taskbar, self.strip_popup);
         let child = |bar: HWND| (if bar == taskbar { !popup } else { hides }) && !segmented(bar);
         let split = self.split_docked();
         let monitors = sections::Monitors::now();
@@ -5423,7 +5445,7 @@ impl App {
     /// "Change position": the widget in `strip` follows the mouse along its taskbar until a click.
     fn begin_move(&mut self, strip: HWND) {
         let strip = if self.view(strip).is_some() { strip } else { self.strip };
-        if strip.0.is_null() || self.strip_vertical(strip) {
+        if strip.0.is_null() || self.strip_vertical(strip) || (self.rusty.is_some() && strip == self.strip) {
             return;
         }
         let before = self.layout_of(strip);
@@ -6129,6 +6151,9 @@ impl App {
     /// when the taskbar cannot host it right now: no taskbar / notification area (Explorer is
     /// restarting or uses an unknown layout), or a vertical taskbar.
     fn ensure_strip(&mut self) -> bool {
+        if let Some(dock) = self.rusty {
+            return self.ensure_rusty_strip(dock);
+        }
         unsafe {
             // The strip is only valid while it still is a window and a child of a live taskbar; a
             // handle that outlived Explorer can be reused by an unrelated window.
@@ -6239,7 +6264,8 @@ impl App {
     fn tick(&mut self) {
         batteryhub::addons::journal::tidy();
         self.bedtime_step();
-        if !self.use_tray_space || self.icons_mode || self.primary_hidden || self.vertical {
+        self.sync_rustyfiles();
+        if self.rusty.is_some() || !self.use_tray_space || self.icons_mode || self.primary_hidden || self.vertical {
             self.tray_space.clear(self.main);
         }
         if std::env::var_os("BH_FORCE_FALLBACK").is_some() {
@@ -6288,9 +6314,12 @@ impl App {
 
     /// Every widget leaves an auto-hiding taskbar's screen edge to the taskbar.
     fn keep_reveal_edges(&self) {
+        if self.rusty.is_some() && self.mirrors.is_empty() && self.parked.is_empty() && self.sensor_strips.is_empty() {
+            return;
+        }
         let hides = taskbar_autohides();
         for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.parked).chain(&self.sensor_strips) {
-            if !strip.0.is_null() {
+            if !strip.0.is_null() && !(strip == self.strip && self.rusty.is_some()) {
                 keep_reveal_edge(bar, strip, hides);
             }
         }
@@ -6397,7 +6426,7 @@ impl App {
         let all_bars = secondary_taskbars();
         // A taskbar that hides itself moves its children with its animation; a popup over it came up
         // late and lingered (#901, PR #902).
-        let hides = taskbar_autohides();
+        let hides = (self.rusty.is_none() || !all_bars.is_empty()) && taskbar_autohides();
         let child = |bar: HWND| hides && !segmented(bar);
         let usable = |bar: HWND, strip: HWND| strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar));
         let create = |bar: HWND| if child(bar) { create_strip(bar) } else { create_copy(bar) };
@@ -7228,6 +7257,7 @@ impl App {
         // The strip owns the open menu; hiding, popping or moving it now dismisses the menu and
         // leaves the widget apparently off until the next placement tick brings it back.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            self.keep_dock_visible();
             return;
         }
         float::sync(self);
@@ -7241,6 +7271,10 @@ impl App {
                     let _ = ShowWindow(self.strip, SW_HIDE);
                 }
             }
+            return;
+        }
+        if let Some(dock) = self.rusty {
+            self.place_rusty_strip(dock);
             return;
         }
         // Behind a full-screen program it stays as it is, like the other widgets (place_widget).
@@ -8620,6 +8654,9 @@ impl App {
 
     /// `settled`: Windows' hover time ran out with the mouse still on the strip.
     fn hover_at(&mut self, on: HWND, x: i32, y: i32, settled: bool) {
+        if self.rusty.is_some() && on == self.strip && rustyfiles::waiting_for_menu(on) {
+            return;
+        }
         // While a widget is dragged another one passing under the mouse makes Windows report that
         // the mouse left: its card opened then and the drag lagged behind the mouse.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.moving.is_some() {
@@ -10554,7 +10591,7 @@ impl App {
         settings::ORDER_LOCKED.store(self.lock_order, std::sync::atomic::Ordering::Relaxed);
         self.hide_empty = batteryhub::util::reg_get_dword(SETTINGS_KEY, "HideWhenEmpty").unwrap_or(0) != 0;
         // Each device is a widget of its own on the taskbar (but one, which keeps the devices' widget).
-        self.split_devices = batteryhub::util::reg_get_dword(SETTINGS_KEY, "SplitDevices").unwrap_or(1) != 0;
+        self.split_devices = self.rusty.is_none() && batteryhub::util::reg_get_dword(SETTINGS_KEY, "SplitDevices").unwrap_or(1) != 0;
         self.split_home = batteryhub::util::reg_get_string(SETTINGS_KEY, "SplitHome").filter(|k| !k.is_empty());
         self.offset_y = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffsetY").unwrap_or(0) as i32;
         self.background = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetBackground").unwrap_or(0) != 0;
@@ -10765,9 +10802,14 @@ fn recent_releases() -> Vec<(String, String)> {
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if asked.is_none_or(|at| at.elapsed() > again) {
         *asked = Some(Instant::now());
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg("--releases").spawn();
-        }
+        // Even creating the helper can block the UI thread on first launch.
+        drop(asked);
+        #[cfg(not(test))]
+        let _ = std::thread::Builder::new().spawn(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--releases").spawn();
+            }
+        });
     }
     list
 }
@@ -12042,8 +12084,12 @@ unsafe fn show_menu(from: Option<HWND>) {
     };
     let mut guard = Some(guard);
     let mut bookmark = None;
-    let mut origin = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut origin) };
+    let press = if float::has_menu_target() { None } else { from.and_then(rustyfiles::take_press) };
+    let origin = press.map(|p| p.origin).unwrap_or_else(|| {
+        let mut pos = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pos) };
+        pos
+    });
     loop {
         bookmark = unsafe { show_menu_once(from, &mut guard, origin, bookmark, None) };
         if bookmark.is_none() {
@@ -12064,6 +12110,11 @@ unsafe fn show_menu_once(
     unsafe {
         use std::rc::Rc;
 
+        let dock_target = if panel.is_none() && !float::has_menu_target() {
+            from.and_then(|h| with_app(|a| a.rusty.filter(|_| h == a.strip).map(|d| (h, d))).flatten())
+        } else {
+            None
+        };
         let (main, taskbar, devices) = with_app(|a| {
             if panel.is_none() {
                 batteryhub::dpi_inline::close();
@@ -12080,16 +12131,20 @@ unsafe fn show_menu_once(
             let drawn_only: Vec<DeviceStatus> = a.readings().into_iter().filter(|d| d.kind == DeviceKind::Speaker && !readings.iter().any(|r| r.key == d.key)).collect();
             readings.extend(drawn_only.into_iter().map(|d| DeviceStatus { kind: DeviceKind::Reading, level_text: "\u{2014}".into(), ..d }));
             devices.extend(sensor_rows(readings, &a.sensor_layout(bar).order));
-            let movable: Vec<_> = devices.iter().map(|d| (d.key.clone(), a.can_move(d))).map(|(k, (b, o))| (k, b, o)).collect();
-            *settings::MOVABLE.lock().unwrap_or_else(|e| e.into_inner()) = movable;
+            if dock_target.is_none() {
+                let movable: Vec<_> = devices.iter().map(|d| (d.key.clone(), a.can_move(d))).map(|(k, (b, o))| (k, b, o)).collect();
+                *settings::MOVABLE.lock().unwrap_or_else(|e| e.into_inner()) = movable;
+            }
             (a.main, a.taskbar, devices)
         })
         .unwrap_or_default();
         // Known connections that are off now: they can be joined too (#818).
-        let off: Vec<DeviceStatus> = with_app(|a| {
-            a.dashboard_devices().into_iter().map(|d| d.0).filter(|d| !d.connected && !a.devices.contains_key(&d.key)).collect()
-        })
-        .unwrap_or_default();
+        let off: Vec<DeviceStatus> = if dock_target.is_some() {
+            Vec::new()
+        } else {
+            with_app(|a| a.dashboard_devices().into_iter().map(|d| d.0).filter(|d| !d.connected && !a.devices.contains_key(&d.key)).collect())
+                .unwrap_or_default()
+        };
         let devices = Rc::new(devices);
         let off = Rc::new(off);
         // The clicked taskbar widget's add-on rows and lock share the ordinary menu.
@@ -12155,11 +12210,16 @@ unsafe fn show_menu_once(
             // One submenu per device: dashboard, history, statistics, rename and its warnings. A single device needs no
             // section.
             let (device_menu, widget_menu) = (section(devices.iter().filter(|d| !d.is_system()).count() > 1), section(true));
-            let default_previews = settings::append_device_menus(device_menu, widget_menu, devices, off, SETTINGS_KEY, &renamed, &hidden, vertical, icons);
-            if short {
-                panel_settings::quick_actions(device_menu, icons);
-                panel_settings::quick_actions(widget_menu, icons);
-            }
+            let default_previews = if dock_target.is_some() {
+                settings::append_quick_device_menus(device_menu, widget_menu, devices, SETTINGS_KEY, &hidden, icons, panel_settings::DEVICE_LINKS)
+            } else {
+                let previews = settings::append_device_menus(device_menu, widget_menu, devices, off, SETTINGS_KEY, &renamed, &hidden, vertical, icons);
+                if short {
+                    panel_settings::quick_actions(device_menu, icons);
+                    panel_settings::quick_actions(widget_menu, icons);
+                }
+                previews
+            };
             attach(device_menu, "Devices", ui::glyph::USB, icons);
             attach(widget_menu, "Widgets", ui::glyph::VIEW, icons);
             if !short && !devices.is_empty() {
@@ -12225,9 +12285,13 @@ unsafe fn show_menu_once(
             let (target, lay, mirroring, lock_order) =
                 with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
             let (offset, offset_y, align_left) = (lay.offset, lay.offset_y, lay.side != SIDE_RIGHT);
-            let others: Vec<(String, String)> =
-                secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect();
-            let languages = batteryhub::i18n::available();
+            // Only the Settings panel uses the monitor and language pickers.
+            let others: Vec<(String, String)> = if short {
+                Vec::new()
+            } else {
+                secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect()
+            };
+            let languages = if short { Vec::new() } else { batteryhub::i18n::available() };
             // Widget: how and where the strip looks (#520).
             if panel.is_some() && let Ok(widget) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(widget);
@@ -12259,6 +12323,8 @@ unsafe fn show_menu_once(
                     &windows::core::HSTRING::from(batteryhub::i18n::trf("Animation speed without focus: {n} FPS (click to change)", &[("n", &BACKGROUND_FPS.load(std::sync::atomic::Ordering::Relaxed).to_string())])),
                 );
                 icons.set(widget, ID_BACKGROUND_FPS as u32, false, ui::glyph::SETTINGS);
+                let dock_active = with_app(|a| a.rusty.is_some() && target == a.strip).unwrap_or(false);
+                let native_only = if dock_active { MF_GRAYED } else { MF_ENABLED };
                 let _ = AppendMenuW(
                     widget,
                     MF_STRING | check(icons_mode),
@@ -12268,7 +12334,7 @@ unsafe fn show_menu_once(
                 icons.set(widget, ID_ICONS_MODE as u32, false, ui::glyph::TRAY);
                 let _ = AppendMenuW(
                     widget,
-                    MF_STRING | check(background),
+                    MF_STRING | native_only | check(background && !dock_active),
                     ID_BACKGROUND,
                     &windows::core::HSTRING::from(tr("Background behind taskbar text (for translucent taskbars)")),
                 );
@@ -12346,7 +12412,7 @@ unsafe fn show_menu_once(
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                     let _ = AppendMenuW(
                         sub,
-                        MF_STRING | if vertical_bar { MF_GRAYED } else { MF_ENABLED },
+                        MF_STRING | if vertical_bar || dock_active { MF_GRAYED } else { MF_ENABLED },
                         ID_POSITION_MOVE,
                         &windows::core::HSTRING::from(tr("Change position (move it, then click)")),
                     );
@@ -13279,14 +13345,16 @@ unsafe fn show_menu_once(
             return None;
         }
         let theme = menu_surface(menu_theme());
-        let mut icons = ui::MenuIcons::new(main, theme.dark);
+        let mut icons = if dock_target.is_some() { ui::MenuIcons::owner_drawn() } else { ui::MenuIcons::new(main, theme.dark) };
         if let Ok(menu) = CreatePopupMenu() {
             let entries = Rc::new(RefCell::new(populate(menu, &mut icons)));
             // With an auto-hiding taskbar the menu belongs to the strip under the cursor (a child of
             // the taskbar): the taskbar then stays the active window and stays shown while the menu
             // is open. Owned by our own window instead, the taskbar hid as soon as the mouse left it
             // for the menu, and took the menu with it.
-            let mut owner = menu_owner(main, from);
+            // A RustyFiles strip is a popup owned by main. Its menu has no
+            // dependency on Explorer, AppBar state or a game's taskbar.
+            let mut owner = if let Some((strip, _)) = dock_target { strip } else { menu_owner(main, from) };
             // The window to activate: the taskbar itself for the strip inside it (a child window can't
             // be the foreground window). With nothing active, StartAllBack's auto-hide hid the
             // taskbar as soon as the mouse left it for the menu and activated its own edge window,
@@ -13297,7 +13365,7 @@ unsafe fn show_menu_once(
             // as the game is active, and the menu went with it (the click only refreshed the card).
             // Our own window owns the menu then, and takes the focus from the game's thread.
             let bar = with_app(|a| a.bar_of(from.unwrap_or(a.strip))).unwrap_or(taskbar);
-            let over_game = menu_over_game(full_screen_app_running(), menu_covering_window(bar));
+            let over_game = dock_target.is_none() && menu_over_game(full_screen_app_running(), menu_covering_window(bar));
             let mut foreground = false;
             if over_game {
                 owner = main;
@@ -13331,15 +13399,27 @@ unsafe fn show_menu_once(
                     Some(refreshed)
                 }
             });
-            let bounds = taskbar_target.and_then(|_| {
-                let mut rect = RECT::default();
-                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                (GetWindowRect(bar, &mut rect).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info).as_bool())
-                    .then_some((rect, info.rcMonitor))
+            let bounds = dock_target.map(|(strip, dock)| dock.menu_bounds(strip)).or_else(|| {
+                taskbar_target.and_then(|_| {
+                    let mut rect = RECT::default();
+                    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    (GetWindowRect(bar, &mut rect).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info).as_bool())
+                        .then_some((rect, info.rcMonitor))
+                })
             });
+            let watch = dock_target.map(|(strip, dock)| rustyfiles::MenuWatch::start(main, strip, dock));
+            let initial = bookmark.is_none();
             let started = Instant::now();
-            let (mut cmd, mut reopen, input) = menu_session::track(menu, owner, origin, bounds, bookmark, update.clone());
+            let (mut cmd, mut reopen, input) = menu_session::track(menu, owner, origin, bounds, bookmark, update.clone(), dock_target.is_some());
             let elapsed = started.elapsed();
+            // A foreground change can cancel the first tracking loop before
+            // Windows paints any rows. Never reopen a menu the user dismissed.
+            if initial && reopen.is_none() && watch.as_ref().is_some_and(|w| w.retry(cmd, input, elapsed)) {
+                let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = SetForegroundWindow(owner);
+                (cmd, reopen, _) = menu_session::track(menu, owner, origin, bounds, None, update.clone(), true);
+            }
+            drop(watch);
             let retry = reopen.is_none() && retry_game_menu(over_game, false, cmd, elapsed, input);
             if over_game {
                 batteryhub::applog::info("menu", &format!("game path=main foreground={foreground} duration_ms={} reopened={retry}", elapsed.as_millis()));
@@ -13348,7 +13428,7 @@ unsafe fn show_menu_once(
                 // Do not call after_menu between attempts: it would reopen the hover card.
                 foreground = take_foreground(main);
                 let started = Instant::now();
-                (cmd, reopen, _) = menu_session::track(menu, owner, origin, bounds, None, update);
+                (cmd, reopen, _) = menu_session::track(menu, owner, origin, bounds, None, update, false);
                 batteryhub::applog::info("menu", &format!("game path=retry foreground={foreground} duration_ms={} reopened=false", started.elapsed().as_millis()));
             }
             let bookmark = reopen.or_else(|| {
@@ -13356,13 +13436,19 @@ unsafe fn show_menu_once(
                     .then(|| menu_session::Bookmark::for_submenu(menu, cmd)).flatten()
             });
             drop(modern);
-            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(if dock_target.is_some() { owner } else { main }), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             if bookmark.is_none() {
                 drop(guard.take());
                 with_app(|a| {
                     a.hide_tip();
-                    if resume_hover_after_menu(over_game, MENU_WANTED.load(std::sync::atomic::Ordering::SeqCst) != 0) { a.after_menu(); }
+                    if resume_hover_after_menu(over_game, MENU_WANTED.load(std::sync::atomic::Ordering::SeqCst) != 0) {
+                        if dock_target.is_some() {
+                            rustyfiles::pause_card(main);
+                        } else {
+                            a.after_menu();
+                        }
+                    }
                 });
             }
             // The widgets do not move under an open menu (see `place`). Between this menu and the
@@ -15197,7 +15283,11 @@ unsafe fn handle_menu_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> b
             }
             let item = unsafe { &*ptr };
             let opacity = menu_session::check_opacity(hwnd, HMENU(item.hwndItem.0), item.itemID);
-            ui::draw_menu_item(hwnd, item, opacity)
+            let drawn = ui::draw_menu_item(hwnd, item, opacity);
+            if drawn {
+                rustyfiles::menu_drawn();
+            }
+            drawn
         }
         _ => false,
     }
@@ -15212,6 +15302,7 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_INITMENUPOPUP => {
+                with_app(|a| a.keep_dock_visible());
                 menu_session::popup_opened(hwnd, wp);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -15227,7 +15318,9 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_MOUSEMOVE => {
                 with_app(|a| {
-                    if a.moving.is_some() {
+                    if a.rusty_grab.is_some() && hwnd == a.strip {
+                        a.drag_rusty_strip();
+                    } else if a.moving.is_some() {
                         a.move_tick();
                     } else if a.pull.is_some() {
                         a.pull_step();
@@ -15263,13 +15356,40 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 });
                 LRESULT(0)
             }
+            // Only the standalone Dock strip opens on the press. Returning
+            // from the button handler before tracking also avoids nested
+            // synchronous messages during owner drawing.
+            WM_RBUTTONDOWN if with_app(|a| a.rusty.is_some() && a.strip == hwnd).unwrap_or(false) => {
+                if with_app(|a| a.moving.is_some()).unwrap_or(false) {
+                    with_app(|a| a.end_move(false));
+                    return LRESULT(0);
+                }
+                rustyfiles::request_menu(hwnd, lp);
+                LRESULT(0)
+            }
+            rustyfiles::OPEN_MENU => {
+                if rustyfiles::pending_for(hwnd) {
+                    if with_app(|a| a.rusty.is_some() && a.strip == hwnd).unwrap_or(false) && IsWindowVisible(hwnd).as_bool() {
+                        with_app(|a| a.end_drag());
+                        show_menu(Some(hwnd));
+                    } else {
+                        rustyfiles::take_press(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_OPEN_QUEUED_MENU => {
                 MENU_REOPEN_POSTED.store(false, std::sync::atomic::Ordering::SeqCst);
                 show_menu(Some(hwnd));
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                if MENU_REOPEN_POSTED.load(std::sync::atomic::Ordering::SeqCst) { return LRESULT(0); }
+                if with_app(|a| a.rusty.is_some() && a.strip == hwnd).unwrap_or(false) {
+                    return LRESULT(0);
+                }
+                if MENU_REOPEN_POSTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    return LRESULT(0);
+                }
                 // Right-click while moving: back to where it was.
                 if with_app(|a| a.moving.is_some()).unwrap_or(false) {
                     with_app(|a| a.end_move(false));
@@ -15285,7 +15405,16 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.end_move(true);
                         a.drag_moved = true; // placing the widget is not a click on a device
                     } else {
-                        a.start_drag(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+                        if a.rusty.is_some() && hwnd == a.strip {
+                            a.drag_moved = false;
+                            if ctrl_down() && !a.lock_order {
+                                a.hide_tip();
+                                a.rusty_grab = Some((lp.0 & 0xFFFF) as i16 as i32);
+                                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                            }
+                        } else {
+                            a.start_drag(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+                        }
                     }
                 });
                 LRESULT(0)
@@ -15293,6 +15422,13 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_LBUTTONUP => {
                 let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
                 with_app(|a| {
+                    if hwnd == a.strip && a.rusty_grab.take().is_some() {
+                        if let Some(x) = a.rusty_x {
+                            save_dword("RustyFilesX", x as u32);
+                        }
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                        return;
+                    }
                     let moved = a.drag_moved;
                     if a.pull.take().is_some() {
                         if a.moving.is_some() {
@@ -15310,6 +15446,7 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             WM_CAPTURECHANGED => {
                 with_app(|a| {
+                    a.rusty_grab = None;
                     a.drag = None;
                     a.pull = None;
                     a.drag_moved = true;
@@ -15477,6 +15614,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     one_version::watch(hwnd);
                 }
                 with_app(|a| match wp.0 {
+                    TIMER_RUSTY_MENU => a.keep_dock_visible(),
+                    TIMER_RUSTY_HOVER => rustyfiles::resume_card(a),
+                    TIMER_PLACE if a.rusty.is_some() && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) => a.keep_dock_visible(),
                     TIMER_POLL => {
                         if !a.game_pause(paused_for_game()) {
                             a.start_poll();
@@ -15653,6 +15793,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_FOREGROUND => {
                 float::front_changed();
                 with_app(|a| {
+                    if a.rusty.is_some() && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                        a.keep_dock_visible();
+                        return;
+                    }
                     a.check_tray_overflow();
                     if a.poll_skipped {
                         a.game_pause(paused_for_game());
@@ -15745,6 +15889,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_INITMENUPOPUP => {
+                with_app(|a| a.keep_dock_visible());
                 menu_session::popup_opened(hwnd, wp);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -16104,6 +16249,7 @@ fn main() {
             // BH_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
             // fallback is decided by tick() after FALLBACK_AFTER_TICKS, so a taskbar that is not
             // ready yet at sign-in does not make icons flash up for a second.
+            a.sync_rustyfiles();
             if std::env::var_os("BH_FORCE_FALLBACK").is_some() || a.icons_mode {
                 a.set_fallback(true);
             } else if a.ensure_strip() {
@@ -17021,6 +17167,7 @@ mod tests {
 
     #[test]
     fn queued_right_clicks_coalesce_into_one_non_mouse_message() {
+        let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let first = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
             let second = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();

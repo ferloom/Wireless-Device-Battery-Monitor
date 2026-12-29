@@ -226,10 +226,13 @@ The strip is a small layered window placed inside the taskbar, left of the notif
 | Situation | What BatteryHub does |
 |---|---|
 | Windows 11, Windows 10, ExplorerPatcher (also the small Windows 10 taskbar) | Strip next to the clock; on the Windows 10 layout the task buttons are narrowed so they never slide under it |
+| RustyFiles Dock at the bottom of the primary monitor | One transparent strip in a gap beside the Start group or the app buttons. The strip hides with the Dock and returns to the Windows taskbar when you turn off the Dock. |
 | Explorer restarts | Recreates exactly one strip on the new taskbar (stray strip windows are removed every second) |
 | Taskbar height, DPI or theme changes (e.g. after leaving full screen) | Re-renders the strip |
 | Vertical taskbar (left or right, Windows 11) | Strip as a column above the notification area; the hover card opens beside the taskbar |
 | Unknown Explorer layout, or the strip cannot be placed for 3 s | **One notification-area icon per device** (level drawn in the icon, a short tooltip and the same menu), back to the strip when possible |
+
+With RustyFiles, leave **Settings → Taskbar → Show as notification-area icons (Windows arranges them)** off. BatteryHub groups the devices automatically and remembers their previous desktop positions. To move the strip within the available space, unlock its position and hold **Ctrl** while dragging. The Dock position is saved separately.
 
 ### Place the interactive widget inside the notification area (Windows 11)
 

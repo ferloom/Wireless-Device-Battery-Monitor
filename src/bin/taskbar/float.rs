@@ -38,7 +38,7 @@ pub(super) fn toggle_devices_everywhere() {
 }
 
 /// A game, a video or anything else fills the whole monitor `hwnd` is on, in front.
-fn fullscreen_there(hwnd: HWND) -> bool {
+pub(super) fn fullscreen_there(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     unsafe {
         let front = GetForegroundWindow();
@@ -301,6 +301,47 @@ fn written(list: &[Float]) -> String {
     list.iter().filter(|f| f.auto.is_none()).map(one).collect::<Vec<_>>().join(";")
 }
 
+// The grouped Dock strip takes over the battery-only widgets. Keep the
+// original layout serialized separately so switching back is lossless, even
+// if an unrelated add-on saves its own window while the Dock is active.
+thread_local! {
+    static PARKED: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub(super) fn dock_mode(active: bool) {
+    if !active {
+        let layout = PARKED.take();
+        floats(|list| list.extend(parse(&layout)));
+        return;
+    }
+    let (saved, windows) = floats(|list| {
+        let (park, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(list).into_iter().partition(|f| f.keys.iter().all(|key| key == "devices" || key.starts_with("dev:")));
+        *list = keep;
+        (written(&park), park.into_iter().map(|f| f.hwnd).filter(|h| *h != 0).collect::<Vec<_>>())
+    });
+    PARKED.set(saved);
+    for h in windows {
+        pace(h, None);
+        unsafe {
+            let _ = DestroyWindow(HWND(h as *mut _));
+        }
+    }
+}
+
+#[test]
+fn rustyfiles_parks_only_battery_groups_and_restores_their_positions_and_locks() {
+    let saved = "dev:mouse\u{1f}dev:keys=402,1375,locked;devices=440,1350,copy;music=8,10";
+    FLOATS.set(Some(parse(saved)));
+    dock_mode(true);
+    assert_eq!(floats(|l| written(l)), "music=8,10");
+    assert!(out_devices().is_empty());
+    dock_mode(false);
+    assert_eq!(floats(|l| written(l)), "music=8,10;dev:mouse\u{1f}dev:keys=402,1375,locked;devices=440,1350,copy");
+    assert_eq!(out_devices(), ["mouse", "keys"]);
+    FLOATS.set(None);
+}
+
 fn save() {
     // A window with nothing left in it is not kept (nor written down as an empty name).
     let empty: Vec<isize> = floats(|l| {
@@ -328,6 +369,11 @@ fn save() {
             own.extend(list);
         }
     }
+    PARKED.with_borrow(|park| {
+        if !park.is_empty() {
+            own.push(park.clone());
+        }
+    });
     let text = own.join(";");
     batteryhub::applog::info("widgets", &format!("layout of the widgets off the taskbar kept by BatteryHub: {}", if text.is_empty() { "none" } else { &text }));
     batteryhub::util::reg_set_string(SETTINGS_KEY, VALUE, &text);
@@ -2303,7 +2349,7 @@ fn fine_clock(on: bool) {
 }
 
 /// The lowest popup menu (any program's) that is open over `r`.
-fn menu_over(r: &RECT) -> Option<HWND> {
+pub(super) fn menu_over(r: &RECT) -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
     let (mut prev, mut lowest) = (None, None);
     while let Ok(m) = unsafe { FindWindowExW(None, prev, w!("#32768"), None) } {
