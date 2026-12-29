@@ -14,6 +14,7 @@ Already installed? Use *Check for updates...* in the right-click menu (v1.1 and 
 
 ## Unreleased
 
+- No battery reads while Windows is locked: with some devices each read lit up the locked screen. The levels are read again as soon as you unlock ([#1404](../../issues/1404)).
 - The display turns off and the PC sleeps again with devices whose battery answers Windows takes for input: any such device is now noticed and left alone while nobody is at the PC, not only the MOONDROP GM01 Pro ([#1404](../../issues/1404)).
 
 - Add-on hover card buttons and reading clicks now work.
