@@ -491,6 +491,8 @@ const ID_LEVEL_COLORS: usize = 218;
 const SENSOR_SIDES: [(u32, &str); 4] = [(SIDE_RIGHT, n_("Right")), (SIDE_ICONS, n_("Next to the icons")), (SIDE_LEFT, n_("Left")), (SIDE_BEFORE, n_("Before the icons"))];
 /// "PlayStation battery over Bluetooth": off unless chosen (drivers/playstation.rs, #906).
 const ID_PS_BLUETOOTH: usize = 219;
+/// "EcoFlow power stations over Bluetooth": off unless chosen (drivers/ecoflow.rs).
+const ID_ECOFLOW: usize = 253;
 const ID_SOUND_TOGGLE: usize = 220;
 const ID_NOTIFY_FULL: usize = 280;
 /// "Disconnect idle controllers": menu ids from here on, one per `idle_pads::CHOICES`.
@@ -12011,7 +12013,7 @@ fn menu_continuation(id: usize, devices: &[DeviceStatus]) -> MenuContinuation {
             || (ID_BEDTIME_BELOW_FIRST..ID_BEDTIME_BELOW_FIRST + BEDTIME_BELOW.len()).contains(&id)
             || (ID_LINK_FIRST..ID_LINK_END).contains(&id)
             || (ID_BEDTIME_FROM_FIRST..ID_BEDTIME_FROM_FIRST + BEDTIME_FROM.len()).contains(&id) => Update,
-        ID_MIRRORING | ID_PS_BLUETOOTH
+        ID_MIRRORING | ID_PS_BLUETOOTH | ID_ECOFLOW
         | ID_POSITION_LEFT | ID_POSITION_RIGHT
         | ID_HEIGHT_UP | ID_HEIGHT_DOWN | ID_LANG_AUTO => Restore,
         id if (ID_HEIGHT_FIRST..ID_HEIGHT_FIRST + HEIGHT_OFFSETS.len()).contains(&id)
@@ -12533,6 +12535,13 @@ unsafe fn show_menu_once(
                     &windows::core::HSTRING::from(tr("PlayStation battery over Bluetooth (some games then ignore the controller)")),
                 );
                 icons.set(settings_menu, ID_PS_BLUETOOTH as u32, false, ui::glyph::WIFI);
+                let _ = AppendMenuW(
+                    settings_menu,
+                    MF_STRING | check(batteryhub::drivers::ecoflow::enabled()),
+                    ID_ECOFLOW,
+                    &windows::core::HSTRING::from(tr("EcoFlow power stations over Bluetooth (shows all in range)")),
+                );
+                icons.set(settings_menu, ID_ECOFLOW as u32, false, ui::glyph::WIFI);
                 let _ = AppendMenuW(settings_menu, MF_STRING | check(batteryhub::drivers::autodetect::enabled()), ID_TRY_UNKNOWN, &windows::core::HSTRING::from(tr("Try to read unknown devices (experimental)")));
                 icons.set(settings_menu, ID_TRY_UNKNOWN as u32, false, ui::glyph::USB);
                 if let Ok(sub) = CreatePopupMenu() {
@@ -13144,6 +13153,10 @@ unsafe fn show_menu_once(
                 }
                 ID_PS_BLUETOOTH => {
                     save_dword(batteryhub::drivers::playstation::BT_FULL_VALUE, !ps_bluetooth() as u32);
+                    with_app(|a| a.start_poll());
+                }
+                ID_ECOFLOW => {
+                    save_dword(batteryhub::drivers::ecoflow::VALUE, !batteryhub::drivers::ecoflow::enabled() as u32);
                     with_app(|a| a.start_poll());
                 }
                 ID_BEDTIME => {

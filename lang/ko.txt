@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: 동기화 대기 중
 Phone Link: reading from {minutes} min ago = Phone Link: {minutes}분 전 값
 Grey hover card (instead of the taskbar's colour) = 마우스 오버 카드를 회색으로 표시 (작업 표시줄 색 대신)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Bluetooth로 PlayStation 배터리 읽기 (일부 게임에서 컨트롤러가 작동하지 않음)
+EcoFlow power stations over Bluetooth (shows all in range) = Bluetooth로 EcoFlow 파워 스테이션 읽기 (범위 내 모두 표시)
 All devices BatteryHub sees: = BatteryHub가 인식하는 모든 장치:
 All done = 완료
 Also remove my settings and battery history = 내 설정과 배터리 기록도 삭제

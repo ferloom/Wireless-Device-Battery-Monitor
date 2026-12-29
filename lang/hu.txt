@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: várakozás a szinkronizálásra
 Phone Link: reading from {minutes} min ago = Phone Link: {minutes} perce mért érték
 Grey hover card (instead of the taskbar's colour) = Szürke lebegő kártya (a tálca színe helyett)
 PlayStation battery over Bluetooth (some games then ignore the controller) = PlayStation akkumulátor Bluetooth-on (egyes játékok ekkor nem látják a kontrollert)
+EcoFlow power stations over Bluetooth (shows all in range) = EcoFlow hordozható áramforrások Bluetooth-on (minden hatótávon belülit mutat)
 All devices BatteryHub sees: = A BatteryHub által látott összes eszköz:
 All done = Kész
 Also remove my settings and battery history = A beállításaim és az akkumulátor-előzmények törlése is

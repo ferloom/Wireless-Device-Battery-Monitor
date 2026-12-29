@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: čeká se na synchronizaci
 Phone Link: reading from {minutes} min ago = Phone Link: údaj starý {minutes} min
 Grey hover card (instead of the taskbar's colour) = Šedá karta po najetí (místo barvy hlavního panelu)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Baterie PlayStation přes Bluetooth (některé hry pak ovladač ignorují)
+EcoFlow power stations over Bluetooth (shows all in range) = Nabíjecí stanice EcoFlow přes Bluetooth (zobrazí všechny v dosahu)
 All devices BatteryHub sees: = Všechna zařízení, která BatteryHub vidí:
 All done = Hotovo
 Also remove my settings and battery history = Odebrat i moje nastavení a historii baterie

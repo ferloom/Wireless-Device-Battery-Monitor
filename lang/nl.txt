@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: wachten op synchronisatie
 Phone Link: reading from {minutes} min ago = Phone Link: meting van {minutes} min geleden
 Grey hover card (instead of the taskbar's colour) = Grijze zweefkaart (in plaats van de kleur van de taakbalk)
 PlayStation battery over Bluetooth (some games then ignore the controller) = PlayStation-batterij via Bluetooth (sommige games negeren dan de controller)
+EcoFlow power stations over Bluetooth (shows all in range) = EcoFlow-powerstations via Bluetooth (toont alle binnen bereik)
 All devices BatteryHub sees: = Alle apparaten die BatteryHub ziet:
 All done = Klaar
 Also remove my settings and battery history = Ook mijn instellingen en batterijgeschiedenis verwijderen

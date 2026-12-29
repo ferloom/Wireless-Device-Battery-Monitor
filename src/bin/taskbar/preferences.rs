@@ -127,6 +127,7 @@ fn toggle(id: usize) -> bool {
             | ID_PAUSE_IN_GAMES
             | ID_MOUSE_DPI
             | ID_PS_BLUETOOTH
+            | ID_ECOFLOW
             | ID_SOUND_TOGGLE
             | ID_AUTOSTART
             | ID_AUTO_UPDATE
@@ -357,7 +358,7 @@ pub(super) fn model(menu: HMENU, icons: &ui::MenuIcons, entries: &MenuEntries, d
     for row in &mut loose {
         row.disabled |= !float::some_out(row.command == ID_FLOAT_FULLSCREEN);
     }
-    let reads = take(&mut system, &[ID_INTERVAL_BASE, ID_KEEP_LEVEL_BASE, ID_ON_CHANGE, ID_PAUSE_IN_GAMES, ID_MOUSE_DPI, ID_PS_BLUETOOTH]);
+    let reads = take(&mut system, &[ID_INTERVAL_BASE, ID_KEEP_LEVEL_BASE, ID_ON_CHANGE, ID_PAUSE_IN_GAMES, ID_MOUSE_DPI, ID_PS_BLUETOOTH, ID_ECOFLOW]);
     let sound = take(&mut system, &[ID_SOUND_TOGGLE]).pop().map(|r| r.children).unwrap_or_default();
     let mut more = vec![];
     for row in &mut system {
@@ -430,7 +431,7 @@ mod tests {
             [
                 ID_BEDTIME, ID_BEDTIME_NOT_GAMES, ID_BEDTIME_NOT_VIDEOS, ID_BEDTIME_TEST, ID_RESET_POSITIONS, ID_UNLINK_ALL, ID_SITE,
                 ID_SITE_DEVICES, ID_FLOAT_FULLSCREEN, ID_FLOAT_MONITORS, ID_FEEDBACK, ID_HIDE_SIGN, ID_SMALL_SIGN, ID_REFRESH_WIDGETS, ID_RING,
-                ID_LEVEL_COLORS, ID_GREY_CARD, ID_PS_BLUETOOTH, ID_SOUND_TOGGLE, ID_CAPTIONS, ID_TEXT_BOLD, ID_PAUSE_IN_GAMES,
+                ID_LEVEL_COLORS, ID_GREY_CARD, ID_PS_BLUETOOTH, ID_ECOFLOW, ID_SOUND_TOGGLE, ID_CAPTIONS, ID_TEXT_BOLD, ID_PAUSE_IN_GAMES,
                 ID_TRY_UNKNOWN, ID_MOUSE_DPI, ID_HELP_GITHUB, ID_HELP_DISCORD, ID_HELP_FREE, ID_SHOW_EMPTY, ID_POSITION_MOVE,
                 ID_MIRRORING, ID_LOCK_ORDER, ID_CHARGE_ANIM, ID_CONNECTION_ICONS, ID_SIDE_ICONS, ID_SIDE_BEFORE,
             ]

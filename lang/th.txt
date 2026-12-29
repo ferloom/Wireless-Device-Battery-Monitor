@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: กำลังรอการซิ�
 Phone Link: reading from {minutes} min ago = Phone Link: ค่าที่อ่านเมื่อ {minutes} นาทีก่อน
 Grey hover card (instead of the taskbar's colour) = การ์ดเมื่อชี้เป็นสีเทา (แทนสีของแถบงาน)
 PlayStation battery over Bluetooth (some games then ignore the controller) = อ่านแบตเตอรี่ PlayStation ผ่าน Bluetooth (บางเกมจะไม่ตอบสนองต่อคอนโทรลเลอร์)
+EcoFlow power stations over Bluetooth (shows all in range) = อ่านแบตเตอรี่สถานีไฟฟ้า EcoFlow ผ่าน Bluetooth (แสดงทุกเครื่องที่อยู่ในระยะ)
 All devices BatteryHub sees: = อุปกรณ์ทั้งหมดที่ BatteryHub มองเห็น:
 All done = เสร็จเรียบร้อย
 Also remove my settings and battery history = ลบการตั้งค่าและประวัติแบตเตอรี่ของฉันด้วย

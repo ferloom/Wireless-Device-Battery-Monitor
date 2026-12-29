@@ -355,6 +355,7 @@ Phone Link: waiting for sync = スマートフォン連携: 同期を待って�
 Phone Link: reading from {minutes} min ago = スマートフォン連携: {minutes} 分前の値
 Grey hover card (instead of the taskbar's colour) = ホバーカードをグレーにする (タスクバーの色の代わり)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Bluetooth で PlayStation のバッテリーを読み取る (一部のゲームでコントローラーが認識されなくなる場合があります)
+EcoFlow power stations over Bluetooth (shows all in range) = Bluetooth で EcoFlow ポータブル電源を読み取る (範囲内のすべてを表示)
 All devices BatteryHub sees: = BatteryHub が認識しているすべてのデバイス:
 All done = 完了
 Also remove my settings and battery history = 設定とバッテリー履歴も削除する
