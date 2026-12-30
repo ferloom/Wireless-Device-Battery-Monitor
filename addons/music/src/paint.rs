@@ -227,6 +227,21 @@ fn rgb_of(c: u32) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
+/// The progress bar of the hover card: left, top, width and height (px at scale `s`).
+pub fn hover_bar(s: f32) -> (i32, i32, i32, i32) {
+    let px = |v: f32| (v * s).round() as i32;
+    let (w, pad_x, pad_top, side) = (px(324.0), px(16.0), px(14.0), px(52.0));
+    (pad_x, pad_top + side + px(12.0), w - pad_x * 2, px(4.0).max(2))
+}
+
+/// The place on the hover card's progress bar at `x`, `y` px of the card, if it is on the bar.
+pub fn hover_seek(x: i32, y: i32, s: f32) -> Option<Button> {
+    let (bx, by, bw, bh) = hover_bar(s);
+    let reach = (9.0 * s).round() as i32;
+    let mid = by + bh / 2;
+    (x >= bx && x < bx + bw && y >= mid - reach && y < mid + reach).then(|| Button::Seek(((x - bx) as f32 / (bw - 1).max(1) as f32).clamp(0.0, 1.0)))
+}
+
 /// The hover card for the `music` widget (view 2), in BatteryHub's card colours (0xBBGGRR).
 /// Transparent canvas (`backed = false`): BatteryHub lays it onto the card's panel.
 pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Option<(Vec<u32>, i32, i32)> {
@@ -256,8 +271,7 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
     let title = fitted_for(&n.title, font(13.5 * s, 600, false), text_max, light);
     let artist = (!n.artist.is_empty()).then(|| fitted_for(&n.artist, font(12.0 * s, 400, false), text_max, light));
     let has_bar = n.len > 0.5;
-    let bar_h = px(4.0).max(2);
-    let bar_gap = px(12.0);
+    let (bar_x, bar_y, bar_w, bar_h) = hover_bar(s);
     let time_gap = px(6.0);
     let run = if n.playing { n.read.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
     let at = (n.at + run).clamp(0.0, n.len.max(0.0));
@@ -268,7 +282,8 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
         (None, None)
     };
     let time_h = elapsed.as_ref().zip(total.as_ref()).map_or(0, |(a, b)| a.h.max(b.h));
-    let h = pad_top + side + if has_bar { bar_gap + bar_h + time_gap + time_h } else { 0 } + pad_bottom;
+    let bar_room = bar_y + bar_h - (pad_top + side);
+    let h = pad_top + side + if has_bar { bar_room + time_gap + time_h } else { 0 } + pad_bottom;
     let mut c = Canvas { px: vec![0; (w * h) as usize], w, h, down: 0, left: 0, seen: (0, i32::MAX) };
     art(&mut c, n, pad_x, pad_top, side, 8.0 * s, text);
     let line_gap = artist.as_ref().map_or(0, |_| px(2.0));
@@ -279,9 +294,7 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
         c.text(a, text_x, top + title.h + line_gap, dim, 1.0);
     }
     if has_bar {
-        let bx = pad_x;
-        let by = pad_top + side + bar_gap;
-        let bw = w - pad_x * 2;
+        let (bx, by, bw) = (bar_x, bar_y, bar_w);
         let r = bar_h as f32 / 2.0;
         c.round(bx, by, bw, bar_h, r, 1.0, |_, _| track);
         let done = ((bw as f64 * at / n.len).round() as i32).clamp(0, bw);
@@ -1047,8 +1060,11 @@ fn strip_in(style: Style, n: &Now, h: i32, s: f32, light: bool) -> (Vec<u32>, i3
     let px = |v: f32| (v * s).round() as i32;
     let fg = if light { 0x1A1A1A } else { 0xFFFFFF };
     let side = px(26.0).min(h - px(6.0)).max(8);
-    // Lyrics need more room than a name: the widget is wider while a song has them.
-    let max = px(match (style, n.lyrics.is_some()) {
+    // Lyrics need more room than a name, and whether they are on is the setting's business, not
+    // the track's: the room is the same for every song, so the widget (and its buttons) keeps its
+    // width when a song's lyrics come or go.
+    let words = style != Style::Compact && crate::shared::flag("MusicLyrics", false) && !crate::shared::flag("MusicLyricsApart", false);
+    let max = px(match (style, words) {
         (Style::Large, false) => 128.0,
         (_, false) => 100.0,
         (Style::Compact, true) => 230.0,
@@ -1063,7 +1079,11 @@ fn strip_in(style: Style, n: &Now, h: i32, s: f32, light: bool) -> (Vec<u32>, i3
     let sung = n.lyrics.is_some() && style != Style::Compact;
     // The small look has no texts, but the lyrics have a row of their own there when they are on.
     let small_sung = n.lyrics.is_some() && style == Style::Compact;
-    let text_w = if small_sung { max + px(8.0) } else { text.as_ref().map_or(0, |(t, a)| t.w.max(if sung { max } else { a.as_ref().map_or(0, |m| m.w + px(22.0)) }).max(px(40.0)) + px(8.0)) };
+    let text_w = if style == Style::Compact {
+        if words { max + px(8.0) } else { 0 }
+    } else {
+        max + px(8.0)
+    };
     let buttons = strip_buttons(style);
     let w = px(8.0) + side + text_w + px(STRIP_BUTTON) * buttons.len() as i32 + px(6.0);
     // Alpha 1 all over: a fully transparent pixel of a layered window lets the mouse through.
@@ -1682,6 +1702,41 @@ mod tests {
         // BatteryHub is told of every one of them, beside the grip's room too.
         for (style, x, y) in [(Style::Standard, 228, 102), (Style::Large, 134, 314), (Style::Compact, 318, 34)] {
             assert!(card_areas(style, 1.0, 14).iter().any(|r| (r[0]..r[2]).contains(&(x + 14)) && (r[1]..r[3]).contains(&y)));
+        }
+    }
+
+    #[test]
+    fn the_hover_card_s_bar_seeks() {
+        let s = 1.5;
+        let (bx, by, bw, bh) = hover_bar(s);
+        let mid = by + bh / 2;
+        let share = |x| match hover_seek(x, mid, s) {
+            Some(Button::Seek(p)) => p,
+            other => panic!("no seek at {x}: {other:?}"),
+        };
+        assert_eq!(share(bx), 0.0);
+        assert!((share(bx + bw - 1) - 1.0).abs() < 1e-6);
+        assert!((share(bx + bw / 2) - 0.5).abs() < 0.01);
+        assert!(hover_seek(bx - 1, mid, s).is_none());
+        assert!(hover_seek(bx + bw, mid, s).is_none());
+        assert!(hover_seek(bx, mid - (9.0 * s).round() as i32 - 1, s).is_none());
+    }
+
+    #[test]
+    fn the_taskbar_row_keeps_its_width_for_every_track() {
+        let words = Arc::new(vec![(0.0, "A line".to_owned())]);
+        let base = Now { title: "A".into(), artist: "B".into(), ..Default::default() };
+        let tracks = [
+            base.clone(),
+            Now { title: "A title that is much too long for its room".into(), artist: "Somebody Else".into(), ..base.clone() },
+            Now { lyrics: Some(words.clone()), ..base.clone() },
+            Now { title: "Another long title".into(), artist: String::new(), lyrics: Some(words), ..base.clone() },
+        ];
+        for (style, name) in STYLES {
+            let w = strip_picture(style, &tracks[0], 48, 1.0, false).1;
+            for track in &tracks[1..] {
+                assert_eq!(strip_picture(style, track, 48, 1.0, false).1, w, "{name}");
+            }
         }
     }
 }

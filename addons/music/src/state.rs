@@ -136,7 +136,11 @@ pub fn command(host: &Host, line: &str, to: &Sender<String>) {
             let v: Vec<&str> = rest.split(' ').collect();
             let n = |i: usize| v.get(i).and_then(|t| t.parse::<f32>().ok()).unwrap_or(0.0);
             let (x, y, w, s) = (n(2) as i32, n(3) as i32, n(4) as i32, n(5).max(0.1));
-            let hit = if n(1) == 0.0 { paint::strip_button(style(), x, w, s) } else { paint::button_at(style(), x, y, s) };
+            let hit = match n(1) as i32 {
+                0 => paint::strip_button(style(), x, w, s),
+                2 => paint::hover_seek(x, y, s),
+                _ => paint::button_at(style(), x, y, s),
+            };
             if let Some(b) = hit.filter(|_| v[0] == MUSIC) {
                 press(b, to);
                 redraw(host);
@@ -198,7 +202,16 @@ pub unsafe extern "C" fn bh_addon_draw(ask: *const Ask, ctx: *mut c_void, take: 
         (MUSIC, 2) => {
             let Some((px, w, h)) = paint::hover_card(now.as_ref(), a.colors(), light, a.scale) else { return 0 };
             let next = if now.as_ref().is_some_and(|n| n.playing && n.len > 0.5) { 1000 } else { 0 };
-            let done = draw::hand(ctx, take, &px, (w, h), next, look(now.as_ref()), &[], false);
+            let has_bar = now.as_ref().is_some_and(|n| n.len > 0.5);
+            let areas = if has_bar {
+                let (bx, by, bw, bh) = paint::hover_bar(a.scale);
+                let reach = (9.0 * a.scale).round() as i32;
+                let mid = by + bh / 2;
+                vec![[bx, mid - reach, bx + bw, mid + reach]]
+            } else {
+                Vec::new()
+            };
+            let done = draw::hand(ctx, take, &px, (w, h), next, look(now.as_ref()), &areas, false);
             draw::give_back(px);
             done
         }
