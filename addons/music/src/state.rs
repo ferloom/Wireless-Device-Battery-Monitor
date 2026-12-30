@@ -83,6 +83,8 @@ pub fn heard(host: &Host, mut new: Now) -> bool {
     {
         let mut kept = kept();
         new.read = Some(Instant::now());
+        // The player is now where a released drag went: the bar shows its place again.
+        paint::drag_done(&new);
         if let Some(old) = kept.as_ref() {
             new.flipped = if old.playing != new.playing { Some(Instant::now()) } else { old.flipped };
             new.pressed = old.pressed;
@@ -142,8 +144,9 @@ pub fn command(host: &Host, line: &str, to: &Sender<String>) {
                 _ => paint::button_at(style(), x, y, s),
             };
             if let Some(b) = hit.filter(|_| v[0] == MUSIC) {
-                if matches!(b, Button::Seek(_)) && let Some(cur) = now() {
-                    paint::drag_to(&cur, None);
+                if let (Button::Seek(share), Some(cur)) = (b, now()) {
+                    // The bar stays where it was clicked until the player says it is there.
+                    paint::seek_to(&cur, share);
                 }
                 press(b, to);
                 redraw(host);
@@ -164,7 +167,8 @@ pub fn command(host: &Host, line: &str, to: &Sender<String>) {
             let v: Vec<&str> = rest.split(' ').collect();
             if v[0] == MUSIC && let Some(cur) = now() {
                 let share = paint::dragged_share(&cur);
-                paint::drag_to(&cur, None);
+                // The bar stays where it was let go until the player reports the new place.
+                paint::drag_released(&cur);
                 if let Some(share) = share {
                     press(Button::Seek(share), to);
                 }

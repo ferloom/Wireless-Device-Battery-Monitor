@@ -3,7 +3,7 @@
 use crate::draw::{Mask, copy_of, filled, line_mask, make_font, mask};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::HFONT;
 
 /// Seconds since the first frame: what the animations run on.
@@ -248,23 +248,83 @@ pub fn hover_seek(x: i32, y: i32, s: f32) -> Option<Button> {
     (x >= bx && x < bx + bw && y >= mid - reach && y < mid + reach).then(|| Button::Seek(hover_bar_share(x, s)))
 }
 
-/// The share the hover card's progress bar is dragged to, and the track it is for
-/// ("title\u{1}length"): another track drops it.
-static DRAGGED: Mutex<Option<(String, f32)>> = Mutex::new(None);
+/// The share the hover card's progress bar is dragged to, the track it is for
+/// ("title\u{1}length"), and when the button came up (None while the bar is held): another track
+/// drops it.
+struct Drag {
+    track: String,
+    share: f32,
+    let_go: Option<Instant>,
+}
+
+static DRAGGED: Mutex<Option<Drag>> = Mutex::new(None);
+
+/// A released drag holds the bar at the share it went to this long at most, should the player not
+/// report the new place: the bar then shows the player's place again.
+const SEEK_HOLD: Duration = Duration::from_millis(2500);
+/// How near the player's place must be to the share it went to for the seek to be done (seconds).
+const SEEK_NEAR: f64 = 1.5;
 
 fn track_id(n: &Now) -> String {
     format!("{}\u{1}{:.3}", n.title, n.len)
 }
 
-/// The bar of the track `n` is dragged to `share` (None: the drag ended).
-pub fn drag_to(n: &Now, share: Option<f32>) {
-    *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = share.map(|s| (track_id(n), s.clamp(0.0, 1.0)));
+fn hold(n: &Now, share: f32, let_go: Option<Instant>) {
+    *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Drag { track: track_id(n), share: share.clamp(0.0, 1.0), let_go });
 }
 
-/// The share the track `n` is dragged to right now, while its bar is held.
+/// The bar of the track `n` is dragged to `share` (None: the drag ended).
+pub fn drag_to(n: &Now, share: Option<f32>) {
+    match share {
+        Some(s) => hold(n, s, None),
+        None => *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = None,
+    }
+}
+
+/// The button came up: the bar stays where it was dragged to until the player says it is there,
+/// so it does not jump back to the old place for the moment the player takes to seek.
+pub fn drag_released(n: &Now) {
+    let mut d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drag) = d.as_mut().filter(|d| d.let_go.is_none()) {
+        if drag.track == track_id(n) {
+            drag.let_go = Some(Instant::now());
+        } else {
+            *d = None;
+        }
+    }
+}
+
+/// A click on the bar seeks to `share`: the bar is held there as after a released drag.
+pub fn seek_to(n: &Now, share: f32) {
+    hold(n, share, Some(Instant::now()));
+}
+
+/// The player says the track `n` is at its place: a released drag is done once the player is near
+/// where it went (the bar then shows the player's place again) or the track is another.
+pub fn drag_done(n: &Now) {
+    let mut d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drag) = &*d
+        && drag.let_go.is_some()
+        && (drag.track != track_id(n) || (n.at - drag.share as f64 * n.len).abs() <= SEEK_NEAR)
+    {
+        *d = None;
+    }
+}
+
+/// The share the track `n` is dragged to right now, while its bar is held (or has just been let go
+/// and the player has yet to be there).
 pub fn dragged_share(n: &Now) -> Option<f32> {
-    let d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
-    d.as_ref().filter(|(t, _)| *t == track_id(n)).map(|(_, s)| *s)
+    let mut d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drag) = d.as_ref() {
+        if drag.track != track_id(n) {
+            return None;
+        }
+        if drag.let_go.is_some_and(|t| t.elapsed() >= SEEK_HOLD) {
+            *d = None;
+            return None;
+        }
+    }
+    d.as_ref().map(|drag| drag.share)
 }
 
 /// The hover card for the `music` widget (view 2), in BatteryHub's card colours (0xBBGGRR).
@@ -1743,6 +1803,35 @@ mod tests {
         drag_to(&n, Some(-1.0));
         assert_eq!(dragged_share(&n), Some(0.0));
         drag_to(&n, None);
+        assert_eq!(dragged_share(&n), None);
+    }
+
+    #[test]
+    fn a_released_drag_holds_the_bar_until_the_player_is_there() {
+        let n = Now { title: "T".into(), artist: "A".into(), playing: true, at: 1.0, len: 200.0, ..Default::default() };
+        // Held: the bar goes with the mouse.
+        drag_to(&n, Some(0.5));
+        assert_eq!(dragged_share(&n), Some(0.5));
+        // Let go: the bar stays there while the player still reports the old place.
+        drag_released(&n);
+        assert_eq!(dragged_share(&n), Some(0.5));
+        drag_done(&Now { at: 2.0, ..n.clone() });
+        assert_eq!(dragged_share(&n), Some(0.5));
+        // The player is there: the bar follows the player again.
+        drag_done(&Now { at: 100.0, ..n.clone() });
+        assert_eq!(dragged_share(&n), None);
+        // Another track drops it.
+        drag_to(&n, Some(0.5));
+        drag_released(&n);
+        drag_done(&Now { title: "U".into(), at: 100.0, ..n.clone() });
+        assert_eq!(dragged_share(&n), None);
+        // A seek the player never reports is let go after a while.
+        seek_to(&n, 0.25);
+        assert_eq!(dragged_share(&n), Some(0.25));
+        {
+            let mut d = DRAGGED.lock().unwrap();
+            d.as_mut().unwrap().let_go = Instant::now().checked_sub(Duration::from_secs(5));
+        }
         assert_eq!(dragged_share(&n), None);
     }
 
