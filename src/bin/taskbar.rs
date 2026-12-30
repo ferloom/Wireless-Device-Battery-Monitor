@@ -351,6 +351,8 @@ const CARD_HIDE_MS: f32 = 110.0;
 const CARD_AWAY_MS: u128 = 300;
 /// Old and new card blending when the mouse moves to another device (like the taskbar's previews).
 const CARD_CROSS_MS: f32 = 130.0;
+/// Shortest time between two animation frames drawn from the mouse handlers (ms).
+const CARD_INPUT_FRAME_MS: u128 = 7;
 /// Strongest blur of the card's content during its animations (px at 100 % scaling).
 const BLUR_MAX: f32 = 6.0;
 /// Automatic update check this long after start-up; when the network is not up yet (e.g. right
@@ -627,19 +629,52 @@ mod prof {
     pub fn add(c: &AtomicU64, v: u64) {
         c.fetch_add(v, Ordering::Relaxed);
     }
+    /// Frame pacing diagnostics: time since the previous animation frame, when this frame ran.
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static FRAME_GAPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    pub fn frame_mark() {
+        if std::env::var_os("BH_PROFILE").is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = *last {
+            let ms = now.duration_since(at).as_secs_f32() * 1000.0;
+            if ms < 5000.0 {
+                FRAME_GAPS.lock().unwrap_or_else(|e| e.into_inner()).push(ms.round() as u32);
+            }
+        }
+        *last = Some(now);
+    }
     pub fn report() {
         if std::env::var_os("BH_PROFILE").is_none() {
             return;
         }
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let f = g(&FRAMES).max(1);
+        let gaps = std::mem::take(&mut *FRAME_GAPS.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut sorted = gaps.clone();
+        sorted.sort();
+        let n = sorted.len();
+        let (avg, p50, p90, max) = if n == 0 {
+            (0, 0, 0, 0)
+        } else {
+            (gaps.iter().sum::<u32>() / n as u32, sorted[n / 2], sorted[(n * 9 / 10).min(n - 1)], sorted[n - 1])
+        };
+        let recent: Vec<String> = gaps.iter().rev().take(40).rev().map(|v| v.to_string()).collect();
         super::dbg_log(&format!(
-            "card profile: {} frames, compose {} us/frame, present {} us/frame, {} renders ({} us each)",
+            "card profile: {} frames, compose {} us/frame, present {} us/frame, {} renders ({} us each); gaps n={} avg={} p50={} p90={} max={} ms, last: [{}]",
             g(&FRAMES),
             g(&COMPOSE_US) / f,
             g(&PRESENT_US) / f,
             g(&RENDERS),
-            g(&RENDER_US) / g(&RENDERS).max(1)
+            g(&RENDER_US) / g(&RENDERS).max(1),
+            n,
+            avg,
+            p50,
+            p90,
+            max,
+            recent.join(",")
         ));
     }
 }
@@ -7825,6 +7860,7 @@ impl App {
             self.card_anim =
                 CardAnim {
                 at: old.at,
+                last: old.last,
                 showing: true,
                 visible: true,
                 x,
@@ -8008,6 +8044,7 @@ impl App {
 
     /// Mouse on the card: the hour under it on the chart (whole hours, or now) is shown.
     fn card_mouse(&mut self) {
+        self.card_tick();
         let Some(content) = self.card_anim.content.clone() else { return };
         if !self.card_anim.showing || self.card_anim.prev.is_some() {
             return;
@@ -8414,6 +8451,8 @@ impl App {
     /// switch between devices (background glides and stretches, contents cross-fade). Drawn
     /// straight into the card's bitmap: no allocation per frame.
     fn card_frame(&mut self, t: f32) {
+        prof::frame_mark();
+        self.card_anim.last = Some(Instant::now());
         if !popup_allowed(MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)) { return; }
         if self.card.0.is_null() {
             return;
@@ -8493,6 +8532,20 @@ impl App {
         self.card_anim.drawn_h = bh;
         let bgc = CardBg { bx, bw, h: bh, radius, bg, border };
         Some((pos, size, bgc, layers, alpha, content.w))
+    }
+
+    /// The mouse handlers give the running animation its frames as well. While the mouse moves,
+    /// Windows delivers the queued mouse messages ahead of WM_TIMER (the lowest in the queue), so
+    /// a switch between cards waited tens to hundreds of milliseconds between frames and looked
+    /// as if it ran at a handful of frames a second. At most one frame per CARD_INPUT_FRAME_MS.
+    fn card_tick(&mut self) {
+        if self.card_anim.at.is_none() {
+            return;
+        }
+        if self.card_anim.last.is_some_and(|at| at.elapsed().as_millis() < CARD_INPUT_FRAME_MS) {
+            return;
+        }
+        self.card_step();
     }
 
     /// TIMER_CARD: advances the card's animation; stops the timer (and hides) when done.
@@ -8625,6 +8678,7 @@ impl App {
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.moving.is_some() {
             return;
         }
+        self.card_tick();
         let vertical = self.strip_vertical(on);
         if self.drag.is_some() {
             if !vertical && float::pull_device(self, on) {
@@ -14972,6 +15026,8 @@ fn shift_left_of(mut left: i32, w: i32, gap: i32, others: &[(i32, i32)]) -> i32 
 struct CardAnim {
     /// Start of the running fade, None when it is at rest.
     at: Option<Instant>,
+    /// When the last frame was drawn: paces frames given from the mouse handlers too.
+    last: Option<Instant>,
     /// Fading in (true) or out.
     showing: bool,
     /// On screen (or fading out).
