@@ -234,12 +234,37 @@ pub fn hover_bar(s: f32) -> (i32, i32, i32, i32) {
     (pad_x, pad_top + side + px(12.0), w - pad_x * 2, px(4.0).max(2))
 }
 
+/// The share of the hover card's bar at `x` px of the card, clamped to it.
+pub fn hover_bar_share(x: i32, s: f32) -> f32 {
+    let (bx, _, bw, _) = hover_bar(s);
+    ((x - bx) as f32 / (bw - 1).max(1) as f32).clamp(0.0, 1.0)
+}
+
 /// The place on the hover card's progress bar at `x`, `y` px of the card, if it is on the bar.
 pub fn hover_seek(x: i32, y: i32, s: f32) -> Option<Button> {
     let (bx, by, bw, bh) = hover_bar(s);
     let reach = (9.0 * s).round() as i32;
     let mid = by + bh / 2;
-    (x >= bx && x < bx + bw && y >= mid - reach && y < mid + reach).then(|| Button::Seek(((x - bx) as f32 / (bw - 1).max(1) as f32).clamp(0.0, 1.0)))
+    (x >= bx && x < bx + bw && y >= mid - reach && y < mid + reach).then(|| Button::Seek(hover_bar_share(x, s)))
+}
+
+/// The share the hover card's progress bar is dragged to, and the track it is for
+/// ("title\u{1}length"): another track drops it.
+static DRAGGED: Mutex<Option<(String, f32)>> = Mutex::new(None);
+
+fn track_id(n: &Now) -> String {
+    format!("{}\u{1}{:.3}", n.title, n.len)
+}
+
+/// The bar of the track `n` is dragged to `share` (None: the drag ended).
+pub fn drag_to(n: &Now, share: Option<f32>) {
+    *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = share.map(|s| (track_id(n), s.clamp(0.0, 1.0)));
+}
+
+/// The share the track `n` is dragged to right now, while its bar is held.
+pub fn dragged_share(n: &Now) -> Option<f32> {
+    let d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    d.as_ref().filter(|(t, _)| *t == track_id(n)).map(|(_, s)| *s)
 }
 
 /// The hover card for the `music` widget (view 2), in BatteryHub's card colours (0xBBGGRR).
@@ -274,7 +299,7 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
     let (bar_x, bar_y, bar_w, bar_h) = hover_bar(s);
     let time_gap = px(6.0);
     let run = if n.playing { n.read.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
-    let at = (n.at + run).clamp(0.0, n.len.max(0.0));
+    let at = dragged_share(n).map_or_else(|| (n.at + run).clamp(0.0, n.len.max(0.0)), |share| share as f64 * n.len);
     let time_f = font(11.0 * s, 400, false);
     let (elapsed, total) = if has_bar {
         (Some(line_mask(&clock(at), time_f, light)), Some(line_mask(&clock(n.len), time_f, light)))
@@ -1703,6 +1728,22 @@ mod tests {
         for (style, x, y) in [(Style::Standard, 228, 102), (Style::Large, 134, 314), (Style::Compact, 318, 34)] {
             assert!(card_areas(style, 1.0, 14).iter().any(|r| (r[0]..r[2]).contains(&(x + 14)) && (r[1]..r[3]).contains(&y)));
         }
+    }
+
+    #[test]
+    fn a_drag_belongs_to_the_track_it_is_for() {
+        let n = Now { title: "T".into(), artist: "A".into(), playing: true, at: 1.0, len: 200.0, ..Default::default() };
+        assert_eq!(dragged_share(&n), None);
+        drag_to(&n, Some(0.5));
+        assert_eq!(dragged_share(&n), Some(0.5));
+        assert_eq!(dragged_share(&Now { title: "U".into(), ..n.clone() }), None);
+        assert_eq!(dragged_share(&Now { len: 201.0, ..n.clone() }), None);
+        drag_to(&n, Some(2.0));
+        assert_eq!(dragged_share(&n), Some(1.0));
+        drag_to(&n, Some(-1.0));
+        assert_eq!(dragged_share(&n), Some(0.0));
+        drag_to(&n, None);
+        assert_eq!(dragged_share(&n), None);
     }
 
     #[test]

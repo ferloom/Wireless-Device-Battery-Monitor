@@ -142,7 +142,40 @@ pub fn command(host: &Host, line: &str, to: &Sender<String>) {
                 _ => paint::button_at(style(), x, y, s),
             };
             if let Some(b) = hit.filter(|_| v[0] == MUSIC) {
+                if matches!(b, Button::Seek(_)) && let Some(cur) = now() {
+                    paint::drag_to(&cur, None);
+                }
                 press(b, to);
+                redraw(host);
+            }
+        }
+        // drag <key> <view> <x> <y> <width> <scale>: the bar of the hover card is held, moved here.
+        "drag" => {
+            let v: Vec<&str> = rest.split(' ').collect();
+            let n = |i: usize| v.get(i).and_then(|t| t.parse::<f32>().ok()).unwrap_or(0.0);
+            let (x, s) = (n(2) as i32, n(5).max(0.1));
+            if v[0] == MUSIC && n(1) as i32 == 2 && let Some(cur) = now() {
+                paint::drag_to(&cur, Some(paint::hover_bar_share(x, s)));
+                redraw(host);
+            }
+        }
+        // drag-end <key> <view> ...: the button came up: seek where the bar was dragged to.
+        "drag-end" => {
+            let v: Vec<&str> = rest.split(' ').collect();
+            if v[0] == MUSIC && let Some(cur) = now() {
+                let share = paint::dragged_share(&cur);
+                paint::drag_to(&cur, None);
+                if let Some(share) = share {
+                    press(Button::Seek(share), to);
+                }
+                redraw(host);
+            }
+        }
+        // drag-cancel <key> <view>: the drag ended without a release.
+        "drag-cancel" => {
+            let v: Vec<&str> = rest.split(' ').collect();
+            if v[0] == MUSIC && let Some(cur) = now() {
+                paint::drag_to(&cur, None);
                 redraw(host);
             }
         }
