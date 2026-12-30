@@ -792,6 +792,25 @@ fn move_on(a: &mut App, bar: HWND, key: &str, to: To) {
     if a.moving.is_some() {
         return;
     }
+    if key == DEVICES
+        && bar == a.taskbar
+        && let Some(dock) = a.rusty
+    {
+        if a.lock_order {
+            return;
+        }
+        match to {
+            To::Step(step) => {
+                let Some(side) = dock.step(a.mv.size, &a.rusty_layout, step) else { return };
+                a.note_layout(a.strip, true, |l| (l.side, l.offset) = (side, 0));
+            }
+            To::At(x) => {
+                a.move_dock_strip(x - a.mv.size.cx / 2);
+                a.save_dock_layout();
+            }
+        }
+        return;
+    }
     let row: Vec<(HWND, i32, i32)> = a.widgets_on(bar).into_iter().filter(|m| !is_out(a, m.0)).collect();
     let Some(from) = row.iter().position(|r| name_of(a, r.0) == Some(key)) else { return };
     let (strip, x, w) = row[from];

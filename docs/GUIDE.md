@@ -232,7 +232,13 @@ The strip is a small layered window placed inside the taskbar, left of the notif
 | Vertical taskbar (left or right, Windows 11) | Strip as a column above the notification area; the hover card opens beside the taskbar |
 | Unknown Explorer layout, or the strip cannot be placed for 3 s | **One notification-area icon per device** (level drawn in the icon, a short tooltip and the same menu), back to the strip when possible |
 
-With RustyFiles, leave **Settings → Taskbar → Show as notification-area icons (Windows arranges them)** off. BatteryHub groups the devices automatically and remembers their previous desktop positions. To move the strip within the available space, unlock its position and hold **Ctrl** while dragging. The Dock position is saved separately.
+### RustyFiles Dock
+
+Leave **Settings → Taskbar → Show as notification-area icons (Windows arranges them)** off. BatteryHub groups the devices on the bottom Dock of the primary monitor and remembers their previous desktop positions.
+
+Under **Settings → Taskbar → Widget position**, choose **Left** for the gap after Start and search, **Before the icons** for the left of the first app, **Next to the icons** for the right of the last app, or **Right** for the gap beside the notification area. If the chosen gap becomes too narrow, the strip uses the other gap until the original one has room again.
+
+**Position on the taskbar** adjusts the gap from the right edge when **Right** is selected. **Height on the taskbar** shifts the readings up or down within the strip at any position. To choose a spot by hand, unlock device positions and hold **Ctrl** while dragging, or use **Change position** and click to place the strip. Right-click to cancel a move. BatteryHub saves the Dock position separately from the Windows taskbar.
 
 ### Place the interactive widget inside the notification area (Windows 11)
 

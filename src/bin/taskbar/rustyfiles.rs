@@ -1,6 +1,7 @@
 //! Use the regular strip renderer over the gap beside RustyFiles' Start
 //! group. No foreign parent, hooks into other processes or edits to the Dock.
 use super::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Dock {
@@ -217,27 +218,72 @@ impl Dock {
         Self { system: HWND::default(), pid: 0, bar: HWND::default(), dpi, screen, left, first_app, last_app, tray, shown }
     }
 
-    pub(super) fn target(self) -> Target {
+    pub(super) fn target(self, lay: &Layout) -> Target {
         let h = self.left.bottom - self.left.top;
-        Target { s: self.dpi as f32 / 96.0, extent: h.clamp(px(24, self.dpi), px(48, self.dpi)), vertical: false, shift_y: 0.0 }
+        Target { s: self.dpi as f32 / 96.0, extent: h.clamp(px(24, self.dpi), px(48, self.dpi)), vertical: false, shift_y: lay.offset_y as f32 }
     }
 
-    fn origin(self, size: SIZE, x: Option<i32>) -> Option<POINT> {
+    fn origin(self, size: SIZE, lay: &Layout) -> Option<POINT> {
         if !self.shown || size.cx <= 1 || size.cy <= 0 {
             return None;
         }
         let gap = px(8, self.dpi);
-        let wanted = x.map(|n| self.screen.left + px(n.clamp(0, 32000), self.dpi));
-        // A battery must never make a Start, app or tray button unclickable.
-        [(self.left.right, self.first_app), (self.last_app, self.tray)]
-            .into_iter()
-            .filter_map(|(l, r)| {
-                let (min, max) = (l + gap, r - gap - size.cx);
-                (min <= max).then(|| wanted.unwrap_or(min).clamp(min, max))
-            })
-            .min_by_key(|&v| (wanted.unwrap_or(self.screen.left) - v).abs())
-            .map(|x| POINT { x, y: (self.left.top + self.left.bottom - size.cy).div_euclid(2) })
+        let room = |l: i32, r: i32| {
+            let (min, max) = (l.max(self.screen.left) + gap, r.min(self.screen.right) - gap - size.cx);
+            (min <= max).then_some((min, max))
+        };
+        let before = room(self.left.right, self.first_app);
+        let after = room(self.last_app, self.tray);
+        // If a group grows, borrow the other gap only until the preferred one fits again.
+        // A large offset must never move the strip through the application buttons.
+        let x = match lay.side {
+            SIDE_LEFT => before.or(after)?.0,
+            SIDE_BEFORE => before.map(|b| b.1).or_else(|| after.map(|a| a.0))?,
+            SIDE_ICONS => after.map(|a| a.0).or_else(|| before.map(|b| b.1))?,
+            SIDE_FREE => {
+                let end = self.screen.right - self.screen.left;
+                let wanted = self.screen.left + hand_x(lay.free_x.clamp(-32000, 32000), size.cx, end, self.dpi as f32 / 96.0);
+                [before, after].into_iter().flatten().map(|(l, r)| wanted.clamp(l, r)).min_by_key(|x| x.abs_diff(wanted))?
+            }
+            _ => {
+                let (min, max) = after.or(before)?;
+                (max - px(lay.offset.min(POSITION_MAX) as i32, self.dpi)).max(min)
+            }
+        };
+        Some(POINT { x, y: (self.left.top + self.left.bottom - size.cy).div_euclid(2) })
     }
+
+    // The arrows in the dashboard advance to the next distinct available position.
+    pub(super) fn step(self, size: SIZE, lay: &Layout, step: isize) -> Option<u32> {
+        let x = self.origin(size, lay)?.x;
+        let mut candidate = lay.clone();
+        candidate.offset = 0;
+        [SIDE_LEFT, SIDE_BEFORE, SIDE_ICONS, SIDE_RIGHT]
+            .into_iter()
+            .filter_map(|side| {
+                candidate.side = side;
+                let next = self.origin(size, &candidate)?.x;
+                ((next - x).signum() as isize == step).then_some((next.abs_diff(x), side))
+            })
+            .min_by_key(|pair| pair.0)
+            .map(|pair| pair.1)
+    }
+}
+
+fn layout_key() -> String {
+    format!(r"{SETTINGS_KEY}\RustyFiles")
+}
+
+// Start with the user's taskbar choice. An existing manually placed Dock
+// strip keeps its position until a new side is chosen in Settings.
+fn initial_layout(mut native: Layout, previous_x: Option<u32>) -> Layout {
+    native.side = side_of(&native);
+    native.dock = 0;
+    if let Some(x) = previous_x {
+        native.side = SIDE_FREE;
+        native.free_x = x.min(32000) as i32;
+    }
+    native
 }
 
 // Remember the position *from the mouse message*. Moving the cursor while
@@ -352,6 +398,20 @@ impl Drop for MenuWatch {
 }
 
 impl App {
+    pub(super) fn on_dock(&self, strip: HWND) -> bool {
+        self.rusty.is_some() && strip == self.strip
+    }
+
+    // The settings panel and its commands must refer to the same placement.
+    // Explorer's free positions and its rules for closing gaps stay independent.
+    pub(super) fn position_of(&self, strip: HWND) -> Layout {
+        if self.on_dock(strip) { self.rusty_layout.clone() } else { self.layout_of(strip) }
+    }
+
+    pub(super) fn save_dock_layout(&self) {
+        save_layout(&layout_key(), &self.rusty_layout);
+    }
+
     pub(super) fn keep_dock_visible(&self) {
         if let Some(dock) = self.rusty {
             dock.keep_above(self.strip);
@@ -359,7 +419,7 @@ impl App {
     }
 
     pub(super) fn sync_rustyfiles(&mut self) {
-        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.rusty_grab.is_some() || self.moving.is_some() || self.drag.is_some() {
+        if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.pull.is_some() || self.moving.is_some() || self.drag.is_some() {
             return;
         }
         let next = if self.icons_mode { None } else { Dock::detect(self.rusty) };
@@ -394,7 +454,15 @@ impl App {
         self.no_room_since = None;
         float::dock_mode(next.is_some());
         self.split_devices = next.is_none() && batteryhub::util::reg_get_dword(SETTINGS_KEY, "SplitDevices").unwrap_or(1) != 0;
-        self.rusty_x = batteryhub::util::reg_get_dword(SETTINGS_KEY, "RustyFilesX").map(|x| x as i32);
+        if next.is_some() {
+            self.rusty_layout = load_layout_at(&layout_key(), &self.main_look()).unwrap_or_else(|| {
+                let mut native = self.main_layout();
+                if native.side == SIDE_RIGHT && native.offset == 0 && batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetLeft").is_none() {
+                    native.side = SIDE_LEFT;
+                }
+                initial_layout(native, batteryhub::util::reg_get_dword(SETTINGS_KEY, "RustyFilesX"))
+            });
+        }
     }
 
     pub(super) fn ensure_rusty_strip(&mut self, dock: Dock) -> bool {
@@ -423,7 +491,7 @@ impl App {
         let front = unsafe { GetForegroundWindow() };
         let fullscreen = owner(front) != dock.pid && float::fullscreen_there(strip);
         let eligible = dock.shown && !self.primary_hidden && !fullscreen && !self.fallback && size.cx > 1 && size.cy > 0;
-        let pos = dock.origin(size, self.rusty_x).filter(|_| eligible);
+        let pos = dock.origin(size, &self.rusty_layout).filter(|_| eligible);
         // Only a real shortage of space should trigger the original temporary
         // fallback. A hidden Dock, e.g. during a game, needs no tray icons.
         self.rooms.borrow_mut().insert(self.taskbar.0 as isize, !eligible || pos.is_some());
@@ -449,16 +517,83 @@ impl App {
         }
     }
 
-    pub(super) fn drag_rusty_strip(&mut self) {
-        let (Some(dock), Some(grab)) = (self.rusty, self.rusty_grab) else { return };
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+    pub(super) fn press_dock_strip(&mut self, lp: LPARAM) {
+        self.drag_moved = false;
+        if self.lock_order || !ctrl_down() {
             return;
         }
-        let x = ((pt.x - dock.screen.left - grab) as f64 * 96.0 / dock.dpi as f64).round() as i32;
-        self.rusty_x = Some(x.clamp(0, 32000));
-        self.drag_moved = true;
+        self.hide_tip();
+        let mut pt = mouse_point(lp.0);
+        unsafe {
+            if ClientToScreen(self.strip, &mut pt).as_bool() {
+                SetCapture(self.strip);
+                if GetCapture() == self.strip {
+                    self.pull = Some((self.strip, pt.x));
+                }
+            }
+        }
+    }
+
+    pub(super) fn begin_dock_move(&mut self, pt: POINT) {
+        let mut r = RECT::default();
+        if self.lock_order || unsafe { !IsWindowVisible(self.strip).as_bool() || GetWindowRect(self.strip, &mut r).is_err() } {
+            return;
+        }
+        // A Ctrl-drag keeps its original grip. A move from the settings
+        // panel starts with the middle of the strip under the pointer.
+        let grab = self.pull.map_or((r.right - r.left) / 2, |(_, start)| start - r.left);
+        self.hide_tip();
+        unsafe {
+            if self.pull.is_none() {
+                let _ = SetForegroundWindow(self.strip);
+            }
+            SetCapture(self.strip);
+            if GetCapture() != self.strip {
+                self.pull = None;
+                return;
+            }
+        }
+        self.moving = Some((self.strip, grab, self.rusty_layout.clone()));
+        self.move_dock_strip(pt.x - grab);
+    }
+
+    // The last mouse move may still be waiting for TIMER_MOVE when the click arrives.
+    pub(super) fn finish_dock_step(&mut self, strip: HWND, lp: LPARAM) {
+        if let Some((moving, grab, _)) = self.moving
+            && moving == strip
+            && self.on_dock(strip)
+        {
+            let mut pt = mouse_point(lp.0);
+            if unsafe { ClientToScreen(strip, &mut pt) }.as_bool() {
+                self.move_dock_strip(pt.x - grab);
+            }
+        }
+    }
+
+    pub(super) fn move_dock_strip(&mut self, left: i32) {
+        let Some(dock) = self.rusty else { return };
+        let free = |x| hand_free_x(x - dock.screen.left, self.mv.size.cx, dock.screen.right - dock.screen.left, dock.dpi as f32 / 96.0);
+        self.rusty_layout.side = SIDE_FREE;
+        self.rusty_layout.free_x = free(left);
+        // Remember the visible position, not a point underneath a Dock button.
+        if let Some(p) = dock.origin(self.mv.size, &self.rusty_layout) {
+            self.rusty_layout.free_x = free(p.x);
+        }
         self.place_rusty_strip(dock);
+    }
+
+    pub(super) fn end_dock_move(&mut self, before: Layout, keep: bool) {
+        self.pull = None;
+        self.moved_at = None;
+        if keep && !self.lock_order {
+            self.save_dock_layout();
+            batteryhub::dashboard::preferences::changed();
+        } else {
+            self.rusty_layout = before;
+        }
+        if let Some(dock) = self.rusty {
+            self.place_rusty_strip(dock);
+        }
     }
 }
 
@@ -473,6 +608,66 @@ mod dock_tests {
         RECT { left, top, right, bottom }
     }
 
+    fn side(side: u32) -> Layout {
+        Layout { side, ..Default::default() }
+    }
+
+    fn free(free_x: i32) -> Layout {
+        Layout { free_x, ..side(SIDE_FREE) }
+    }
+
+    #[test]
+    fn follows_the_icons_and_returns_to_the_selected_gap_after_it_was_full() {
+        let size = SIZE { cx: 200, cy: 48 };
+        let screen = r(0, 0, 1920, 1080);
+        let layout = |first, last| {
+            let island = |l, r1| (HWND::default(), r(l, 1022, r1, 1080));
+            Dock::layout(screen, screen, 96, &[island(0, 390), island(first, last), island(1590, 1920)])
+        };
+        let (before, after) = (side(SIDE_BEFORE), side(SIDE_ICONS));
+        let original = layout(800, 1100);
+        assert_eq!(original.origin(size, &before).unwrap().x, 592);
+        assert_eq!(original.origin(size, &after).unwrap().x, 1108);
+        assert_eq!(layout(720, 1280).origin(size, &before).unwrap().x, 512);
+        assert_eq!(layout(720, 1280).origin(size, &after).unwrap().x, 1288);
+        assert_eq!(layout(550, 1200).origin(size, &before).unwrap().x, 1208);
+        assert_eq!(layout(800, 1500).origin(size, &after).unwrap().x, 592);
+        assert!(layout(550, 1500).origin(size, &before).is_none());
+        assert_eq!(original.origin(size, &before).unwrap().x, 592);
+        for [left, right] in [[SIDE_LEFT, SIDE_BEFORE], [SIDE_BEFORE, SIDE_ICONS], [SIDE_ICONS, SIDE_RIGHT]] {
+            assert_eq!(original.step(size, &side(left), 1), Some(right));
+            assert_eq!(original.step(size, &side(right), -1), Some(left));
+        }
+    }
+
+    #[test]
+    fn settings_survive_dock_restart_without_repositioning_explorer() {
+        let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = r(0, 0, 1920, 1080);
+        let dock = Dock::layout(screen, screen, 96, &[(HWND::default(), r(0, 1022, 1920, 1080))]);
+        let mut app = App { side: SIDE_ICONS, offset: 20, offset_y: -5, ..Default::default() };
+        let native = app.main_layout();
+        assert_eq!(initial_layout(native.clone(), None).side, SIDE_ICONS);
+        let old = initial_layout(native.clone(), Some(540));
+        assert_eq!((old.side, old.free_x), (SIDE_FREE, 540));
+        app.change_dock(Some(dock));
+        app.rusty_layout = old;
+        let strip = app.strip;
+        app.note_layout(strip, true, |l| l.side = SIDE_BEFORE);
+        assert_eq!(app.position_of(strip).side, SIDE_BEFORE);
+        assert_eq!(dock.origin(SIZE { cx: 200, cy: 48 }, &app.rusty_layout).unwrap().x, dock.first_app - 208);
+        app.note_layout(strip, true, |l| (l.side, l.offset, l.offset_y) = (SIDE_RIGHT, 70, 10));
+        app.change_dock(None);
+        assert!(app.main_layout() == native);
+        app.change_dock(Some(dock));
+        let restored = app.position_of(app.strip);
+        assert_eq!((restored.side, restored.offset, restored.offset_y), (SIDE_RIGHT, 70, 10));
+        assert_eq!(dock.target(&restored).shift_y, 10.0);
+        app.change_dock(None);
+        assert!(app.main_layout() == native);
+        assert!(batteryhub::install::delete_tree(batteryhub::install::HKCU, &layout_key()));
+    }
+
     #[test]
     fn centres_on_start_group_at_four_display_scales() {
         for dpi in [96, 120, 144, 192] {
@@ -483,13 +678,21 @@ mod dock_tests {
             let windows = ends.map(|area| (HWND::default(), area));
             for work_bottom in [1354, 1382] {
                 let dock = Dock::layout(screen, rect(0, 0, 2560, work_bottom), dpi, &windows);
-                let size = SIZE { cx: px(229, dpi), cy: dock.target().extent };
-                let p = dock.origin(size, None).unwrap();
+                let size = SIZE { cx: px(229, dpi), cy: dock.target(&side(SIDE_LEFT)).extent };
+                let p = dock.origin(size, &side(SIDE_LEFT)).unwrap();
                 assert_eq!(p.x, px(400, dpi));
                 assert!((p.y * 2 + size.cy - left.top - left.bottom).abs() <= 1);
                 assert!(p.x + size.cx < dock.first_app);
-                assert_eq!(dock.origin(size, Some(540)).unwrap().x, px(540, dpi));
-                assert_eq!(dock.origin(size, Some(0)), Some(p));
+                assert_eq!(dock.origin(size, &free(540)).unwrap().x, px(540, dpi));
+                assert_eq!(dock.origin(size, &free(0)), Some(p));
+                let gap = px(8, dpi);
+                let at = |lay: Layout| dock.origin(size, &lay).unwrap().x;
+                assert_eq!(at(side(SIDE_BEFORE)) + size.cx + gap, px(1082, dpi));
+                assert_eq!(at(side(SIDE_ICONS)), px(1480, dpi) + gap);
+                let right = px(2210, dpi) - size.cx - gap;
+                assert_eq!(at(side(SIDE_RIGHT)), right);
+                assert_eq!(at(Layout { offset: 30, ..side(SIDE_RIGHT) }), right - px(30, dpi));
+                assert_eq!(at(Layout { offset: POSITION_MAX, ..side(SIDE_RIGHT) }), px(1480, dpi) + gap);
             }
         }
     }
@@ -504,14 +707,14 @@ mod dock_tests {
         assert!(!Dock::layout(screen, work, 96, &windows).shown);
         windows.extend([island(14, 392), island(1570, 1910), island(0, 1920)]);
         let dock = Dock::layout(screen, work, 96, &windows);
-        for wanted in [None, Some(400), Some(540)] {
-            assert_eq!(dock.origin(size, wanted).unwrap().x, 788);
+        for wanted in [side(SIDE_LEFT), side(SIDE_BEFORE), free(400), free(540)] {
+            assert_eq!(dock.origin(size, &wanted).unwrap().x, 788);
         }
         windows.push(island(810, 1100));
         let dock = Dock::layout(screen, work, 96, &windows);
-        assert_eq!(dock.origin(size, Some(410)).unwrap().x, 1108);
+        assert_eq!(dock.origin(size, &free(410)).unwrap().x, 1108);
         windows.push(island(1240, 1400));
-        assert!(Dock::layout(screen, work, 96, &windows).origin(size, None).is_none());
+        assert!(Dock::layout(screen, work, 96, &windows).origin(size, &side(SIDE_LEFT)).is_none());
     }
 
     #[test]
@@ -524,14 +727,14 @@ mod dock_tests {
             Dock::layout(screen, work, 96, &parts.map(|r| (HWND::default(), r)))
         };
         let dock = make(1100);
-        let p = dock.origin(size, None).unwrap();
+        let p = dock.origin(size, &side(SIDE_LEFT)).unwrap();
         assert_eq!(p.x, 1108);
-        assert!(dock.origin(size, Some(5000)).unwrap().x + size.cx < 1570);
-        assert!(make(1400).origin(size, None).is_none());
+        assert!(dock.origin(size, &free(5000)).unwrap().x + size.cx < 1570);
+        assert!(make(1400).origin(size, &side(SIDE_LEFT)).is_none());
         let hidden = Dock::layout(screen, work, 96, &[]);
-        assert!(hidden.origin(size, None).is_none());
+        assert!(hidden.origin(size, &side(SIDE_LEFT)).is_none());
         let merged = Dock::layout(screen, work, 96, &[(HWND::default(), r(0, 1022, 1920, 1080))]);
-        assert_eq!(merged.origin(size, None), Some(POINT { x: 400, y: 1027 }));
+        assert_eq!(merged.origin(size, &side(SIDE_LEFT)), Some(POINT { x: 400, y: 1027 }));
     }
 
     #[test]
@@ -573,7 +776,7 @@ mod dock_tests {
             dock.bar = marker;
             let mut app = App { main: marker, choice: "main".into(), background: true, ..Default::default() };
             app.change_dock(Some(dock));
-            app.rusty_x = None;
+            app.rusty_layout = side(SIDE_LEFT);
             assert!(app.ensure_strip());
             let strip = app.strip;
             assert!(is_our_strip(strip) && !is_child(strip));
@@ -587,6 +790,22 @@ mod dock_tests {
             assert!(IsWindowVisible(strip).as_bool() && !IsWindowVisible(marker).as_bool());
             assert_eq!(placed, r(400, 613, 600, 661));
             assert!(app.ensure_strip() && app.strip == strip && app.background);
+            // The last click can arrive before the next throttled mouse move.
+            // Use a synthetic grab so this test never captures the user's mouse.
+            app.lock_order = true;
+            app.begin_dock_move(POINT { x: 520, y: 620 });
+            assert!(app.moving.is_none());
+            app.lock_order = false;
+            app.moving = Some((strip, 30, app.rusty_layout.clone()));
+            app.finish_dock_step(strip, LPARAM(150));
+            GetWindowRect(strip, &mut placed).unwrap();
+            assert_eq!(placed.left, 520);
+            assert_eq!(app.position_of(strip).side, SIDE_FREE);
+            let (_, _, before) = app.moving.take().unwrap();
+            app.end_dock_move(before, false);
+            GetWindowRect(strip, &mut placed).unwrap();
+            assert_eq!(placed.left, 400);
+            assert_eq!(app.position_of(strip).side, SIDE_LEFT);
             let (avoid, monitor) = dock.menu_bounds(strip);
             assert_eq!(monitor, dock.screen);
             assert_eq!(avoid, r(0, 604, 1920, 666));
@@ -654,8 +873,10 @@ mod render_tests {
             items.push(Item { key, dev: Some(d), vis: Some(i), f: 1.0, p: 1.0 });
         }
         let mut v = View::default();
-        let target = Target { s: 1.0, vertical: false, extent: 48, shift_y: 0.0 };
-        app.render(&mut v, items, target, HWND(usize::MAX as *mut _));
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let dock = Dock::layout(screen, screen, 96, &[]);
+        let target = |offset_y| dock.target(&Layout { offset_y, ..Default::default() });
+        app.render(&mut v, items.clone(), target(0), HWND(usize::MAX as *mut _));
         let w = v.size.cx as usize;
         assert_eq!(v.size.cy, 48);
         assert!(w > 120);
@@ -691,5 +912,12 @@ mod render_tests {
             }
         }
         assert_eq!(end, v.size.cx);
+        let top = |v: &View| v.px.iter().position(|&p| p >> 24 > 32).unwrap() / w;
+        let centre = top(&v);
+        for shift in [-5, 5, 0] {
+            app.render(&mut v, items.clone(), target(shift), HWND(usize::MAX as *mut _));
+            assert_eq!(top(&v) as i32, centre as i32 + shift);
+            assert_eq!(v.size.cy, 48);
+        }
     }
 }

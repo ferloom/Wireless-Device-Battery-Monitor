@@ -874,8 +874,7 @@ struct App {
     strip_popup: bool,
     // A RustyFiles strip uses our own hidden main window as its owner.
     rusty: Option<rustyfiles::Dock>,
-    rusty_x: Option<i32>,
-    rusty_grab: Option<i32>,
+    rusty_layout: Layout,
     /// Main taskbar's notification area, to notice when it changes (see tray_probe).
     main_tray: RECT,
     /// Every copy on another monitor knows its place: the strips appear on all taskbars together.
@@ -3178,7 +3177,7 @@ impl App {
             }
         }
         // The main taskbar's widget.
-        let target = self.rusty.map_or_else(|| self.bar_target(self.taskbar), |d| d.target());
+        let target = self.rusty.map_or_else(|| self.bar_target(self.taskbar), |d| d.target(&self.rusty_layout));
         let mut mv = std::mem::take(&mut self.mv);
         let before = mv.size;
         let list = self.widget_items(&items, &float::hidden_on(self, self.taskbar, &self.hidden));
@@ -3760,7 +3759,7 @@ impl App {
         }
         let widgets = std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied());
         let new: Vec<(HWND, i32)> = widgets
-            .filter(|&(bar, h)| !h.0.is_null() && !self.follows_main(bar) && !self.stands_with_main(h))
+            .filter(|&(bar, h)| !h.0.is_null() && !self.on_dock(h) && !self.follows_main(bar) && !self.stands_with_main(h))
             .filter(|&(_, h)| {
                 let lay = self.saved_layout_of(h);
                 lay.side == SIDE_FREE && lay.width == 0
@@ -5128,6 +5127,7 @@ impl App {
     fn spots_on(&self, bar: HWND, me: Option<HWND>) -> Vec<(HWND, Spot)> {
         let widgets = std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied()).filter(|m| m.0 == bar).map(|m| m.1);
         widgets
+            .filter(|&h| !self.on_dock(h))
             .filter_map(|h| {
                 let (v, lay) = (self.view(h)?, self.saved_layout_of(h));
                 let there = Some(h) == me || !v.gone && !float::is_out(self, h);
@@ -5315,6 +5315,13 @@ impl App {
 
     /// change_layout without showing it yet.
     fn note_layout(&mut self, strip: HWND, save: bool, f: impl FnOnce(&mut Layout)) {
+        if self.on_dock(strip) {
+            f(&mut self.rusty_layout);
+            if save {
+                self.save_dock_layout();
+            }
+            return;
+        }
         // One that stands elsewhere for lack of room: what the user set is changed, not that.
         self.fell_right.borrow_mut().remove(&(strip.0 as isize));
         // (Its saved place, not where it has slid to while a device is away.)
@@ -5417,6 +5424,10 @@ impl App {
     fn move_ticked(&mut self, strip: HWND, side: Option<u32>) {
         let list = self.ticked_widgets(self.bar_of(strip));
         let Some(side) = side else {
+            // A Dock strip cannot join a block dragged along Explorer's taskbar.
+            if list.len() > 1 && list.iter().any(|&h| self.on_dock(h)) {
+                return;
+            }
             let Some(&first) = list.first() else { return };
             let mut at = 0;
             let mates: Vec<(HWND, i32)> = list
@@ -5445,14 +5456,18 @@ impl App {
     /// "Change position": the widget in `strip` follows the mouse along its taskbar until a click.
     fn begin_move(&mut self, strip: HWND) {
         let strip = if self.view(strip).is_some() { strip } else { self.strip };
-        if strip.0.is_null() || self.strip_vertical(strip) || (self.rusty.is_some() && strip == self.strip) {
+        if strip.0.is_null() || self.strip_vertical(strip) {
             return;
         }
-        let before = self.layout_of(strip);
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        if self.on_dock(strip) {
+            self.begin_dock_move(pt);
+            return;
+        }
+        let before = self.layout_of(strip);
         let bar = self.bar_of(strip);
         let (rc, pt) = (rect_on(bar, strip), point_on(bar, pt));
         // Held where the mouse is on it, or by its middle (the menu was elsewhere).
@@ -5463,6 +5478,7 @@ impl App {
         self.moving_on = Some(bar);
         self.moving_from = std::iter::once((self.taskbar, self.strip))
             .chain(self.mirrors.iter().chain(&self.sensor_strips).copied())
+            .filter(|&(_, h)| !self.on_dock(h))
             // A widget hidden for lack of room (its size stays) takes none, so it is not counted.
             .filter(|&(b, h)| b == bar && !float::is_out(self, h) && (h == strip || unsafe { IsWindowVisible(h).as_bool() }) && self.view(h).is_some_and(|v| v.size.cx > 0))
             .filter_map(|(_, h)| self.widget_rect(bar, h).map(|r| (h, r.0, r.2 - r.0, self.layout_of(h))))
@@ -5519,6 +5535,10 @@ impl App {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
+        }
+        if self.on_dock(strip) {
+            self.move_dock_strip(pt.x - grab);
+            return;
         }
         if float::detach(self, strip, pt) {
             return;
@@ -5589,9 +5609,13 @@ impl App {
     }
 
     fn end_move(&mut self, keep: bool) {
-        let Some((strip, _, _)) = self.moving.take() else { return };
+        let Some((strip, _, before)) = self.moving.take() else { return };
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        if self.on_dock(strip) {
+            self.end_dock_move(before, keep);
+            return;
         }
         let bar = self.bar_of(strip);
         let all = std::mem::take(&mut self.moving_from);
@@ -9404,6 +9428,7 @@ impl App {
     fn widgets_on(&self, bar: HWND) -> Vec<(HWND, i32, i32)> {
         let mut list: Vec<(HWND, i32, i32)> = std::iter::once((self.taskbar, self.strip))
             .chain(self.mirrors.iter().chain(&self.sensor_strips).copied())
+            .filter(|&(_, h)| !self.on_dock(h))
             .filter(|&(b, h)| b == bar && unsafe { IsWindowVisible(h).as_bool() } && self.view(h).is_some_and(|v| v.size.cx > 1 && !v.vertical))
             .filter_map(|(_, h)| self.widget_rect(bar, h).map(|r| (h, r.0, r.2 - r.0)))
             .collect();
@@ -12282,8 +12307,7 @@ unsafe fn show_menu_once(
             let (background, compact) = (look.background, look.compact);
             let (hide_sign, small_sign) = with_app(|a| (a.hide_sign, a.small_sign)).unwrap_or_default();
             // The settings of the widget the menu was opened on (its own with "Mirror other widgets" off).
-            let (target, lay, mirroring, lock_order) =
-                with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
+            let (target, lay, mirroring, lock_order) = with_app(|a| (a.menu_on, a.position_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
             let (offset, offset_y, align_left) = (lay.offset, lay.offset_y, lay.side != SIDE_RIGHT);
             // Only the Settings panel uses the monitor and language pickers.
             let others: Vec<(String, String)> = if short {
@@ -12323,7 +12347,7 @@ unsafe fn show_menu_once(
                     &windows::core::HSTRING::from(batteryhub::i18n::trf("Animation speed without focus: {n} FPS (click to change)", &[("n", &BACKGROUND_FPS.load(std::sync::atomic::Ordering::Relaxed).to_string())])),
                 );
                 icons.set(widget, ID_BACKGROUND_FPS as u32, false, ui::glyph::SETTINGS);
-                let dock_active = with_app(|a| a.rusty.is_some() && target == a.strip).unwrap_or(false);
+                let dock_active = with_app(|a| a.on_dock(target)).unwrap_or(false);
                 let native_only = if dock_active { MF_GRAYED } else { MF_ENABLED };
                 let _ = AppendMenuW(
                     widget,
@@ -12354,8 +12378,8 @@ unsafe fn show_menu_once(
                     let left_ok = if vertical_bar { MF_GRAYED } else { MF_ENABLED };
                     let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_ICONS, &windows::core::HSTRING::from(tr("Next to the icons")));
                     let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_LEFT, &windows::core::HSTRING::from(side_name("Left")));
-                    // Right before the taskbar icons: only when they are centred.
-                    let before_ok = if vertical_bar || !taskbar_centred() { MF_GRAYED } else { MF_ENABLED };
+                    // The Dock's app group is independent of Explorer's alignment.
+                    let before_ok = if vertical_bar || (!dock_active && !taskbar_centred()) { MF_GRAYED } else { MF_ENABLED };
                     let _ = AppendMenuW(sub, MF_STRING | before_ok, ID_SIDE_BEFORE, &windows::core::HSTRING::from(tr("Before the icons")));
                     let on = match side_of(&lay) {
                         _ if vertical_bar => Some(ID_SIDE_RIGHT),
@@ -12412,7 +12436,7 @@ unsafe fn show_menu_once(
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                     let _ = AppendMenuW(
                         sub,
-                        MF_STRING | if vertical_bar || dock_active { MF_GRAYED } else { MF_ENABLED },
+                        MF_STRING | if vertical_bar || (dock_active && lock_order) { MF_GRAYED } else { MF_ENABLED },
                         ID_POSITION_MOVE,
                         &windows::core::HSTRING::from(tr("Change position (move it, then click)")),
                     );
@@ -12504,9 +12528,12 @@ unsafe fn show_menu_once(
                     let _ = AppendMenuW(sub, MF_STRING | grey, ID_UNLINK_ALL, &windows::core::HSTRING::from(tr("Untick all")));
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                     let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &windows::core::HSTRING::from(tr("Move the ticked ones to:")));
+                    let dock_devices = dock_active && ticked.iter().any(|t| t == DEVICES);
                     for (n, (side, label)) in MOVE_TICKED.iter().enumerate() {
-                        // As in "Position": only on a horizontal taskbar, "before" with centred icons.
-                        let ok = !ticked.is_empty() && !vertical_bar && (*side != Some(SIDE_BEFORE) || taskbar_centred());
+                        let ok = !ticked.is_empty()
+                            && !vertical_bar
+                            && (*side != Some(SIDE_BEFORE) || dock_devices || taskbar_centred())
+                            && (side.is_some() || !dock_devices || (ticked.len() == 1 && !lock_order));
                         let _ = AppendMenuW(sub, MF_STRING | if ok { MF_ENABLED } else { MF_GRAYED }, ID_MOVE_TICKED_FIRST + n, &windows::core::HSTRING::from(side_name(label)));
                     }
                     let n = GetMenuItemCount(Some(widget));
@@ -15318,9 +15345,7 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_MOUSEMOVE => {
                 with_app(|a| {
-                    if a.rusty_grab.is_some() && hwnd == a.strip {
-                        a.drag_rusty_strip();
-                    } else if a.moving.is_some() {
+                    if a.moving.is_some() {
                         a.move_tick();
                     } else if a.pull.is_some() {
                         a.pull_step();
@@ -15402,19 +15427,13 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_LBUTTONDOWN => {
                 with_app(|a| {
                     if a.moving.is_some() {
+                        a.finish_dock_step(hwnd, lp);
                         a.end_move(true);
                         a.drag_moved = true; // placing the widget is not a click on a device
+                    } else if a.on_dock(hwnd) {
+                        a.press_dock_strip(lp);
                     } else {
-                        if a.rusty.is_some() && hwnd == a.strip {
-                            a.drag_moved = false;
-                            if ctrl_down() && !a.lock_order {
-                                a.hide_tip();
-                                a.rusty_grab = Some((lp.0 & 0xFFFF) as i16 as i32);
-                                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
-                            }
-                        } else {
-                            a.start_drag(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-                        }
+                        a.start_drag(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
                     }
                 });
                 LRESULT(0)
@@ -15422,16 +15441,10 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_LBUTTONUP => {
                 let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
                 with_app(|a| {
-                    if hwnd == a.strip && a.rusty_grab.take().is_some() {
-                        if let Some(x) = a.rusty_x {
-                            save_dword("RustyFilesX", x as u32);
-                        }
-                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-                        return;
-                    }
-                    let moved = a.drag_moved;
+                    let moved = a.drag_moved || (a.on_dock(hwnd) && a.pull.is_some());
                     if a.pull.take().is_some() {
                         if a.moving.is_some() {
+                            a.finish_dock_step(hwnd, lp);
                             a.end_move(true);
                         } else {
                             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -15446,11 +15459,10 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             WM_CAPTURECHANGED => {
                 with_app(|a| {
-                    a.rusty_grab = None;
                     a.drag = None;
                     a.pull = None;
                     a.drag_moved = true;
-                    a.end_move(true);
+                    a.end_move(!a.on_dock(hwnd));
                 });
                 LRESULT(0)
             }
