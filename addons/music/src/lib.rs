@@ -362,15 +362,25 @@ fn bytes_of(source: &IRandomAccessStreamReference) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// How far into the track a seek to its start asks to go (100-ns units, 10 ms). Chromium's media
+/// session (Brave, Chrome) answers a seek to 0 with success and does nothing, while a place a
+/// little inside the track works and still shows as 0:00.
+const SEEK_FLOOR: i64 = 100_000;
+
+/// Where a seek asks the player to go, in 100-ns units: `share` of `end`, never exactly 0.
+fn seek_target(end: i64, share: f64) -> i64 {
+    ((end as f64 * share.clamp(0.0, 1.0)) as i64).max(SEEK_FLOOR)
+}
+
 fn press(s: &Session, command: &str) -> Result<bool> {
     match command.split_once(' ').unwrap_or((command, "")) {
         ("previous", _) => s.TrySkipPreviousAsync()?.join(),
         ("play", _) => s.TryTogglePlayPauseAsync()?.join(),
         ("next", _) => s.TrySkipNextAsync()?.join(),
         ("seek", share) => {
-            let share = share.parse::<f64>().unwrap_or(0.0).clamp(0.0, 1.0);
+            let share = share.parse::<f64>().unwrap_or(0.0);
             let end = s.GetTimelineProperties()?.EndTime()?.Duration;
-            s.TryChangePlaybackPositionAsync((end as f64 * share) as i64)?.join()
+            s.TryChangePlaybackPositionAsync(seek_target(end, share))?.join()
         }
         _ => Ok(false),
     }
@@ -650,6 +660,16 @@ mod tests {
         assert_eq!(of("com.hkamori.liner", None).as_deref(), Some("com.hkamori.liner"));
         assert_eq!(of("exe:foobar2000", None).as_deref(), Some("foobar2000"));
         assert_eq!((of("", Some("MSEdge")).as_deref(), of("", None)), (Some("MSEdge"), None));
+    }
+
+    #[test]
+    fn a_seek_to_the_start_asks_for_a_place_just_inside_the_track() {
+        let end = 200_000_0000;
+        assert_eq!(super::seek_target(end, 0.0), 100_000);
+        assert_eq!(super::seek_target(end, -1.0), 100_000);
+        assert_eq!(super::seek_target(end, 0.5), 1_000_000_000);
+        assert_eq!(super::seek_target(end, 1.0), end);
+        assert_eq!(super::seek_target(end, 2.0), end);
     }
 
     #[test]
