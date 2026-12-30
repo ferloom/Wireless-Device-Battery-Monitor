@@ -8142,7 +8142,7 @@ impl App {
         let Some(content) = self.card_anim.content.clone() else { return };
         if let Some(slot) = drawn::card_slot(&content.key) {
             if let Some(pt) = self.card_addon_point(&content) {
-                drawn::press(slot, drawn::HOVER, pt, content.w, self.card_anim.scale);
+                drawn::press_hover(slot, pt, content.w, self.card_anim.scale);
             }
             return;
         }
