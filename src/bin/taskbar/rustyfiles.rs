@@ -3,6 +3,17 @@
 use super::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, SetCapture};
 
+#[path = "dock_displays.rs"]
+mod displays;
+
+// The island HWND is only a routing key for the existing mirror renderer.
+// Keep placement by monitor identity, even when RustyFiles recreates the island.
+pub(super) struct Display {
+    dock: Dock,
+    id: String,
+    layout: Layout,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Dock {
     system: HWND,
@@ -146,37 +157,8 @@ impl Dock {
         }
     }
 
-    fn detect(previous: Option<Self>) -> Option<Self> {
-        unsafe {
-            let system = FindWindowW(w!("RustyfilesDockSystem"), None).ok()?;
-            let pid = owner(system);
-            if pid == 0 {
-                return None;
-            }
-            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if !GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
-                return None;
-            }
-            let bar = explorer_bar(system, pid);
-            let mut parts = Parts { pid, rects: Vec::new() };
-            let _ = EnumWindows(Some(collect), LPARAM(&mut parts as *mut _ as isize));
-            let dpi = GetDpiForWindow(bar).max(96);
-            let old = previous.filter(|p| p.system == system && p.pid == pid && p.screen == mi.rcMonitor);
-            let mut dock = Self::layout(mi.rcMonitor, mi.rcWork, dpi, &parts.rects);
-            if !dock.shown {
-                // The Dock slides away for a game. Don't draw in its absence.
-                // If Explorer has returned, restore the original child strip.
-                if bar != system && IsWindowVisible(bar).as_bool() && !slid_away(bar) {
-                    return None;
-                }
-                if let Some(last) = old {
-                    dock = Self { shown: false, ..last };
-                } else if mi.rcWork.bottom == mi.rcMonitor.bottom {
-                    return None;
-                }
-            }
-            Some(Self { system, pid, bar, ..dock })
-        }
+    pub(super) fn contains(self, x: i32, y: i32) -> bool {
+        (self.screen.left..self.screen.right).contains(&x) && (self.left.top..self.screen.bottom).contains(&y)
     }
 
     fn layout(screen: RECT, work: RECT, dpi: u32, windows: &[(HWND, RECT)]) -> Self {
@@ -184,14 +166,7 @@ impl Dock {
         let middle = screen.left + width / 2;
         let edge = screen.bottom;
         let dp = |n| px(n, dpi);
-        let near = |r: RECT| {
-            (edge - dp(32)..=edge + dp(12)).contains(&r.bottom)
-                && (dp(20)..=dp(180)).contains(&(r.bottom - r.top))
-                && r.right - r.left >= dp(28)
-                && r.left >= screen.left - dp(24)
-                && r.right <= screen.right + dp(24)
-        };
-        let rects = || windows.iter().map(|w| w.1).filter(|&r| near(r));
+        let rects = || windows.iter().map(|w| w.1).filter(|&r| displays::near(screen, dpi, r));
         let start = rects().filter(|r| r.left <= screen.left + dp(80) && r.right < middle).max_by_key(|r| r.right);
         let reserve = edge - work.bottom;
         let height = if (dp(30)..=dp(76)).contains(&reserve) { reserve } else { dp(58) };
@@ -272,6 +247,10 @@ impl Dock {
 
 fn layout_key() -> String {
     format!(r"{SETTINGS_KEY}\RustyFiles")
+}
+
+fn display_key(id: &str) -> String {
+    format!(r"{}\Widgets\{}", layout_key(), id.replace(['\\', '/'], "#"))
 }
 
 // Start with the user's taskbar choice. An existing manually placed Dock
@@ -398,23 +377,124 @@ impl Drop for MenuWatch {
 }
 
 impl App {
+    pub(super) fn other_bars(&self) -> Vec<HWND> {
+        if self.rusty.is_some() { self.rusty_others.iter().map(|d| d.dock.bar).collect() } else { secondary_taskbars() }
+    }
+
+    pub(super) fn monitor_for(&self, bar: HWND) -> String {
+        if let Some(other) = self.rusty_others.iter().find(|d| d.dock.bar == bar) {
+            return other.id.clone();
+        }
+        if let Some(dock) = self.rusty.filter(|_| bar == self.taskbar)
+            && let Some(mi) = displays::info(dock.screen)
+        {
+            return batteryhub::util::monitor_id(&batteryhub::util::from_wide(&mi.szDevice));
+        }
+        monitor_id(bar)
+    }
+
+    pub(super) fn other_monitors(&self) -> Vec<(String, String)> {
+        self.other_bars()
+            .into_iter()
+            .take(ID_MONITOR_GONE - ID_MONITOR_FIRST)
+            .map(|b| {
+                let screen = self.rusty_others.iter().find(|d| d.dock.bar == b).and_then(|d| displays::info(d.dock.screen));
+                (self.monitor_for(b), label_for(screen.or_else(|| monitor_info(b))))
+            })
+            .collect()
+    }
+
+    // An open settings panel can still point to a parked window after a
+    // monitor change. Address the chosen copy, including during menu rebuild.
+    pub(super) fn settings_strip(&self, requested: HWND) -> HWND {
+        if self.rusty.is_none() || self.is_sensor(requested) {
+            return requested;
+        }
+        let (bars, hide) = self.chosen_bars();
+        if hide {
+            return bars.first().and_then(|b| self.widget_strip(*b)).unwrap_or(self.strip);
+        }
+        if bars.contains(&self.bar_of(requested)) { requested } else { self.strip }
+    }
+
+    pub(super) fn dock_on(&self, bar: HWND) -> Option<Dock> {
+        if bar == self.taskbar { self.rusty } else { self.rusty_others.iter().find(|d| d.dock.bar == bar).map(|d| d.dock) }
+    }
+
+    pub(super) fn dock_for(&self, strip: HWND) -> Option<Dock> {
+        if strip == self.strip {
+            return self.rusty;
+        }
+        self.rusty?;
+        let &(bar, _) = self.mirrors.iter().chain(&self.parked).find(|m| m.1 == strip)?;
+        self.dock_on(bar)
+    }
+
     pub(super) fn on_dock(&self, strip: HWND) -> bool {
-        self.rusty.is_some() && strip == self.strip
+        self.dock_for(strip).is_some()
+    }
+
+    fn own_dock(&self, strip: HWND) -> Option<usize> {
+        if self.mirroring || strip == self.strip {
+            return None;
+        }
+        let bar = self.bar_of(strip);
+        self.rusty_others.iter().position(|d| d.dock.bar == bar)
+    }
+
+    pub(super) fn dock_layout(&self, strip: HWND) -> &Layout {
+        self.own_dock(strip).map_or(&self.rusty_layout, |i| &self.rusty_others[i].layout)
     }
 
     // The settings panel and its commands must refer to the same placement.
     // Explorer's free positions and its rules for closing gaps stay independent.
     pub(super) fn position_of(&self, strip: HWND) -> Layout {
-        if self.on_dock(strip) { self.rusty_layout.clone() } else { self.layout_of(strip) }
+        if self.on_dock(strip) { self.dock_layout(strip).clone() } else { self.layout_of(strip) }
     }
 
-    pub(super) fn save_dock_layout(&self) {
-        save_layout(&layout_key(), &self.rusty_layout);
+    pub(super) fn note_dock_layout(&mut self, strip: HWND, save: bool, change: impl FnOnce(&mut Layout)) {
+        if let Some(i) = self.own_dock(strip) {
+            change(&mut self.rusty_others[i].layout);
+        } else {
+            change(&mut self.rusty_layout);
+        }
+        if save {
+            self.save_dock_layout(strip);
+        }
+    }
+
+    fn save_dock_layout(&self, strip: HWND) {
+        let key = self.own_dock(strip).map_or_else(layout_key, |i| display_key(&self.rusty_others[i].id));
+        save_layout(&key, self.dock_layout(strip));
+    }
+
+    pub(super) fn unmirror_docks(&mut self) {
+        for other in &mut self.rusty_others {
+            let key = display_key(&other.id);
+            if load_layout_at(&key, &self.rusty_layout.look).is_none() {
+                other.layout = self.rusty_layout.clone();
+                save_layout(&key, &other.layout);
+            }
+        }
     }
 
     pub(super) fn keep_dock_visible(&self) {
         if let Some(dock) = self.rusty {
             dock.keep_above(self.strip);
+            for &(bar, strip) in &self.mirrors {
+                if let Some(other) = self.dock_on(bar) {
+                    other.keep_above(strip);
+                }
+            }
+        }
+    }
+
+    pub(super) fn retire_dock_copy(&mut self, strip: HWND) {
+        take_press(strip);
+        self.mirror_in.retain(|m| m.0 != strip);
+        self.glides.borrow_mut().retain(|g| g.strip != strip);
+        if self.tip_on == strip || self.hovered == strip || self.card_pinned.as_ref().is_some_and(|p| p.1 == strip) {
+            self.hide_tip();
         }
     }
 
@@ -422,8 +502,43 @@ impl App {
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.pull.is_some() || self.moving.is_some() || self.drag.is_some() {
             return;
         }
-        let next = if self.icons_mode { None } else { Dock::detect(self.rusty) };
+        let previous: Vec<_> = self.rusty_others.iter().map(|d| d.dock).collect();
+        let (next, others) = if self.icons_mode { Default::default() } else { displays::detect(self.rusty, &previous) };
         self.change_dock(next);
+        // A monitor can be replaced at the same coordinates. Use the same
+        // stable IDs as the native picker, even while an island is offscreen.
+        let found = others.into_iter().filter_map(|dock| {
+            let mi = displays::info(dock.screen)?;
+            let id = batteryhub::util::monitor_id(&batteryhub::util::from_wide(&mi.szDevice));
+            (!id.is_empty()).then_some((dock, id))
+        });
+        self.update_displays(found);
+    }
+
+    fn update_displays(&mut self, found: impl IntoIterator<Item = (Dock, String)>) {
+        let mut old = std::mem::take(&mut self.rusty_others);
+        for (dock, id) in found {
+            let layout = if let Some(i) = old.iter().position(|d| d.id == id) {
+                let before = old.swap_remove(i);
+                if before.dock != dock {
+                    self.painted_for = Default::default();
+                }
+                before.layout
+            } else {
+                self.painted_for = Default::default();
+                let key = display_key(&id);
+                load_layout_at(&key, &self.rusty_layout.look).unwrap_or_else(|| {
+                    if !self.mirroring {
+                        save_layout(&key, &self.rusty_layout);
+                    }
+                    self.rusty_layout.clone()
+                })
+            };
+            self.rusty_others.push(Display { dock, id, layout });
+        }
+        if !old.is_empty() {
+            self.painted_for = Default::default();
+        }
     }
 
     fn change_dock(&mut self, next: Option<Dock>) {
@@ -431,11 +546,15 @@ impl App {
         if old == next {
             return;
         }
-        self.rusty = next;
         self.painted_for = Default::default();
         if old.is_some() == next.is_some() {
+            self.rusty = next;
             return;
         }
+        self.primary_hidden = false;
+        self.drop_mirrors();
+        self.rusty_others.clear();
+        self.rusty = next;
         take_press(self.strip);
         RESUME_HOVER.set(None);
         self.hide_tip();
@@ -482,19 +601,22 @@ impl App {
         true
     }
 
-    pub(super) fn place_rusty_strip(&mut self, dock: Dock) {
-        if self.strip.0.is_null() {
+    pub(super) fn place_rusty_strip(&self, strip: HWND, dock: Dock) {
+        if strip.0.is_null() {
             return;
         }
-        let strip = self.strip;
-        let size = self.mv.size;
+        let Some(view) = self.view(strip) else { return };
+        let size = view.size;
         let front = unsafe { GetForegroundWindow() };
-        let fullscreen = owner(front) != dock.pid && float::fullscreen_there(strip);
-        let eligible = dock.shown && !self.primary_hidden && !fullscreen && !self.fallback && size.cx > 1 && size.cy > 0;
-        let pos = dock.origin(size, &self.rusty_layout).filter(|_| eligible);
+        // New copies start at (0, 0), even if their Dock is on the left.
+        let here = if strip == self.strip { strip } else { dock.bar };
+        let fullscreen = owner(front) != dock.pid && float::fullscreen_there(here);
+        let hidden = if strip == self.strip { self.primary_hidden } else { float::is_out(self, strip) };
+        let eligible = dock.shown && !hidden && !fullscreen && !self.fallback && size.cx > 1 && size.cy > 0;
+        let pos = dock.origin(size, self.dock_layout(strip)).filter(|_| eligible);
         // Only a real shortage of space should trigger the original temporary
         // fallback. A hidden Dock, e.g. during a game, needs no tray icons.
-        self.rooms.borrow_mut().insert(self.taskbar.0 as isize, !eligible || pos.is_some());
+        self.rooms.borrow_mut().insert(dock.bar.0 as isize, !eligible || pos.is_some());
         unsafe {
             let visible = IsWindowVisible(strip).as_bool();
             let Some(pos) = pos else {
@@ -506,7 +628,7 @@ impl App {
             let mut r = RECT::default();
             let _ = GetWindowRect(strip, &mut r);
             if !visible || r.left != pos.x || r.top != pos.y || r.right - r.left != size.cx || r.bottom - r.top != size.cy {
-                let px = if strip == self.hovered && self.mv.lit.len() == self.mv.px.len() { &self.mv.lit } else { &self.mv.px };
+                let px = if strip == self.hovered && view.lit.len() == view.px.len() { &view.lit } else { &view.px };
                 self.push_px_at(strip, px, size, Some(pos));
             }
             if !visible {
@@ -517,7 +639,7 @@ impl App {
         }
     }
 
-    pub(super) fn press_dock_strip(&mut self, lp: LPARAM) {
+    pub(super) fn press_dock_strip(&mut self, strip: HWND, lp: LPARAM) {
         self.drag_moved = false;
         if self.lock_order || !ctrl_down() {
             return;
@@ -525,18 +647,18 @@ impl App {
         self.hide_tip();
         let mut pt = mouse_point(lp.0);
         unsafe {
-            if ClientToScreen(self.strip, &mut pt).as_bool() {
-                SetCapture(self.strip);
-                if GetCapture() == self.strip {
-                    self.pull = Some((self.strip, pt.x));
+            if ClientToScreen(strip, &mut pt).as_bool() {
+                SetCapture(strip);
+                if GetCapture() == strip {
+                    self.pull = Some((strip, pt.x));
                 }
             }
         }
     }
 
-    pub(super) fn begin_dock_move(&mut self, pt: POINT) {
+    pub(super) fn begin_dock_move(&mut self, strip: HWND, pt: POINT) {
         let mut r = RECT::default();
-        if self.lock_order || unsafe { !IsWindowVisible(self.strip).as_bool() || GetWindowRect(self.strip, &mut r).is_err() } {
+        if self.lock_order || unsafe { !IsWindowVisible(strip).as_bool() || GetWindowRect(strip, &mut r).is_err() } {
             return;
         }
         // A Ctrl-drag keeps its original grip. A move from the settings
@@ -545,16 +667,16 @@ impl App {
         self.hide_tip();
         unsafe {
             if self.pull.is_none() {
-                let _ = SetForegroundWindow(self.strip);
+                let _ = SetForegroundWindow(strip);
             }
-            SetCapture(self.strip);
-            if GetCapture() != self.strip {
+            SetCapture(strip);
+            if GetCapture() != strip {
                 self.pull = None;
                 return;
             }
         }
-        self.moving = Some((self.strip, grab, self.rusty_layout.clone()));
-        self.move_dock_strip(pt.x - grab);
+        self.moving = Some((strip, grab, self.dock_layout(strip).clone()));
+        self.move_dock_strip(strip, pt.x - grab, false);
     }
 
     // The last mouse move may still be waiting for TIMER_MOVE when the click arrives.
@@ -565,34 +687,41 @@ impl App {
         {
             let mut pt = mouse_point(lp.0);
             if unsafe { ClientToScreen(strip, &mut pt) }.as_bool() {
-                self.move_dock_strip(pt.x - grab);
+                self.move_dock_strip(strip, pt.x - grab, false);
             }
         }
     }
 
-    pub(super) fn move_dock_strip(&mut self, left: i32) {
-        let Some(dock) = self.rusty else { return };
-        let free = |x| hand_free_x(x - dock.screen.left, self.mv.size.cx, dock.screen.right - dock.screen.left, dock.dpi as f32 / 96.0);
-        self.rusty_layout.side = SIDE_FREE;
-        self.rusty_layout.free_x = free(left);
-        // Remember the visible position, not a point underneath a Dock button.
-        if let Some(p) = dock.origin(self.mv.size, &self.rusty_layout) {
-            self.rusty_layout.free_x = free(p.x);
-        }
-        self.place_rusty_strip(dock);
+    pub(super) fn move_dock_strip(&mut self, strip: HWND, left: i32, save: bool) {
+        let Some(dock) = self.dock_for(strip) else { return };
+        let Some(size) = self.view(strip).map(|v| v.size) else { return };
+        let free = |x| hand_free_x(x - dock.screen.left, size.cx, dock.screen.right - dock.screen.left, dock.dpi as f32 / 96.0);
+        self.note_dock_layout(strip, save, |lay| {
+            lay.side = SIDE_FREE;
+            lay.free_x = free(left);
+            // Remember the visible position, not a point underneath a Dock button.
+            if let Some(p) = dock.origin(size, lay) {
+                lay.free_x = free(p.x);
+            }
+        });
+        self.place_rusty_strip(strip, dock);
     }
 
-    pub(super) fn end_dock_move(&mut self, before: Layout, keep: bool) {
+    pub(super) fn end_dock_move(&mut self, strip: HWND, before: Layout, keep: bool) {
         self.pull = None;
         self.moved_at = None;
         if keep && !self.lock_order {
-            self.save_dock_layout();
+            self.save_dock_layout(strip);
             batteryhub::dashboard::preferences::changed();
         } else {
-            self.rusty_layout = before;
+            self.note_dock_layout(strip, false, |l| *l = before);
         }
-        if let Some(dock) = self.rusty {
-            self.place_rusty_strip(dock);
+        for h in std::iter::once(self.strip).chain(self.mirrors.iter().map(|m| m.1)) {
+            if (self.mirroring || h == strip)
+                && let Some(dock) = self.dock_for(h)
+            {
+                self.place_rusty_strip(h, dock);
+            }
         }
     }
 }
@@ -614,6 +743,85 @@ mod dock_tests {
 
     fn free(free_x: i32) -> Layout {
         Layout { free_x, ..side(SIDE_FREE) }
+    }
+
+    #[test]
+    fn display_selection_survives_reordering_hiding_and_reconnecting() {
+        let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = r(0, 0, 1920, 1080);
+        let left = r(-2560, -360, 0, 1080);
+        let right = r(1920, 0, 3840, 1080);
+        let make = |screen: RECT, dpi, bar: usize| {
+            let band = RECT { top: screen.bottom - px(58, dpi), ..screen };
+            let bar = HWND(bar as *mut _);
+            Dock { bar, ..Dock::layout(screen, screen, dpi, &[(bar, band)]) }
+        };
+        let (a, b, c) = (make(home, 96, 1), make(left, 144, 2), make(right, 96, 3));
+        let h = |n: usize| HWND(n as *mut _);
+        let mut app = App { taskbar: a.bar, strip: h(4), rusty: Some(a), rusty_layout: side(SIDE_ICONS), mirroring: true, ..Default::default() };
+        app.update_displays([(b, "left".into()), (c, "right".into())]);
+        app.parked = vec![(b.bar, h(5)), (c.bar, h(6))];
+        app.choice = "main".into();
+        assert_eq!(app.chosen_bars(), (vec![], false));
+        assert_eq!(app.settings_strip(h(5)), h(4));
+        app.choice = "all".into();
+        assert_eq!(app.chosen_bars(), (vec![b.bar, c.bar], false));
+        assert_eq!(app.settings_strip(h(5)), h(5));
+        app.choice = "left".into();
+        assert_eq!(app.settings_strip(h(4)), h(5));
+        assert_eq!(app.chosen_bars(), (vec![b.bar], true));
+        app.update_displays([(c, "right".into()), (Dock { shown: false, ..b }, "left".into())]);
+        assert_eq!(app.chosen_bars(), (vec![b.bar], true));
+        assert!(!app.dock_for(h(5)).unwrap().shown);
+        assert_eq!(app.dock_for(h(6)), Some(c));
+        assert!(app.dock_for(h(7)).is_none());
+        app.update_displays([(c, "right".into())]);
+        assert_eq!(app.chosen_bars(), (vec![], false));
+        assert_eq!(app.settings_strip(h(5)), app.strip);
+        app.update_displays([(c, "right".into()), (make(left, 120, 8), "left".into())]);
+        assert_eq!(app.chosen_bars(), (vec![h(8)], true));
+        assert_eq!(app.dock_on(h(8)).unwrap().dpi, 120);
+    }
+
+    #[test]
+    fn copies_share_or_restore_their_own_positions_without_changing_explorer() {
+        let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let screen = r(-2880, -540, 0, 1080);
+        let bar = HWND(2 as *mut _);
+        let other = Dock { bar, ..Dock::layout(screen, screen, 144, &[(bar, r(-2880, 993, 0, 1080))]) };
+        let main = HWND(3 as *mut _);
+        let copy = HWND(4 as *mut _);
+        let mut app = App {
+            strip: main,
+            rusty: Some(Dock::layout(r(0, 0, 1920, 1080), RECT::default(), 96, &[])),
+            rusty_layout: side(SIDE_LEFT),
+            mirroring: true,
+            mirrors: vec![(bar, copy)],
+            ..Default::default()
+        };
+        let native = app.main_layout();
+        let id = r"\\?\DISPLAY#mock#2";
+        app.update_displays([(other, id.into())]);
+        app.note_layout(copy, false, |l| l.side = SIDE_BEFORE);
+        assert_eq!(app.position_of(main).side, SIDE_BEFORE);
+        app.unmirror_docks();
+        app.mirroring = false;
+        app.note_layout(copy, true, |l| (l.side, l.offset, l.offset_y) = (SIDE_RIGHT, 30, -5));
+        assert_eq!(app.position_of(main).side, SIDE_BEFORE);
+        let size = SIZE { cx: 300, cy: 72 };
+        let x = |app: &App| other.origin(size, app.dock_layout(copy)).unwrap().x;
+        assert_eq!(x(&app), other.tray - 300 - px(38, 144));
+        assert_eq!(other.target(app.dock_layout(copy)).shift_y, -5.0);
+        app.mirroring = true;
+        assert_eq!(x(&app), other.first_app - 312);
+        app.update_displays([]);
+        app.update_displays([(other, id.into())]);
+        app.unmirror_docks();
+        app.mirroring = false;
+        assert_eq!(x(&app), other.tray - 300 - px(38, 144));
+        assert_eq!(app.position_of(copy).offset_y, -5);
+        assert!(app.main_layout() == native);
+        assert!(batteryhub::install::delete_tree(batteryhub::install::HKCU, &display_key(id)));
     }
 
     #[test]
@@ -738,6 +946,72 @@ mod dock_tests {
     }
 
     #[test]
+    fn a_secondary_popup_uses_its_own_view_and_returns_after_a_game() {
+        let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(strip_proc), hInstance: hinst.into(), lpszClassName: STRIP_CLASS, ..Default::default() });
+            let hidden = || CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let (main, island) = (hidden(), hidden());
+            let screen = r(0, 0, 1920, 1080);
+            let left = r(-2880, -540, 0, 1080);
+            // The synthetic Dock controls visibility, independently of any
+            // application in front. Start after the first icon has animated in.
+            let pid = owner(GetForegroundWindow());
+            let home = Dock { bar: main, pid, ..Dock::layout(screen, screen, 96, &[(main, r(0, 1022, 1920, 1080))]) };
+            let dock = Dock { bar: island, pid, ..Dock::layout(left, left, 144, &[(island, r(-2880, 993, 0, 1080))]) };
+            let mut app =
+                App { main, loaded: true, shown: vec![(NONE_KEY.into(), None)], background: true, mirroring: true, choice: "all".into(), ..Default::default() };
+            app.change_dock(Some(home));
+            app.rusty_layout = side(SIDE_LEFT);
+            app.update_displays([(dock, "left".into())]);
+            assert!(app.ensure_strip());
+            app.sync_mirrors();
+            let copy = app.widget_strip(island).unwrap();
+            let visible = |h| IsWindowVisible(h).as_bool();
+            assert!(strip_on(main, copy, false));
+            assert!(visible(copy) && visible(app.strip) && !visible(island));
+            assert_eq!((app.mv.scale, app.view(copy).unwrap().scale), (1.0, 1.5));
+            assert!(app.background);
+            let bounds = || {
+                let mut rect = RECT::default();
+                GetWindowRect(copy, &mut rect).unwrap();
+                rect
+            };
+            let original = bounds();
+            assert!(original.left < 0 && original.right < 0);
+            assert_eq!(original.bottom - original.top, 72);
+            assert_eq!(dock.menu_bounds(copy).1, left);
+            app.choice = "main".into();
+            app.sync_mirrors();
+            assert!(!visible(copy) && visible(app.strip));
+            app.choice = "left".into();
+            app.sync_mirrors();
+            assert!(visible(copy) && !visible(app.strip));
+            assert_eq!(app.settings_strip(app.strip), copy);
+            let before = app.position_of(copy);
+            app.move_dock_strip(copy, original.left + 90, false);
+            assert_eq!(bounds().left, original.left + 90);
+            app.end_dock_move(copy, before, false);
+            assert_eq!(bounds(), original);
+            app.update_displays([(Dock { shown: false, ..dock }, "left".into())]);
+            app.sync_mirrors();
+            assert!(!visible(copy) && !visible(app.strip));
+            assert_eq!(app.rooms.borrow().get(&(island.0 as isize)), Some(&true));
+            app.update_displays([(dock, "left".into())]);
+            app.sync_mirrors();
+            assert!(visible(copy) && !visible(app.strip));
+            app.update_displays([]);
+            app.sync_mirrors();
+            assert!(!IsWindow(Some(copy)).as_bool() && visible(app.strip));
+            assert_eq!(app.choice, "left");
+            app.change_dock(None);
+            DestroyWindow(island).unwrap();
+            DestroyWindow(main).unwrap();
+        }
+    }
+
+    #[test]
     fn region_is_measured_in_screen_pixels_and_strip_does_not_depend_on_a_visible_parent() {
         let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -784,7 +1058,7 @@ mod dock_tests {
             // Use almost transparent pixels for this short-lived test.
             app.mv.size = SIZE { cx: 200, cy: 48 };
             app.mv.px = vec![0x01000000; 200 * 48];
-            app.place_rusty_strip(dock);
+            app.place_rusty_strip(strip, dock);
             let mut placed = RECT::default();
             GetWindowRect(strip, &mut placed).unwrap();
             assert!(IsWindowVisible(strip).as_bool() && !IsWindowVisible(marker).as_bool());
@@ -793,7 +1067,7 @@ mod dock_tests {
             // The last click can arrive before the next throttled mouse move.
             // Use a synthetic grab so this test never captures the user's mouse.
             app.lock_order = true;
-            app.begin_dock_move(POINT { x: 520, y: 620 });
+            app.begin_dock_move(strip, POINT { x: 520, y: 620 });
             assert!(app.moving.is_none());
             app.lock_order = false;
             app.moving = Some((strip, 30, app.rusty_layout.clone()));
@@ -802,7 +1076,7 @@ mod dock_tests {
             assert_eq!(placed.left, 520);
             assert_eq!(app.position_of(strip).side, SIDE_FREE);
             let (_, _, before) = app.moving.take().unwrap();
-            app.end_dock_move(before, false);
+            app.end_dock_move(strip, before, false);
             GetWindowRect(strip, &mut placed).unwrap();
             assert_eq!(placed.left, 400);
             assert_eq!(app.position_of(strip).side, SIDE_LEFT);
@@ -830,7 +1104,7 @@ mod dock_tests {
                 assert_eq!(placed, r(400, 613, 600, 661));
             }
             DestroyWindow(glass).unwrap();
-            app.place_rusty_strip(Dock { shown: false, ..dock });
+            app.place_rusty_strip(strip, Dock { shown: false, ..dock });
             app.place();
             assert!(!IsWindowVisible(strip).as_bool());
             drop(guard);

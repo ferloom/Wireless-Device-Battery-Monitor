@@ -676,6 +676,9 @@ pub(super) fn command(a: &mut App, text: &str) {
         ["move", key, scope, step] => {
             let Ok(step) = step.parse::<isize>() else { return };
             let mut bars: Vec<HWND> = std::iter::once(a.taskbar).chain(a.mirrors.iter().filter(|_| !a.mirroring || *scope != "*").map(|m| m.0)).collect();
+            if *key == DEVICES && a.rusty.is_some() && a.primary_hidden {
+                bars = a.mirrors.iter().map(|m| m.0).collect();
+            }
             bars.retain(|&b| *scope == "*" || monitor_of(b) == *scope);
             if bars.is_empty() {
                 bars.push(a.taskbar);
@@ -687,6 +690,11 @@ pub(super) fn command(a: &mut App, text: &str) {
         ["drop", key, x, y] => {
             let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else { return };
             let bar = strips(a).into_iter().filter(|&h| name_of(a, h) == Some(*key)).map(|h| a.bar_of(h)).find(|&b| {
+                if *key == DEVICES
+                    && let Some(dock) = a.dock_on(b)
+                {
+                    return !(a.primary_hidden && b == a.taskbar) && dock.contains(x, y);
+                }
                 let mut r = RECT::default();
                 unsafe { GetWindowRect(b, &mut r).is_ok() && x >= r.left && x < r.right && y >= r.top && y < r.bottom }
             });
@@ -793,20 +801,20 @@ fn move_on(a: &mut App, bar: HWND, key: &str, to: To) {
         return;
     }
     if key == DEVICES
-        && bar == a.taskbar
-        && let Some(dock) = a.rusty
+        && let Some(dock) = a.dock_on(bar)
     {
         if a.lock_order {
             return;
         }
+        let Some(strip) = (if bar == a.taskbar { Some(a.strip) } else { a.widget_strip(bar) }) else { return };
+        let Some(size) = a.view(strip).map(|v| v.size) else { return };
         match to {
             To::Step(step) => {
-                let Some(side) = dock.step(a.mv.size, &a.rusty_layout, step) else { return };
-                a.note_layout(a.strip, true, |l| (l.side, l.offset) = (side, 0));
+                let Some(side) = dock.step(size, a.dock_layout(strip), step) else { return };
+                a.note_layout(strip, true, |l| (l.side, l.offset) = (side, 0));
             }
             To::At(x) => {
-                a.move_dock_strip(x - a.mv.size.cx / 2);
-                a.save_dock_layout();
+                a.move_dock_strip(strip, x - size.cx / 2, true);
             }
         }
         return;

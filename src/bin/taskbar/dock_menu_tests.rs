@@ -40,6 +40,43 @@ fn press_posts_immediately_without_mouse_move_and_preserves_screen_position() {
 }
 
 #[test]
+fn a_secondary_press_uses_its_monitor_and_is_cancelled_when_the_copy_retires() {
+    let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let strip = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, -1100, -55, 240, 48, None, None, None, None).unwrap();
+        let screen = RECT { left: -1920, top: -1080, right: 0, bottom: 0 };
+        let island = HWND(1 as *mut _);
+        let band = RECT { top: -58, ..screen };
+        let dock = Dock { bar: island, ..Dock::layout(screen, screen, 96, &[(island, band)]) };
+        with_app(|a| {
+            a.rusty = Some(Dock::layout(RECT::default(), RECT::default(), 96, &[]));
+            a.mirroring = true;
+            a.update_displays([(dock, "secondary".into())]);
+            a.mirrors.push((island, strip));
+            assert_eq!(a.dock_for(strip).unwrap().menu_bounds(strip).1, screen);
+        });
+        let button = |kind| strip_proc(strip, kind, WPARAM(0), LPARAM(37 | 19 << 16));
+        let mut msg = MSG::default();
+        button(WM_RBUTTONDOWN);
+        assert!(PeekMessageW(&mut msg, Some(strip), OPEN_MENU, OPEN_MENU, PM_REMOVE).as_bool());
+        assert_eq!(take_press(strip).unwrap().origin, POINT { x: -1063, y: -36 });
+        button(WM_RBUTTONUP);
+        assert!(!pending_for(strip));
+        button(WM_RBUTTONDOWN);
+        assert!(pending_for(strip));
+        with_app(|a| {
+            a.retire_dock_copy(strip);
+            a.mirrors.clear();
+            a.rusty_others.clear();
+            a.rusty = None;
+            a.mirroring = false;
+        });
+        assert!(!pending_for(strip));
+        DestroyWindow(strip).unwrap();
+    }
+}
+
+#[test]
 fn queued_dock_press_survives_an_open_menu_and_uses_last_click() {
     let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
