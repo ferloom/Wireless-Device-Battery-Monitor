@@ -119,6 +119,9 @@ impl Reader {
         } else {
             self.gpu = Gpu::default();
         }
+        if want.gpu_temp && out.gpu_temp.is_none() {
+            out.gpu_temp = self.card_temp.last;
+        }
         if want.cpu {
             let busy = cpu_load(&mut self.cpu_prev);
             out.cpu = self.cpu_utility.iter().flatten().find_map(|c| utility(&c.read())).or(busy);
@@ -443,6 +446,7 @@ fn engine_times(before: Option<&EngineTimes>) -> (EngineTimes, CardAddresses) {
 struct GpuTemperature {
     cards: Vec<(u32, PciAddress)>,
     until_scan: u32,
+    last: Option<i32>,
 }
 
 impl GpuTemperature {
@@ -459,7 +463,10 @@ impl GpuTemperature {
     }
 
     fn sample(&mut self, active: &[PciAddress]) -> Option<i32> {
-        kernel_temperature(temperature_targets(&self.cards, active, card_awake)?)
+        if let Some(temp) = temperature_targets(&self.cards, active, card_awake).and_then(kernel_temperature) {
+            self.last = Some(temp);
+        }
+        self.last
     }
 }
 
@@ -499,15 +506,14 @@ fn card_awake(node: u32) -> bool {
 
 fn temperature_targets<'a>(
     cards: &'a [(u32, PciAddress)],
-    active: &'a [PciAddress],
+    _active: &'a [PciAddress],
     awake: impl Fn(u32) -> bool,
 ) -> Option<impl Iterator<Item = (u32, PciAddress)> + 'a> {
-    let targets = cards.iter().copied().filter(|(_, pci)| active.contains(pci));
     // An SLI handle lookup can attach a second GPU. Skip the poll if any card's state is unknown or asleep.
-    if !targets.clone().any(|_| true) || !cards.iter().all(|&(node, _)| awake(node)) {
+    if cards.is_empty() || !cards.iter().all(|&(node, _)| awake(node)) {
         return None;
     }
-    Some(targets)
+    Some(cards.iter().copied())
 }
 
 /// The hottest of the `targets` in whole °C, as the graphics kernel reports it.
@@ -579,15 +585,17 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_temperature_requires_recent_work_and_a_powered_device() {
+    fn nvidia_temperature_requires_a_powered_device() {
         let nvidia = (1, 0, 0);
         let other = (0, 2, 0);
         let cards = [(42, nvidia)];
-        assert!(temperature_targets(&cards, &[], |_| panic!("no active work")).is_none());
-        assert!(temperature_targets(&cards, &[other], |_| panic!("only another adapter is active")).is_none());
+        assert!(temperature_targets(&[], &[], |_| true).is_none());
+        assert!(temperature_targets(&cards, &[], |_| false).is_none());
         assert!(temperature_targets(&cards, &[nvidia], |_| false).is_none());
         let more_cards = [(42, nvidia), (43, (2, 0, 0))];
         assert!(temperature_targets(&more_cards, &[nvidia], |node| node == 42).is_none());
+        // Idle (empty active) still polls while the GPU is in D0.
+        assert_eq!(temperature_targets(&cards, &[], |node| node == 42).unwrap().collect::<Vec<_>>(), [(42, nvidia)]);
         let work = [other, nvidia];
         assert_eq!(temperature_targets(&cards, &work, |node| node == 42).unwrap().collect::<Vec<_>>(), [(42, nvidia)]);
     }
@@ -601,13 +609,14 @@ mod tests {
     }
 
     #[test]
-    fn amd_temperature_requires_recent_work_and_a_powered_device() {
+    fn amd_temperature_requires_a_powered_device() {
         let amd = (3, 0, 0);
         let other = (0, 2, 0);
         let cards = [(84, amd)];
-        assert!(temperature_targets(&cards, &[], |_| panic!("no active work")).is_none());
-        assert!(temperature_targets(&cards, &[other], |_| panic!("only another adapter is active")).is_none());
+        assert!(temperature_targets(&cards, &[], |_| false).is_none());
         assert!(temperature_targets(&cards, &[amd], |_| false).is_none());
+        // Idle (empty active) still polls while the GPU is in D0.
+        assert_eq!(temperature_targets(&cards, &[], |node| node == 84).unwrap().collect::<Vec<_>>(), [(84, amd)]);
         let work = [other, amd];
         assert_eq!(temperature_targets(&cards, &work, |node| node == 84).unwrap().collect::<Vec<_>>(), [(84, amd)]);
     }
