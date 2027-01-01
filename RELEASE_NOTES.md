@@ -30,6 +30,7 @@ Already installed? Use *Check for updates...* in the right-click menu (v1.1 and 
 - Fixed **Send feedback** staying disabled when the log ended with a newline ([#1384](../../issues/1384)).
 - Added an experimental battery read for **DAREU A3 MAX** ([#1188](../../issues/1188)), **ROG Delta II KJP** and **Pulsar eS Xlite / eS FS-1** ([#1390](../../pull/1390)). These need testing on hardware.
 - Added a shared taskbar hover delay with per-device overrides ([#1385](../../pull/1385)) and clarified Simplified Chinese labels ([#1386](../../pull/1386)).
+- A device that comes back while an automatically hiding taskbar is hidden: its widget no longer lies on the others when the taskbar comes up ([#1365](../../issues/1365)).
 
 ## New in v3.1
 

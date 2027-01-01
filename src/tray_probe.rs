@@ -182,7 +182,8 @@ pub fn tray_left(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32) -> TrayEdge 
                 let c = g.get_or_insert_with(Cache::default);
                 let entry = answered(c.known.get(&key), r, from_right);
                 c.known.insert(key, entry);
-                c.known.retain(|_, e| e.at.elapsed() < REFRESH * 4);
+                // That of a hidden taskbar is not asked for again until it is up (see `items`).
+                c.known.retain(|&bar, e| e.at.elapsed() < REFRESH * 4 || slid_away(HWND(bar as *mut _)));
                 c.asked.remove(&key);
             }
             BUSY.store(false, Ordering::SeqCst);
@@ -422,7 +423,7 @@ pub fn room(bar: HWND, bar_rect: RECT, x0: i32, x1: i32, notify: HWND, msg: u32,
     let blockers: Vec<_> = v.iter().filter(|&&(l, r)| l < x1 && r > x0).collect();
     let key = bar.0 as isize;
     let generation = LEFT_GEN.load(Ordering::SeqCst);
-    let checked = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)).map(|e| (e.at.elapsed(), e.generation == generation));
+    let checked = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)).map(|e| (e.at.elapsed(), e.generation == generation && !e.hidden));
     if let Some((age, current)) = checked {
         if overlap_needs_confirmation(shown, age, current) {
             if current {
@@ -514,7 +515,7 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
                 // An answer that saw nothing keeps the Widgets button known before, like the items.
                 let widgets = if blind { old.map(|o| o.1).unwrap_or_default() } else { widgets };
                 let old = m.insert(key, LeftEntry { bar: r, items: items.clone(), widgets, at: Instant::now(), generation, hidden });
-                m.retain(|_, e| e.at.elapsed() < Duration::from_secs(600));
+                m.retain(|&bar, e| e.at.elapsed() < Duration::from_secs(600) || slid_away(HWND(bar as *mut _)));
                 old.is_none_or(|o| o.items != items || !same_bar(o.bar, r))
             };
             // A microphone / location / camera icon can appear without any task button changing.
@@ -798,6 +799,21 @@ mod tests {
         assert!(overlap_needs_confirmation(true, ROOM_CONFIRM + Duration::from_millis(1), true));
         assert!(overlap_needs_confirmation(true, Duration::ZERO, false));
         assert!(!overlap_needs_confirmation(false, ROOM_HIDDEN_RECHECK, false));
+    }
+
+    /// It is what was known before, noted anew: a widget would go while the taskbar is hidden and come back
+    /// once it is up.
+    #[test]
+    fn an_answer_from_a_hidden_taskbar_confirms_no_overlap() {
+        let (bar, r) = (0x7EAD_1365_isize, RECT { left: 0, top: 0, right: 1000, bottom: 48 });
+        // Asked already, as far as `items` can tell.
+        LEFT_BUSY.lock().unwrap().get_or_insert_with(Default::default).insert(bar);
+        let overlapped = |hidden, shown| {
+            let entry = LeftEntry { bar: (0, 0, 1000, 48), items: vec![(100, 200)], widgets: Vec::new(), at: Instant::now(), generation: LEFT_GEN.load(Ordering::SeqCst), hidden };
+            LEFT.lock().unwrap().get_or_insert_with(HashMap::new).insert(bar, entry);
+            room(HWND(bar as *mut _), r, 150, 250, HWND::default(), 0, Duration::from_secs(60), shown)
+        };
+        assert_eq!((overlapped(false, true), overlapped(true, true), overlapped(true, false)), (Some(false), None, Some(false)));
     }
 
     #[test]

@@ -4,7 +4,11 @@
 //! tray_probe does with the taskbar's items) and what is put there on its way out (`child_x`,
 //! `on_screen`). For any other taskbar these are what Windows says, unchanged.
 use super::*;
+#[cfg(not(test))]
+pub(super) use batteryhub::tray_probe::slid_away;
 pub(super) use batteryhub::tray_probe::{flipped, mirrored};
+#[cfg(test)]
+pub(super) use tests::slid_away;
 
 /// The screen rectangle of the window `h` as `bar` counts.
 pub(super) fn rect_on(bar: HWND, h: HWND) -> RECT {
@@ -78,6 +82,13 @@ mod tests {
     use super::*;
 
     const TOP: i32 = -4000;
+
+    thread_local!(static AWAY: Cell<bool> = const { Cell::new(false) });
+
+    /// A test says itself whether its taskbar has hidden.
+    pub fn slid_away(_: HWND) -> bool {
+        AWAY.get()
+    }
 
     /// A taskbar of our own above every monitor, 1000 px wide at x 200, its clock (150 px) at the right or the left end.
     fn bar(layout: WINDOW_EX_STYLE, clock_left: bool) -> (HWND, HWND) {
@@ -235,5 +246,77 @@ mod tests {
             assert_eq!(unsafe { GetWindowLongW(strip.unwrap(), GWL_EXSTYLE) } as u32 & WS_EX_LAYOUTRTL.0, 0);
         }
         let _ = unsafe { DestroyWindow(bar) };
+    }
+
+    /// The program goes on until everything on its taskbar has come to rest.
+    fn settle(a: &mut App) {
+        // Two of its ticks: nothing is left to do at the second one.
+        for _ in 0..2 {
+            let until = Instant::now() + Duration::from_secs(5);
+            a.place();
+            a.sync_sensor_strips();
+            while Instant::now() < until && (!a.presence.is_empty() || a.appearing() || a.sliding() || !a.mirror_in.is_empty() || !a.glides.borrow().is_empty()) {
+                std::thread::sleep(Duration::from_millis(5));
+                a.paint();
+                a.mirror_in_step();
+                a.glide_step();
+            }
+        }
+    }
+
+    /// Where the widgets of three devices stand (left, right) once `back` has gone and come back, the latter
+    /// on a taskbar that is up or, `hidden`, on one that has hidden itself.
+    fn stand_with_one_back(back: &str, hidden: bool) -> Vec<(i32, i32)> {
+        // Topmost, as a taskbar is with no full-screen program over it.
+        let (bar, tray) = bar(WS_EX_TOPMOST, false);
+        for h in [bar, tray] {
+            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        }
+        let mut a = App { loaded: true, docked: true, split_devices: true, split_home: Some("home".into()), mirrors_ready: true, taskbar: bar, ..Default::default() };
+        // UI Automation asks our window what is on it.
+        let until = Instant::now() + Duration::from_secs(20);
+        while !a.icons_known(bar) && Instant::now() < until {
+            let mut m = MSG::default();
+            while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&m) };
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.strip = create_strip(bar).unwrap();
+        for key in ["home", "two", "three"] {
+            let status = DeviceStatus { key: key.into(), name: key.into(), percent: 50, ..Default::default() };
+            a.devices.insert(key.into(), Tracked { status, seen: Instant::now(), reported: key.into() });
+            a.order.push(key.into());
+        }
+        a.paint();
+        settle(&mut a);
+        a.devices.get_mut(back).unwrap().status.connected = false;
+        a.paint();
+        settle(&mut a);
+        AWAY.set(hidden);
+        a.devices.get_mut(back).unwrap().status.connected = true;
+        a.paint();
+        settle(&mut a);
+        AWAY.set(false);
+        // The add-ons of other tests can have a widget there too.
+        let devices = a.sensor_strips.iter().map(|m| m.1).filter(|h| a.device_strips.contains_key(&(h.0 as isize)));
+        let mut stand: Vec<(i32, i32)> = devices.chain([a.strip]).filter_map(|h| a.widget_rect(bar, h)).map(|r| (r.0, r.2)).collect();
+        stand.sort();
+        unsafe {
+            let _ = DestroyWindow(bar);
+        }
+        stand
+    }
+
+    /// The others make room there and then: kept where they were, the one that came back lay on them until
+    /// a second after the taskbar was up (#1365).
+    #[test]
+    fn a_device_back_on_a_hidden_taskbar_finds_its_place_free() {
+        let stand = |back, hidden| std::thread::spawn(move || stand_with_one_back(back, hidden));
+        for (back, up, hidden) in ["home", "two"].map(|back| (back, stand(back, false), stand(back, true))) {
+            let (up, hidden) = (up.join().unwrap(), hidden.join().unwrap());
+            assert!(up.len() == 3 && up.windows(2).all(|p| p[0].1 <= p[1].0), "{back}: {up:?}");
+            assert_eq!(hidden, up, "{back}");
+        }
     }
 }

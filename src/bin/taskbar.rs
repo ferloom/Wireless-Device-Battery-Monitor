@@ -9,7 +9,7 @@
 mod tray_space;
 #[path = "taskbar/bar_space.rs"]
 mod bar_space;
-use bar_space::{child_x, flipped, from_bar, mirrored, on_screen, point_on, rect_on, side_name, to_bar};
+use bar_space::{child_x, flipped, from_bar, mirrored, on_screen, point_on, rect_on, side_name, slid_away, to_bar};
 #[path = "taskbar/menu_session.rs"]
 mod menu_session;
 #[path = "taskbar/sections.rs"]
@@ -54,7 +54,7 @@ use batteryhub::dashboard::{MouseSetting, MouseSettingReading, MouseSettingReque
 use batteryhub::i18n::{n_, tr, trf};
 use batteryhub::settings;
 use batteryhub::stats::fmt_hours;
-use batteryhub::tray_probe::{slid_away, taskbar_autohides};
+use batteryhub::tray_probe::taskbar_autohides;
 use batteryhub::ui::{self, rgb, split};
 use batteryhub::{DeviceKind, DeviceStatus};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -6590,9 +6590,12 @@ impl App {
         if self.waits_for_pop(strip) {
             return false;
         }
-        // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away). Behind a
-        // full-screen program too: nobody sees it move, it takes its place once that is gone.
-        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && (slid_away(bar) || fullscreen_over(bar)) {
+        // Behind a full-screen program it stays as it is: nobody sees it move, it takes its place once
+        // that is gone. On a taskbar that has hidden itself it takes its place at once, like the devices'
+        // widget: left where it was, it lay under one that came back meanwhile until the taskbar had
+        // been up for a second (#1365). Not on a vertical one, whose items are not known then, nor
+        // while the taskbar's window does not show at all.
+        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && (fullscreen_over(bar) || (!was || self.strip_vertical(strip)) && slid_away(bar)) {
             return false;
         }
         // Switched off, drawn whole by its add-on: it pops out where it is (see paint_sensors).
