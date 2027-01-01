@@ -893,6 +893,8 @@ struct App {
     card_scrub_at: (i32, i32),
     /// The DPI chip under the mouse (drawn highlighted).
     card_dpi_hover: Option<usize>,
+    /// The left button is held on an add-on's hover card: a bar of it is being dragged.
+    card_addon_drag: bool,
     /// The dashboard's theme, read whenever a card opens: the cards wear it.
     card_theme: Option<batteryhub::gui::Theme>,
     card_taskbar_colors: Option<(COLORREF, COLORREF)>,
@@ -7654,6 +7656,11 @@ impl App {
 
     /// The card's content for `d`: from the cache when nothing changed, else drawn again.
     fn card_content(&mut self, d: &DeviceStatus) -> (Rc<CardContent>, Option<u32>) {
+        // A bar dragged on an add-on's hover card moves many times a second: its picture is drawn
+        // anew every time, without waiting for the card's own once-a-second signature.
+        if self.card_addon_drag {
+            self.card_cache.clear();
+        }
         let now = batteryhub::history::now_secs();
         let measured = d.measured_at.map(|at| card_measurement_age(at, now));
         let age = measured.as_ref().map(|(label, _)| label.as_str());
@@ -8137,12 +8144,76 @@ impl App {
         Some((stage, value))
     }
 
+    /// Left button down on an add-on's hover card: on a part it made clickable the card keeps the
+    /// mouse until the button is up, so a bar can be dragged (the add-on shows where, then seeks
+    /// on release).
+    fn card_addon_down(&mut self) {
+        if self.card_addon_drag {
+            return;
+        }
+        let Some(content) = self.card_anim.content.clone() else { return };
+        let Some(slot) = drawn::card_slot(&content.key) else { return };
+        let Some(pt) = self.card_addon_point(&content) else { return };
+        self.card_addon_drag = true;
+        unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.card);
+        }
+        drawn::drag_hover(slot, pt, content.w, self.card_anim.scale);
+    }
+
+    /// Mouse moved while the button is held on the add-on's hover card: the bar goes with it.
+    fn card_addon_drag_to(&mut self) {
+        if !self.card_addon_drag {
+            return;
+        }
+        let Some(content) = self.card_anim.content.clone() else { return };
+        let Some(slot) = drawn::card_slot(&content.key) else { return };
+        let (mut pt, mut rc) = (POINT::default(), RECT::default());
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.card, &mut rc).is_err() {
+                return;
+            }
+        }
+        drawn::drag_hover(slot, (pt.x - rc.left, pt.y - rc.top), content.w, self.card_anim.scale);
+    }
+
+    /// Left button up on the add-on's hover card after a drag: the add-on seeks there.
+    fn card_addon_drop(&mut self) {
+        if !self.card_addon_drag {
+            return;
+        }
+        self.card_addon_drag = false;
+        self.card_cache.clear();
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        let Some(content) = self.card_anim.content.clone() else { return };
+        let Some(slot) = drawn::card_slot(&content.key) else { return };
+        drawn::drag_hover_end(slot, content.w, self.card_anim.scale);
+    }
+
+    /// A drag on an add-on's hover card ended without a release (capture lost, card closed).
+    fn card_addon_cancel(&mut self) {
+        if !self.card_addon_drag {
+            return;
+        }
+        self.card_addon_drag = false;
+        self.card_cache.clear();
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        let Some(content) = self.card_anim.content.clone() else { return };
+        if let Some(slot) = drawn::card_slot(&content.key) {
+            drawn::drag_hover_cancel(slot);
+        }
+    }
+
     /// Left click on a DPI chip: the mouse switches to that stage.
     fn card_click(&mut self) {
         let Some(content) = self.card_anim.content.clone() else { return };
         if let Some(slot) = drawn::card_slot(&content.key) {
             if let Some(pt) = self.card_addon_point(&content) {
-                drawn::press(slot, drawn::HOVER, pt, content.w, self.card_anim.scale);
+                drawn::press_hover(slot, pt, content.w, self.card_anim.scale);
             }
             return;
         }
@@ -8389,6 +8460,7 @@ impl App {
 
     /// Fades the card out (then hides it).
     fn hide_card(&mut self) {
+        self.card_addon_cancel();
         // The in-place DPI editor sits on the card: it stays until that one is done.
         if batteryhub::dpi_inline::is_open() {
             return;
@@ -8529,6 +8601,7 @@ impl App {
     }
 
     fn finish_card(&mut self) {
+        self.card_addon_cancel();
         unsafe {
             let _ = ShowWindow(self.card, SW_HIDE);
         }
@@ -15106,7 +15179,14 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             // The "Modify DPI" menu belongs to the card.
             WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_MOUSEMOVE => {
-                with_app(|a| a.card_mouse());
+                with_app(|a| {
+                    a.card_mouse();
+                    a.card_addon_drag_to();
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                with_app(|a| a.card_addon_down());
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -15121,7 +15201,17 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // A click on the card ends an open in-place editor first (cancel), then a chip
                 // switches the mouse to its stage.
                 batteryhub::dpi_inline::close();
-                with_app(|a| a.card_click());
+                with_app(|a| {
+                    if a.card_addon_drag {
+                        a.card_addon_drop();
+                    } else {
+                        a.card_click();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with_app(|a| a.card_addon_cancel());
                 LRESULT(0)
             }
             WM_RBUTTONUP => {

@@ -685,6 +685,35 @@ pub(super) fn press(key: &str, view: u32, (x, y): (i32, i32), w: i32, s: f32) ->
     addon_host::send_to(id, &press_line(id, key, view, x, y, w, s))
 }
 
+/// A press on an add-on's hover card. The card's pictures are not kept here (whoever shows the
+/// card keeps them), so the caller has already checked that `x`, `y` is on a part the add-on
+/// made clickable; the add-on decides what it is.
+pub(super) fn press_hover(key: &str, (x, y): (i32, i32), w: i32, s: f32) -> bool {
+    let Some(id) = owner(key) else { return false };
+    if addon_host::too_soon(key) {
+        return true;
+    }
+    addon_host::send_to(id, &press_line(id, key, HOVER, x, y, w, s))
+}
+
+/// The mouse is held on an add-on's hover card and dragged to `x`, `y` of its picture.
+pub(super) fn drag_hover(key: &str, (x, y): (i32, i32), w: i32, s: f32) -> bool {
+    let Some(id) = owner(key) else { return false };
+    addon_host::send_to(id, &format!("drag {} {HOVER} {x} {y} {w} {s}", own_key(id, key)))
+}
+
+/// The button came up after dragging on an add-on's hover card: it seeks where it was dragged.
+pub(super) fn drag_hover_end(key: &str, w: i32, s: f32) -> bool {
+    let Some(id) = owner(key) else { return false };
+    addon_host::send_to(id, &format!("drag-end {} {HOVER} 0 0 {w} {s}", own_key(id, key)))
+}
+
+/// The drag on an add-on's hover card ended without a release: it forgets where it was dragged.
+pub(super) fn drag_hover_cancel(key: &str) -> bool {
+    let Some(id) = owner(key) else { return false };
+    addon_host::send_to(id, &format!("drag-cancel {} {HOVER}", own_key(id, key)))
+}
+
 fn press_line(id: &str, key: &str, view: u32, x: i32, y: i32, w: i32, s: f32) -> String {
     format!("press {} {view} {x} {y} {w} {s}", own_key(id, key))
 }

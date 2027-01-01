@@ -83,6 +83,8 @@ pub fn heard(host: &Host, mut new: Now) -> bool {
     {
         let mut kept = kept();
         new.read = Some(Instant::now());
+        // The player is now where a released drag went: the bar shows its place again.
+        paint::drag_done(&new);
         if let Some(old) = kept.as_ref() {
             new.flipped = if old.playing != new.playing { Some(Instant::now()) } else { old.flipped };
             new.pressed = old.pressed;
@@ -136,9 +138,48 @@ pub fn command(host: &Host, line: &str, to: &Sender<String>) {
             let v: Vec<&str> = rest.split(' ').collect();
             let n = |i: usize| v.get(i).and_then(|t| t.parse::<f32>().ok()).unwrap_or(0.0);
             let (x, y, w, s) = (n(2) as i32, n(3) as i32, n(4) as i32, n(5).max(0.1));
-            let hit = if n(1) == 0.0 { paint::strip_button(style(), x, w, s) } else { paint::button_at(style(), x, y, s) };
+            let hit = match n(1) as i32 {
+                0 => paint::strip_button(style(), x, w, s),
+                2 => paint::hover_seek(x, y, s),
+                _ => paint::button_at(style(), x, y, s),
+            };
             if let Some(b) = hit.filter(|_| v[0] == MUSIC) {
+                if let (Button::Seek(share), Some(cur)) = (b, now()) {
+                    // The bar stays where it was clicked until the player says it is there.
+                    paint::seek_to(&cur, share);
+                }
                 press(b, to);
+                redraw(host);
+            }
+        }
+        // drag <key> <view> <x> <y> <width> <scale>: the bar of the hover card is held, moved here.
+        "drag" => {
+            let v: Vec<&str> = rest.split(' ').collect();
+            let n = |i: usize| v.get(i).and_then(|t| t.parse::<f32>().ok()).unwrap_or(0.0);
+            let (x, s) = (n(2) as i32, n(5).max(0.1));
+            if v[0] == MUSIC && n(1) as i32 == 2 && let Some(cur) = now() {
+                paint::drag_to(&cur, Some(paint::hover_bar_share(x, s)));
+                redraw(host);
+            }
+        }
+        // drag-end <key> <view> ...: the button came up: seek where the bar was dragged to.
+        "drag-end" => {
+            let v: Vec<&str> = rest.split(' ').collect();
+            if v[0] == MUSIC && let Some(cur) = now() {
+                let share = paint::dragged_share(&cur);
+                // The bar stays where it was let go until the player reports the new place.
+                paint::drag_released(&cur);
+                if let Some(share) = share {
+                    press(Button::Seek(share), to);
+                }
+                redraw(host);
+            }
+        }
+        // drag-cancel <key> <view>: the drag ended without a release.
+        "drag-cancel" => {
+            let v: Vec<&str> = rest.split(' ').collect();
+            if v[0] == MUSIC && let Some(cur) = now() {
+                paint::drag_to(&cur, None);
                 redraw(host);
             }
         }
@@ -198,7 +239,16 @@ pub unsafe extern "C" fn bh_addon_draw(ask: *const Ask, ctx: *mut c_void, take: 
         (MUSIC, 2) => {
             let Some((px, w, h)) = paint::hover_card(now.as_ref(), a.colors(), light, a.scale) else { return 0 };
             let next = if now.as_ref().is_some_and(|n| n.playing && n.len > 0.5) { 1000 } else { 0 };
-            let done = draw::hand(ctx, take, &px, (w, h), next, look(now.as_ref()), &[], false);
+            let has_bar = now.as_ref().is_some_and(|n| n.len > 0.5);
+            let areas = if has_bar {
+                let (bx, by, bw, bh) = paint::hover_bar(a.scale);
+                let reach = (9.0 * a.scale).round() as i32;
+                let mid = by + bh / 2;
+                vec![[bx, mid - reach, bx + bw, mid + reach]]
+            } else {
+                Vec::new()
+            };
+            let done = draw::hand(ctx, take, &px, (w, h), next, look(now.as_ref()), &areas, false);
             draw::give_back(px);
             done
         }

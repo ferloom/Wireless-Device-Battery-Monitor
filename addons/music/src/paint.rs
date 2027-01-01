@@ -3,7 +3,7 @@
 use crate::draw::{Mask, copy_of, filled, line_mask, make_font, mask};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::HFONT;
 
 /// Seconds since the first frame: what the animations run on.
@@ -227,6 +227,106 @@ fn rgb_of(c: u32) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
+/// The progress bar of the hover card: left, top, width and height (px at scale `s`).
+pub fn hover_bar(s: f32) -> (i32, i32, i32, i32) {
+    let px = |v: f32| (v * s).round() as i32;
+    let (w, pad_x, pad_top, side) = (px(324.0), px(16.0), px(14.0), px(52.0));
+    (pad_x, pad_top + side + px(12.0), w - pad_x * 2, px(4.0).max(2))
+}
+
+/// The share of the hover card's bar at `x` px of the card, clamped to it.
+pub fn hover_bar_share(x: i32, s: f32) -> f32 {
+    let (bx, _, bw, _) = hover_bar(s);
+    ((x - bx) as f32 / (bw - 1).max(1) as f32).clamp(0.0, 1.0)
+}
+
+/// The place on the hover card's progress bar at `x`, `y` px of the card, if it is on the bar.
+pub fn hover_seek(x: i32, y: i32, s: f32) -> Option<Button> {
+    let (bx, by, bw, bh) = hover_bar(s);
+    let reach = (9.0 * s).round() as i32;
+    let mid = by + bh / 2;
+    (x >= bx && x < bx + bw && y >= mid - reach && y < mid + reach).then(|| Button::Seek(hover_bar_share(x, s)))
+}
+
+/// The share the hover card's progress bar is dragged to, the track it is for
+/// ("title\u{1}length"), and when the button came up (None while the bar is held): another track
+/// drops it.
+struct Drag {
+    track: String,
+    share: f32,
+    let_go: Option<Instant>,
+}
+
+static DRAGGED: Mutex<Option<Drag>> = Mutex::new(None);
+
+/// A released drag holds the bar at the share it went to this long at most, should the player not
+/// report the new place: the bar then shows the player's place again.
+const SEEK_HOLD: Duration = Duration::from_millis(2500);
+/// How near the player's place must be to the share it went to for the seek to be done (seconds).
+const SEEK_NEAR: f64 = 1.5;
+
+fn track_id(n: &Now) -> String {
+    format!("{}\u{1}{:.3}", n.title, n.len)
+}
+
+fn hold(n: &Now, share: f32, let_go: Option<Instant>) {
+    *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Drag { track: track_id(n), share: share.clamp(0.0, 1.0), let_go });
+}
+
+/// The bar of the track `n` is dragged to `share` (None: the drag ended).
+pub fn drag_to(n: &Now, share: Option<f32>) {
+    match share {
+        Some(s) => hold(n, s, None),
+        None => *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = None,
+    }
+}
+
+/// The button came up: the bar stays where it was dragged to until the player says it is there,
+/// so it does not jump back to the old place for the moment the player takes to seek.
+pub fn drag_released(n: &Now) {
+    let mut d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drag) = d.as_mut().filter(|d| d.let_go.is_none()) {
+        if drag.track == track_id(n) {
+            drag.let_go = Some(Instant::now());
+        } else {
+            *d = None;
+        }
+    }
+}
+
+/// A click on the bar seeks to `share`: the bar is held there as after a released drag.
+pub fn seek_to(n: &Now, share: f32) {
+    hold(n, share, Some(Instant::now()));
+}
+
+/// The player says the track `n` is at its place: a released drag is done once the player is near
+/// where it went (the bar then shows the player's place again) or the track is another.
+pub fn drag_done(n: &Now) {
+    let mut d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drag) = &*d
+        && drag.let_go.is_some()
+        && (drag.track != track_id(n) || (n.at - drag.share as f64 * n.len).abs() <= SEEK_NEAR)
+    {
+        *d = None;
+    }
+}
+
+/// The share the track `n` is dragged to right now, while its bar is held (or has just been let go
+/// and the player has yet to be there).
+pub fn dragged_share(n: &Now) -> Option<f32> {
+    let mut d = DRAGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(drag) = d.as_ref() {
+        if drag.track != track_id(n) {
+            return None;
+        }
+        if drag.let_go.is_some_and(|t| t.elapsed() >= SEEK_HOLD) {
+            *d = None;
+            return None;
+        }
+    }
+    d.as_ref().map(|drag| drag.share)
+}
+
 /// The hover card for the `music` widget (view 2), in BatteryHub's card colours (0xBBGGRR).
 /// Transparent canvas (`backed = false`): BatteryHub lays it onto the card's panel.
 pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Option<(Vec<u32>, i32, i32)> {
@@ -256,11 +356,10 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
     let title = fitted_for(&n.title, font(13.5 * s, 600, false), text_max, light);
     let artist = (!n.artist.is_empty()).then(|| fitted_for(&n.artist, font(12.0 * s, 400, false), text_max, light));
     let has_bar = n.len > 0.5;
-    let bar_h = px(4.0).max(2);
-    let bar_gap = px(12.0);
+    let (bar_x, bar_y, bar_w, bar_h) = hover_bar(s);
     let time_gap = px(6.0);
     let run = if n.playing { n.read.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
-    let at = (n.at + run).clamp(0.0, n.len.max(0.0));
+    let at = dragged_share(n).map_or_else(|| (n.at + run).clamp(0.0, n.len.max(0.0)), |share| share as f64 * n.len);
     let time_f = font(11.0 * s, 400, false);
     let (elapsed, total) = if has_bar {
         (Some(line_mask(&clock(at), time_f, light)), Some(line_mask(&clock(n.len), time_f, light)))
@@ -268,7 +367,8 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
         (None, None)
     };
     let time_h = elapsed.as_ref().zip(total.as_ref()).map_or(0, |(a, b)| a.h.max(b.h));
-    let h = pad_top + side + if has_bar { bar_gap + bar_h + time_gap + time_h } else { 0 } + pad_bottom;
+    let bar_room = bar_y + bar_h - (pad_top + side);
+    let h = pad_top + side + if has_bar { bar_room + time_gap + time_h } else { 0 } + pad_bottom;
     let mut c = Canvas { px: vec![0; (w * h) as usize], w, h, down: 0, left: 0, seen: (0, i32::MAX) };
     art(&mut c, n, pad_x, pad_top, side, 8.0 * s, text);
     let line_gap = artist.as_ref().map_or(0, |_| px(2.0));
@@ -279,9 +379,7 @@ pub fn hover_card(now: Option<&Now>, colors: &[u32], light: bool, s: f32) -> Opt
         c.text(a, text_x, top + title.h + line_gap, dim, 1.0);
     }
     if has_bar {
-        let bx = pad_x;
-        let by = pad_top + side + bar_gap;
-        let bw = w - pad_x * 2;
+        let (bx, by, bw) = (bar_x, bar_y, bar_w);
         let r = bar_h as f32 / 2.0;
         c.round(bx, by, bw, bar_h, r, 1.0, |_, _| track);
         let done = ((bw as f64 * at / n.len).round() as i32).clamp(0, bw);
@@ -1047,8 +1145,11 @@ fn strip_in(style: Style, n: &Now, h: i32, s: f32, light: bool) -> (Vec<u32>, i3
     let px = |v: f32| (v * s).round() as i32;
     let fg = if light { 0x1A1A1A } else { 0xFFFFFF };
     let side = px(26.0).min(h - px(6.0)).max(8);
-    // Lyrics need more room than a name: the widget is wider while a song has them.
-    let max = px(match (style, n.lyrics.is_some()) {
+    // Lyrics need more room than a name, and whether they are on is the setting's business, not
+    // the track's: the room is the same for every song, so the widget (and its buttons) keeps its
+    // width when a song's lyrics come or go.
+    let words = style != Style::Compact && crate::shared::flag("MusicLyrics", false) && !crate::shared::flag("MusicLyricsApart", false);
+    let max = px(match (style, words) {
         (Style::Large, false) => 128.0,
         (_, false) => 100.0,
         (Style::Compact, true) => 230.0,
@@ -1063,7 +1164,11 @@ fn strip_in(style: Style, n: &Now, h: i32, s: f32, light: bool) -> (Vec<u32>, i3
     let sung = n.lyrics.is_some() && style != Style::Compact;
     // The small look has no texts, but the lyrics have a row of their own there when they are on.
     let small_sung = n.lyrics.is_some() && style == Style::Compact;
-    let text_w = if small_sung { max + px(8.0) } else { text.as_ref().map_or(0, |(t, a)| t.w.max(if sung { max } else { a.as_ref().map_or(0, |m| m.w + px(22.0)) }).max(px(40.0)) + px(8.0)) };
+    let text_w = if style == Style::Compact {
+        if words { max + px(8.0) } else { 0 }
+    } else {
+        max + px(8.0)
+    };
     let buttons = strip_buttons(style);
     let w = px(8.0) + side + text_w + px(STRIP_BUTTON) * buttons.len() as i32 + px(6.0);
     // Alpha 1 all over: a fully transparent pixel of a layered window lets the mouse through.
@@ -1682,6 +1787,86 @@ mod tests {
         // BatteryHub is told of every one of them, beside the grip's room too.
         for (style, x, y) in [(Style::Standard, 228, 102), (Style::Large, 134, 314), (Style::Compact, 318, 34)] {
             assert!(card_areas(style, 1.0, 14).iter().any(|r| (r[0]..r[2]).contains(&(x + 14)) && (r[1]..r[3]).contains(&y)));
+        }
+    }
+
+    #[test]
+    fn a_drag_belongs_to_the_track_it_is_for() {
+        let n = Now { title: "T".into(), artist: "A".into(), playing: true, at: 1.0, len: 200.0, ..Default::default() };
+        assert_eq!(dragged_share(&n), None);
+        drag_to(&n, Some(0.5));
+        assert_eq!(dragged_share(&n), Some(0.5));
+        assert_eq!(dragged_share(&Now { title: "U".into(), ..n.clone() }), None);
+        assert_eq!(dragged_share(&Now { len: 201.0, ..n.clone() }), None);
+        drag_to(&n, Some(2.0));
+        assert_eq!(dragged_share(&n), Some(1.0));
+        drag_to(&n, Some(-1.0));
+        assert_eq!(dragged_share(&n), Some(0.0));
+        drag_to(&n, None);
+        assert_eq!(dragged_share(&n), None);
+    }
+
+    #[test]
+    fn a_released_drag_holds_the_bar_until_the_player_is_there() {
+        let n = Now { title: "T".into(), artist: "A".into(), playing: true, at: 1.0, len: 200.0, ..Default::default() };
+        // Held: the bar goes with the mouse.
+        drag_to(&n, Some(0.5));
+        assert_eq!(dragged_share(&n), Some(0.5));
+        // Let go: the bar stays there while the player still reports the old place.
+        drag_released(&n);
+        assert_eq!(dragged_share(&n), Some(0.5));
+        drag_done(&Now { at: 2.0, ..n.clone() });
+        assert_eq!(dragged_share(&n), Some(0.5));
+        // The player is there: the bar follows the player again.
+        drag_done(&Now { at: 100.0, ..n.clone() });
+        assert_eq!(dragged_share(&n), None);
+        // Another track drops it.
+        drag_to(&n, Some(0.5));
+        drag_released(&n);
+        drag_done(&Now { title: "U".into(), at: 100.0, ..n.clone() });
+        assert_eq!(dragged_share(&n), None);
+        // A seek the player never reports is let go after a while.
+        seek_to(&n, 0.25);
+        assert_eq!(dragged_share(&n), Some(0.25));
+        {
+            let mut d = DRAGGED.lock().unwrap();
+            d.as_mut().unwrap().let_go = Instant::now().checked_sub(Duration::from_secs(5));
+        }
+        assert_eq!(dragged_share(&n), None);
+    }
+
+    #[test]
+    fn the_hover_card_s_bar_seeks() {
+        let s = 1.5;
+        let (bx, by, bw, bh) = hover_bar(s);
+        let mid = by + bh / 2;
+        let share = |x| match hover_seek(x, mid, s) {
+            Some(Button::Seek(p)) => p,
+            other => panic!("no seek at {x}: {other:?}"),
+        };
+        assert_eq!(share(bx), 0.0);
+        assert!((share(bx + bw - 1) - 1.0).abs() < 1e-6);
+        assert!((share(bx + bw / 2) - 0.5).abs() < 0.01);
+        assert!(hover_seek(bx - 1, mid, s).is_none());
+        assert!(hover_seek(bx + bw, mid, s).is_none());
+        assert!(hover_seek(bx, mid - (9.0 * s).round() as i32 - 1, s).is_none());
+    }
+
+    #[test]
+    fn the_taskbar_row_keeps_its_width_for_every_track() {
+        let words = Arc::new(vec![(0.0, "A line".to_owned())]);
+        let base = Now { title: "A".into(), artist: "B".into(), ..Default::default() };
+        let tracks = [
+            base.clone(),
+            Now { title: "A title that is much too long for its room".into(), artist: "Somebody Else".into(), ..base.clone() },
+            Now { lyrics: Some(words.clone()), ..base.clone() },
+            Now { title: "Another long title".into(), artist: String::new(), lyrics: Some(words), ..base.clone() },
+        ];
+        for (style, name) in STYLES {
+            let w = strip_picture(style, &tracks[0], 48, 1.0, false).1;
+            for track in &tracks[1..] {
+                assert_eq!(strip_picture(style, track, 48, 1.0, false).1, w, "{name}");
+            }
         }
     }
 }
