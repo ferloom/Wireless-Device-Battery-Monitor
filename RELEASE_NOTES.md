@@ -14,6 +14,7 @@ Already installed? Use *Check for updates...* in the right-click menu (v1.1 and 
 
 ## Unreleased
 
+- **Ping:** the hover card can show your own IP address and its country, for example to see whether a VPN is on. Off by default; it asks Cloudflare, only while the card is open.
 - Add-on hover card buttons and reading clicks now work.
 - Icon-only add-on readings no longer leave an empty text gap.
 

@@ -21,3 +21,5 @@ Average {level} · highest {max} = Medie {level} · maxim {max}
 Now = Acum
 Add a server = Adaugă un server
 Up to 8 servers. One always stays on. = Până la 8 servere. Unul rămâne mereu pornit.
+Your IP = IP-ul tău
+Your IP address on the card (asks Cloudflare) = Adresa ta IP pe card (întreabă Cloudflare)

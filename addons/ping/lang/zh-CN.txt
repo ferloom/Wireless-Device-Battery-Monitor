@@ -21,3 +21,5 @@ Average {level} · highest {max} = 平均 {level} · 最高 {max}
 Now = 现在
 Add a server = 添加服务器
 Up to 8 servers. One always stays on. = 最多 8 台服务器。始终有一台保持开启。
+Your IP = 您的 IP
+Your IP address on the card (asks Cloudflare) = 在卡片上显示您的 IP 地址（向 Cloudflare 查询）

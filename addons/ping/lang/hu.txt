@@ -21,3 +21,5 @@ Average {level} · highest {max} = Átlag {level} · legmagasabb {max}
 Now = Most
 Add a server = Kiszolgáló hozzáadása
 Up to 8 servers. One always stays on. = Legfeljebb 8 kiszolgáló. Egy mindig bekapcsolva marad.
+Your IP = Az Ön IP-címe
+Your IP address on the card (asks Cloudflare) = Az Ön IP-címe a kártyán (a Cloudflare-t kérdezi)

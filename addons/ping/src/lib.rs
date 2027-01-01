@@ -8,6 +8,7 @@ mod shared;
 #[path = "../../words.rs"]
 mod words;
 mod card;
+mod ip;
 mod lang;
 mod ping;
 use draw::{Ask, Take};
@@ -23,8 +24,16 @@ const EVERY: Duration = Duration::from_secs(2);
 /// From this ping (ms) on it is slow, when nothing else is chosen.
 const SLOW: u32 = 100;
 
+/// How long an address that came may wait to be shown.
+const SOON: Duration = Duration::from_millis(400);
+
 /// When the hover card was drawn last: while it is open, every reading is said.
 static LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the user wants this PC's own address on the card.
+fn shows_ip() -> bool {
+    shared::flag("OwnIp", false)
+}
 
 fn slow() -> i32 {
     shared::number("Slow", SLOW).clamp(1, 9999) as i32
@@ -60,7 +69,11 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
     let mut due = Instant::now() + Duration::from_millis(400);
     ping::follow();
     loop {
-        match host.wait(due.saturating_duration_since(Instant::now()).as_millis() as u32 + 1) {
+        let mut pause = due.saturating_duration_since(Instant::now());
+        if shows_ip() {
+            pause = pause.min(SOON); // the address comes while the card is open
+        }
+        match host.wait(pause.as_millis() as u32 + 1) {
             Got::End => break,
             Got::Command(_) => {}
             // The time has come, or a setting was changed: that shows at once.
@@ -73,7 +86,7 @@ pub unsafe extern "C" fn bh_addon_run(folder: *const u16, len: usize, ctx: *mut 
                 let logs: Vec<Vec<i32>> = ping::servers().iter().map(|s| s.log()).collect();
                 let line = reading(&logs, shared::flag("Each", false), slow(), shared::flag("Red", true));
                 // A card that is open shows more than the reading: it is drawn again with every one.
-                let open = timed && LOOKED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < EVERY * 3);
+                let open = (timed || ip::news()) && LOOKED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < EVERY * 3);
                 if (line != said || open) && !host.say(&line) {
                     break;
                 }
@@ -96,7 +109,8 @@ pub unsafe extern "C" fn bh_addon_draw(ask: *const Ask, ctx: *mut c_void, take: 
             let Some(look) = card::Look::new(a.colors(), a.light != 0, a.scale) else { return 0 };
             *LOOKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             let servers: Vec<_> = ping::servers().iter().map(|s| (s.name.clone(), s.log())).collect();
-            let c = card::card(a.name(), &servers, slow(), ping::every().as_secs(), &look);
+            let own = shows_ip().then(ip::look);
+            let c = card::card(a.name(), &servers, own.as_deref(), (slow(), ping::every().as_secs()), &look);
             let done = draw::hand(ctx, take, &c.px, (c.w, c.h), 0, 0, &[], false);
             draw::give_back(c.px);
             done
@@ -117,7 +131,8 @@ const MANIFEST: &str = r#"{
   {"kind":"cycle","key":"Each","glyph":"E90E","name":"On the taskbar","values":[0,1],"names":["The slowest","Each server"],"default":0},
   {"kind":"cycle","key":"PingEvery","glyph":"E916","name":"Ping every","values":[1,2,5,10],"suffix":" s","default":1},
   {"kind":"cycle","key":"Slow","glyph":"E7BA","name":"Slow from","values":[30,50,80,100,150],"suffix":" ms","default":100},
-  {"kind":"toggle","key":"Red","glyph":"E790","name":"Red when slow","default":1}],
+  {"kind":"toggle","key":"Red","glyph":"E790","name":"Red when slow","default":1},
+  {"kind":"toggle","key":"OwnIp","glyph":"E774","name":"Your IP address on the card (asks Cloudflare)","default":0}],
  "note":"Up to 8 servers. One always stays on.",
  "widgets":[{"key":"ping","name":"Ping","glyph":"E9D9","card":"sys:ping"}]}"#;
 

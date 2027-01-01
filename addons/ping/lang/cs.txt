@@ -21,3 +21,5 @@ Average {level} · highest {max} = Průměr {level} · nejvíc {max}
 Now = Teď
 Add a server = Přidat server
 Up to 8 servers. One always stays on. = Až 8 serverů. Jeden vždy zůstane zapnutý.
+Your IP = Vaše IP
+Your IP address on the card (asks Cloudflare) = Vaše IP adresa na kartě (dotaz na Cloudflare)

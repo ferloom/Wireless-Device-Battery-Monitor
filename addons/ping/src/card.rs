@@ -226,9 +226,9 @@ fn loss(log: &[i32]) -> String {
     trf("loss {n}%", &[("n", &decimal(share, (share > 0.0 && share < 10.0) as usize))])
 }
 
-/// `servers`: the name of each and its answers. A ping is slow from `slow` ms on; `every`: seconds
-/// between two of them.
-pub fn card(name: &str, servers: &[(String, Vec<i32>)], slow: i32, every: u64, t: &Look) -> Card {
+/// `servers`: the name of each and its answers; `own`: this PC's address, below them. A ping is slow
+/// from `slow` ms on; `every`: seconds between two of them.
+pub fn card(name: &str, servers: &[(String, Vec<i32>)], own: Option<&str>, (slow, every): (i32, u64), t: &Look) -> Card {
     let (f, light) = (fonts(t.s), t.light);
     let px = |v: f32| t.px(v);
     let line = |text: &str, font: Font| line_mask(text, font.font, light);
@@ -251,7 +251,8 @@ pub fn card(name: &str, servers: &[(String, Vec<i32>)], slow: i32, every: u64, t
     let rule = figures + figures_h + px(10.0);
     let first = rule + px(10.0);
     let foot = first + step * servers.len() as i32 - if servers.is_empty() { 0 } else { px(10.0) } + px(6.0);
-    let h = foot + px(SMALL_LINE) + px(PAD_BOTTOM);
+    let own_rule = foot + px(SMALL_LINE) + px(10.0);
+    let h = if own.is_some() { own_rule + px(9.0) + px(META_LINE) } else { foot + px(SMALL_LINE) } + px(PAD_BOTTOM);
     let mut cv = Card { w, h, px: filled((w * h) as usize, 0) };
 
     let base = px(PAD_TOP) + f.name.ascent;
@@ -298,6 +299,15 @@ pub fn card(name: &str, servers: &[(String, Vec<i32>)], slow: i32, every: u64, t
     cv.text(&line(&trf("{n} min ago", &[("n", &minutes.to_string())]), f.small), pad, foot, px(SMALL_LINE), t.dim);
     let now_l = line(&tr("Now"), f.small);
     cv.text(&now_l, right - now_l.w, foot, px(SMALL_LINE), t.text);
+    if let Some(own) = own {
+        for x in pad..right {
+            cv.blend(x, own_rule, t.stroke, 128);
+        }
+        let label = line(&tr("Your IP"), f.meta);
+        let own = fit(own, f.meta, light, right - pad - label.w - px(10.0));
+        cv.text(&label, pad, own_rule + px(9.0), px(META_LINE), t.dim);
+        cv.text(&own, right - own.w, own_rule + px(9.0), px(META_LINE), t.text);
+    }
     cv
 }
 
@@ -324,7 +334,7 @@ mod tests {
     fn it_is_as_wide_as_the_other_cards_and_as_high_as_its_servers() {
         for s in [1.0, 1.25, 1.5, 2.0, 3.0] {
             let look = Look::new(&ONYX, false, s).unwrap();
-            let c = |n: usize| card("Ping", &vec![("x".to_owned(), vec![20; 9]); n], 80, 1, &look);
+            let c = |n: usize| card("Ping", &vec![("x".to_owned(), vec![20; 9]); n], None, (80, 1), &look);
             let (none, one, eight) = (c(0), c(1), c(8));
             assert_eq!([none.w, one.w, eight.w], [look.px(MIN_W); 3]);
             assert!(none.h < one.h && one.h < eight.h);
@@ -333,9 +343,23 @@ mod tests {
     }
 
     #[test]
+    fn the_own_address_is_a_line_more() {
+        for s in [1.0, 1.5, 3.0] {
+            let look = Look::new(&ONYX, false, s).unwrap();
+            let of = |own: Option<&str>| card("Ping", &[("x".into(), vec![20; 9])], own, (80, 1), &look);
+            let (without, short, long) = (of(None), of(Some("1.2.3.4 · DE")), of(Some("2001:0db8:1111:2222:3333:4444:5555:6666 · DE")));
+            assert!(short.h > without.h && short.h == long.h);
+            assert_eq!([without.w, short.w], [long.w; 2]);
+            // Nothing above it moves.
+            let same = (without.w * (without.h - look.px(PAD_BOTTOM))) as usize;
+            assert_eq!(without.px[..same], short.px[..same]);
+        }
+    }
+
+    #[test]
     fn a_loss_is_red_and_an_even_ping_is_not() {
         let look = Look::new(&ONYX, false, 1.0).unwrap();
-        let of = |log: Vec<i32>| card("Ping", &[("x".into(), log)], 80, 1, &look);
+        let of = |log: Vec<i32>| card("Ping", &[("x".into(), log)], None, (80, 1), &look);
         let (even, lost) = (of(vec![20; 60]), of([vec![20; 59], vec![LOST]].concat()));
         assert_eq!(count(&even, ONYX[6]), 0);
         assert!(count(&lost, ONYX[6]) > 10);
@@ -377,7 +401,7 @@ mod tests {
         for (code, _) in crate::lang::ALL {
             unsafe { crate::words::bh_addon_words(code.as_ptr(), code.len(), std::ptr::null_mut(), 0) };
             for (what, colors, light, s) in [("dark", &ONYX, false, 1.0), ("light", &PEARL, true, 1.0), ("large", &ONYX, false, 1.5)] {
-                write(format!("{code}-{what}.bmp"), &card(&tr("Ping"), &some(), 80, 1, &Look::new(colors, light, s).unwrap()), colors[0]);
+                write(format!("{code}-{what}.bmp"), &card(&tr("Ping"), &some(), Some("203.0.113.7 · DE"), (80, 1), &Look::new(colors, light, s).unwrap()), colors[0]);
             }
         }
     }

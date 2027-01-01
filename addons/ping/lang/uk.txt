@@ -21,3 +21,5 @@ Average {level} · highest {max} = У середньому {level} · макси
 Now = Зараз
 Add a server = Додати сервер
 Up to 8 servers. One always stays on. = До 8 серверів. Один завжди лишається ввімкненим.
+Your IP = Ваш IP
+Your IP address on the card (asks Cloudflare) = Ваша IP-адреса на картці (запит до Cloudflare)

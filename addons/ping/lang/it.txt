@@ -21,3 +21,5 @@ Average {level} · highest {max} = Media {level} · massimo {max}
 Now = Ora
 Add a server = Aggiungi un server
 Up to 8 servers. One always stays on. = Fino a 8 server. Uno resta sempre attivo.
+Your IP = Il tuo IP
+Your IP address on the card (asks Cloudflare) = Il tuo indirizzo IP nella scheda (chiede a Cloudflare)

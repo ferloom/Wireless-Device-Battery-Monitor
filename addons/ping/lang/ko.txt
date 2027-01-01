@@ -21,3 +21,5 @@ Average {level} · highest {max} = 평균 {level} · 최고 {max}
 Now = 지금
 Add a server = 서버 추가
 Up to 8 servers. One always stays on. = 서버는 최대 8개입니다. 하나는 항상 켜져 있습니다.
+Your IP = 내 IP
+Your IP address on the card (asks Cloudflare) = 카드에 내 IP 주소 표시(Cloudflare에 문의)

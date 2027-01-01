@@ -21,3 +21,5 @@ Average {level} · highest {max} = Ortalama {level} · en yüksek {max}
 Now = Şimdi
 Add a server = Sunucu ekle
 Up to 8 servers. One always stays on. = En fazla 8 sunucu. Biri her zaman açık kalır.
+Your IP = IP adresiniz
+Your IP address on the card (asks Cloudflare) = Kartta IP adresiniz (Cloudflare’e sorar)

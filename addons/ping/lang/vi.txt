@@ -21,3 +21,5 @@ Average {level} · highest {max} = Trung bình {level} · cao nhất {max}
 Now = Bây giờ
 Add a server = Thêm máy chủ
 Up to 8 servers. One always stays on. = Tối đa 8 máy chủ. Luôn có một máy chủ được bật.
+Your IP = IP của bạn
+Your IP address on the card (asks Cloudflare) = Địa chỉ IP của bạn trên thẻ (hỏi Cloudflare)

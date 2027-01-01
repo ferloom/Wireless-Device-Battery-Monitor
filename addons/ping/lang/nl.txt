@@ -21,3 +21,5 @@ Average {level} · highest {max} = Gemiddeld {level} · hoogste {max}
 Now = Nu
 Add a server = Server toevoegen
 Up to 8 servers. One always stays on. = Maximaal 8 servers. Eén blijft altijd aan.
+Your IP = Uw IP
+Your IP address on the card (asks Cloudflare) = Uw IP-adres op de kaart (vraagt Cloudflare)
