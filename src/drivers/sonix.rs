@@ -202,7 +202,14 @@ fn read(c: &HidColl) -> Option<(u8, bool)> {
 }
 
 fn name(c: &HidColl) -> String {
-    let n = hid::product_string(c);
+    display_name((c.vid, c.pid), &hid::product_string(c))
+}
+
+fn display_name(id: (u16, u16), n: &str) -> String {
+    // The VK99 also uses a receiver labelled VK99Pro.
+    if id == (0x05AC, 0x024F) && n.trim().eq_ignore_ascii_case("VK99Pro Wireless Receiver") {
+        return "Valkyrie VK99 series".into();
+    }
     let n = n.trim().trim_end_matches(" 2.4G").trim();
     if n.is_empty() || n.eq_ignore_ascii_case("usb dongle") || n.to_ascii_lowercase().ends_with("dongle") { "Wireless keyboard".into() } else { n.to_string() }
 }
@@ -309,6 +316,21 @@ mod tests {
         assert_eq!(parse_info(&r), None);
         assert_eq!(parse_info(&r[..20]), None);
         assert_eq!(parse_info(&first[1..]), None);
+    }
+
+    #[test]
+    fn valkyrie_vk99() {
+        let id = (0x05AC, 0x024F);
+        let receiver = "VK99Pro Wireless Receiver";
+        assert_eq!(display_name(id, receiver), "Valkyrie VK99 series");
+        assert_eq!(display_name(id, "VK 75 Wireless Receiver"), "VK 75 Wireless Receiver");
+        assert_eq!(display_name((0x0C45, 0xFEFE), receiver), receiver);
+
+        // Captured on interface 3 with the leading report ID stripped.
+        let mut reply = [0u8; 32];
+        reply[..4].copy_from_slice(&[0x20, 0x01, 0x00, 0x64]);
+        reply[31] = 0x85;
+        assert_eq!(parse(&reply), Some(100));
     }
 
     #[test]
