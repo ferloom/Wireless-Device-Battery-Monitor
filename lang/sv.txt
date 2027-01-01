@@ -747,6 +747,7 @@ High Speed = Hög hastighet
 Gaming = Spel
 Berserk = Berserk
 Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power. = Normal sparar ström. Hög hastighet balanserar respons och batteritid. Spel prioriterar snabb spårning. Berserk prioriterar låg latens och drar mer ström.
+Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power. = Normal sparar ström. Hög hastighet balanserar respons och batteritid. Spel prioriterar låg latens och drar mer ström.
 Tests = Tester
 Gamepad = Handkontroll
 Mouse input unavailable = Musindata är inte tillgängliga

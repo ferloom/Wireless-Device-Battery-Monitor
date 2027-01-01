@@ -747,6 +747,7 @@ High Speed = Tốc độ cao
 Gaming = Chơi game
 Berserk = Berserk
 Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power. = Bình thường tiết kiệm điện. Tốc độ cao cân bằng phản hồi và thời lượng pin. Chơi game ưu tiên theo dõi nhanh. Berserk ưu tiên độ trễ thấp và tốn điện hơn.
+Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power. = Bình thường tiết kiệm điện. Tốc độ cao cân bằng phản hồi và thời lượng pin. Chơi game ưu tiên độ trễ thấp và tốn điện hơn.
 Tests = Kiểm tra
 Gamepad = Tay cầm
 Mouse input unavailable = Không có tín hiệu chuột

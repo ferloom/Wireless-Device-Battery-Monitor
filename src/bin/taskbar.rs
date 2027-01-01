@@ -109,6 +109,8 @@ const WM_MOUSE_SETTING_DONE: u32 = WM_APP + 36;
 /// A background listener received the first reading or a level/charging change.
 const WM_RAPOO_PUSH: u32 = WM_APP + 35;
 const WM_OPEN_QUEUED_MENU: u32 = WM_APP + 46;
+/// A mouse was changed with its own buttons, fell asleep or woke up (vid and pid in WPARAM): read it now.
+const WM_MOUSE_CHANGED: u32 = WM_APP + 47;
 
 thread_local! {
     /// The dashboard whose action is running: it owns the dialogs that action opens, so they show
@@ -962,6 +964,8 @@ struct App {
     poll_skipped: bool,
     /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
     offline_hw: HashSet<(u16, u16)>,
+    /// Mice that told of a change since their last read.
+    changed_hw: HashSet<(u16, u16)>,
     /// An identified HS5 dongle can be shown before the headset's first battery report.
     offline_hs5: Option<DeviceStatus>,
     /// Light taskbar theme and the optional extra gap (TaskbarOffset), read once and again only
@@ -8997,7 +9001,8 @@ impl App {
         let battery_check = regular && refresh_on_change();
         // MCHOSE mice keep using their receiver on a charging dock. Ask for status here too,
         // instead of waiting for the full battery refresh interval (one minute by default).
-        let ids = if battery_check { self.quick_hardware() } else { HashSet::new() };
+        let mut ids = if battery_check { self.quick_hardware() } else { HashSet::new() };
+        ids.extend(self.changed_hw.drain());
         // AirPods only broadcast their state: listen for a moment so a bud taken out of the case
         // (or put back) shows within seconds.
         let airpods = battery_check && self.devices.keys().any(|k| k.starts_with("airpods:"));
@@ -9174,6 +9179,14 @@ impl App {
         }
     }
 
+    /// During another read or a game it waits for the next quick read.
+    fn on_mouse_changed(&mut self, hw: HardwareId, paused: bool) {
+        self.changed_hw.insert(hw);
+        if !self.game_pause(paused) {
+            self.start_quick();
+        }
+    }
+
     fn on_live_push(&mut self, status: DeviceStatus) {
         let mut fresh = vec![status];
         apply_legacy_receiver_keys(&mut fresh);
@@ -9186,6 +9199,13 @@ impl App {
     /// receiver is remembered for quick checks.
     fn merge(&mut self, mut fresh: Vec<DeviceStatus>) {
         for s in &mut fresh {
+            if s.asleep && s.percent < 0 && s.hw.is_some_and(|(v, p)| batteryhub::drivers::waizowl_ogm::sleeps_without_level(v, p)) {
+                if let Some(prev) = self.devices.get(&s.key).map(|t| &t.status).filter(|prev| prev.percent >= 0) {
+                    (s.percent, s.measured_at) = (prev.percent, prev.measured_at);
+                } else if let Some(pt) = self.history.latest(&s.key) {
+                    (s.percent, s.measured_at) = (i32::from(pt.level), Some(pt.t));
+                }
+            }
             if s.connected && s.percent < 0 && s.hw.is_some_and(|(v, p)| batteryhub::drivers::rapoo::is_live_listener(v, p) || batteryhub::drivers::mchose_x9::shows_saved_level(v, p)) {
                 if let Some(prev) = self.devices.get(&s.key).map(|t| &t.status).filter(|prev| prev.percent >= 0) {
                     s.percent = prev.percent;
@@ -15650,6 +15670,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
+            WM_MOUSE_CHANGED => {
+                with_app(|a| a.on_mouse_changed(((wp.0 >> 16) as u16, wp.0 as u16), paused_for_game()));
+                LRESULT(0)
+            }
             WM_FOREGROUND => {
                 float::front_changed();
                 with_app(|a| {
@@ -16100,6 +16124,10 @@ fn main() {
             let push_hwnd = main.0 as isize;
             batteryhub::drivers::rapoo::on_push(move || {
                 let _ = PostMessageW(Some(HWND(push_hwnd as *mut c_void)), WM_RAPOO_PUSH, WPARAM(0), LPARAM(0));
+            });
+            batteryhub::drivers::waizowl_ogm::on_change(move |(vid, pid)| {
+                let hw = usize::from(vid) << 16 | usize::from(pid);
+                let _ = PostMessageW(Some(HWND(push_hwnd as *mut c_void)), WM_MOUSE_CHANGED, WPARAM(hw), LPARAM(0));
             });
             // BH_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
             // fallback is decided by tick() after FALLBACK_AFTER_TICKS, so a taskbar that is not
@@ -18205,6 +18233,39 @@ mod tests {
         app.merge(vec![initial]);
         let tracked = app.devices.get(key).unwrap();
         assert_eq!((tracked.status.percent, tracked.status.awaiting_report, tracked.status.measured_at), (84, false, Some(120)));
+    }
+
+    #[test]
+    fn a_mouse_changed_with_its_buttons_is_read_after_the_read_under_way() {
+        let hw = (0x1915, 0x0728);
+        let mut app = App { polling: true, ..Default::default() };
+        app.on_mouse_changed(hw, false);
+        app.on_mouse_changed(hw, false);
+        assert_eq!(app.changed_hw.iter().collect::<Vec<_>>(), [&hw]);
+        // Nothing is read during a game.
+        let mut app = App::default();
+        app.on_mouse_changed(hw, true);
+        assert!(!app.polling && app.poll_skipped && app.changed_hw.contains(&hw));
+    }
+
+    #[test]
+    fn a_mouse_that_sleeps_without_a_level_keeps_its_last_one() {
+        let mut app = App { forgot_at: batteryhub::history::now_secs(), ..Default::default() };
+        let key = "waizowl_ogm:1915:0728";
+        app.history.record(key, 100, 90, false, false, 960);
+        let base = DeviceStatus { key: key.into(), kind: DeviceKind::Mouse, hw: Some((0x1915, 0x0728)), grace_sec: 1800, ..Default::default() };
+        let sleeping = DeviceStatus { asleep: true, ..base.clone() };
+        let shown = |app: &App| {
+            let s = &app.devices[key].status;
+            (s.percent, s.asleep, s.awaiting_report, s.measured_at)
+        };
+        // Asleep when the program starts: the level from the history.
+        app.merge(vec![sleeping.clone()]);
+        assert_eq!(shown(&app), (90, true, false, Some(100)));
+        app.merge(vec![DeviceStatus { percent: 89, measured_at: Some(200), ..base }]);
+        assert_eq!(shown(&app), (89, false, false, Some(200)));
+        app.merge(vec![sleeping]);
+        assert_eq!(shown(&app), (89, true, false, Some(200)));
     }
 
     #[test]

@@ -751,6 +751,7 @@ High Speed = Viteză mare
 Gaming = Jocuri
 Berserk = Berserk
 Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power. = Normal economisește energie. Viteză mare echilibrează răspunsul și autonomia. Jocuri favorizează urmărirea rapidă. Berserk acordă prioritate latenței reduse și consumă mai mult.
+Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power. = Normal economisește energie. Viteză mare echilibrează răspunsul și autonomia. Jocuri acordă prioritate latenței reduse și consumă mai mult.
 Tests = Teste
 Gamepad = Gamepad
 Mouse input unavailable = Intrarea mouse-ului nu este disponibilă

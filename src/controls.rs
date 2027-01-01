@@ -255,6 +255,7 @@ fn help_text(id: u32) -> Option<String> {
         ID_HELP_SYNC => tr("Synchronizes sensor readings with reports to the PC. Movement can feel smoother, with a small increase in delay."),
         ID_HELP_RIPPLE => tr("Filters small unwanted movements, especially at high DPI. Very fine movements may also be smoothed out."),
         ID_HELP_MODE => tr("Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power."),
+        ID_HELP_THREE_MODES => tr("Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power."),
         ID_HELP_ANGLE => tr("Straightens nearly horizontal or vertical movements. Useful for drawing lines. Turn it off for precise free movement."),
         _ => return keyboard::help(id),
     })

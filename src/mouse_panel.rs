@@ -335,7 +335,7 @@ impl Dash {
         }
         let heading = self.fonts.get(self.px(19.0), 600, Face::Text);
         let title = tr("DPI stages");
-        let help = if self.s9() { self.px(26.0) } else { 0 };
+        let help = if self.explained() { self.px(26.0) } else { 0 };
         let title_w = (b.measure(&title, heading).cx + 2).min((x - pad - help).max(0));
         if help > 0 { self.help_mark(b, pad + title_w, y, head, ID_HELP_DPI); }
         b.text(&title, heading, t.text, rect(pad, y, title_w, head), DT_LEFT | DT_END_ELLIPSIS | line);
@@ -556,7 +556,7 @@ impl Dash {
         let labels: Vec<String> = options.iter().map(|value| mouse_setting_label(setting, *value)).collect();
         let height = self.px(LINE);
         let name_end = self.setting_name(b, pad, y, height, w - 2 * pad, &sign, &name, state.as_deref());
-        let name_end = if self.s9() && setting == MouseSetting::PollingRate { self.help_mark(b, name_end, y, height, ID_HELP_RATE) } else { name_end };
+        let name_end = if self.explained() && setting == MouseSetting::PollingRate { self.help_mark(b, name_end, y, height, ID_HELP_RATE) } else { name_end };
         let beside = w - pad - name_end - self.px(18.0);
         let bottom = self.segments(b, (pad, w - pad), (y, height), beside, first_id, &labels, chosen, enabled, 0.0);
         self.add_remark(b, pad, bottom, w, remark)
@@ -579,7 +579,7 @@ impl Dash {
             LiftOffMode::Separate => self.setting_state(MouseSetting::LiftOffPair, &self.lift_off_pair),
         };
         let name_end = self.setting_name(b, pad, y, height, w - 2 * pad, &Sign::Outline(&LIFT_ICON), &tr("Lift-off distance"), state.as_deref());
-        let name_end = if self.s9() { self.help_mark(b, name_end, y, height, ID_HELP_LOD) } else { name_end };
+        let name_end = if self.explained() { self.help_mark(b, name_end, y, height, ID_HELP_LOD) } else { name_end };
         let mut beside = w - pad - name_end - self.px(18.0);
         let labels: Vec<String> = profile.lift_off_levels.iter().map(|level| mouse_setting_label(MouseSetting::LiftOff, *level)).collect();
         if single && separate {

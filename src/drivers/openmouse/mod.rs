@@ -37,6 +37,7 @@ pub mod razer_mouse;
 pub mod redragon_gearhub_dareu;
 pub mod steelseries;
 pub mod vaxee;
+pub mod waizowl;
 pub mod wlmouse;
 
 /// Low-level HID operations abstracted for both real Win32 handles and unit tests.
@@ -259,6 +260,7 @@ static FAMILIES: &[&dyn FamilyDriver] = &[
     &steelseries::DRIVER,
     &razer_mouse::DRIVER,
     &bytech::DRIVER,
+    &waizowl::DRIVER,
 ];
 
 /// Returns all registered OpenMouse protocol families in priority order.

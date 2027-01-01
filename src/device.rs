@@ -223,6 +223,8 @@ pub struct DeviceStatus {
     pub dpi: Option<DpiState>,
     /// Mouse settings the driver found on this connection (non-Razer mice).
     pub mouse: Option<MouseCaps>,
+    /// Polling rate (Hz) read together with the status, from a mouse whose own button changes it.
+    pub polling_rate: Option<u16>,
     /// What the noise control of a Sony pair can do, once the pair has told.
     pub noise: Option<crate::drivers::sony_mdr::noise::Caps>,
     /// Recognised Sony audio, even before a successful capabilities query.
@@ -259,6 +261,7 @@ impl Default for DeviceStatus {
             xinput_product: None,
             dpi: None,
             mouse: None,
+            polling_rate: None,
             noise: None,
             sony: false,
         }

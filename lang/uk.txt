@@ -747,6 +747,7 @@ High Speed = Швидкісний
 Gaming = Ігровий
 Berserk = Берсерк
 Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power. = Звичайний режим заощаджує заряд. Швидкісний поєднує швидкий відгук і економію заряду. Ігровий розрахований на швидкі рухи. Берсерк зменшує затримку ціною більшої витрати заряду.
+Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power. = Звичайний режим заощаджує заряд. Швидкісний поєднує швидкий відгук і економію заряду. Ігровий зменшує затримку ціною більшої витрати заряду.
 Tests = Тести
 Gamepad = Геймпад
 Mouse input unavailable = Не вдалося отримати дані миші

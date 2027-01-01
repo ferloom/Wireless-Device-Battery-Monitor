@@ -1,7 +1,10 @@
 //! Extra controls on the selected device. A reply belongs to exactly one open page.
 //! Dropping that page drops its receiver, so stale replies cannot update a new device.
 use super::*;
-use crate::drivers::{aula::g75, openmouse::bytech::advanced as s9};
+use crate::drivers::{
+    aula::g75,
+    openmouse::{bytech::advanced as s9, waizowl},
+};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub(super) const TIMER: usize = 8;
@@ -14,9 +17,42 @@ const THIRD: u32 = 85;
 const RATE: u32 = 86;
 const RETRY: u32 = 89;
 
+/// The mice with these rows. They differ in the work modes and the longest debounce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mouse {
+    S9,
+    /// On its receiver or its cable.
+    Ogm((u16, u16)),
+}
+
+impl Mouse {
+    fn of(s: &DeviceStatus) -> Option<Self> {
+        let family = s.mouse.as_ref()?.family.as_str();
+        match s.hw? {
+            s9::HW if family == "bytech" => Some(Self::S9),
+            hw if family == waizowl::FAMILY => Some(Self::Ogm(hw)),
+            _ => None,
+        }
+    }
+
+    fn modes(self) -> &'static [s9::WorkMode] {
+        match self {
+            Self::S9 => &s9::WorkMode::ALL,
+            Self::Ogm(_) => &waizowl::MODES,
+        }
+    }
+
+    fn debounce_max(self) -> u8 {
+        match self {
+            Self::S9 => 60,
+            Self::Ogm(_) => waizowl::DEBOUNCE_MAX,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
-    Mouse,
+    Mouse(Mouse),
     Keyboard,
 }
 
@@ -27,14 +63,15 @@ enum Snapshot {
 }
 
 enum Request {
-    Mouse(Option<s9::Edit>),
+    Mouse(Mouse, Option<s9::Edit>),
     Keyboard(Option<g75::Edit>),
 }
 
 impl Request {
     fn run(self) -> Option<Snapshot> {
         match self {
-            Self::Mouse(e) => s9::configure(e).map(Snapshot::Mouse),
+            Self::Mouse(Mouse::S9, e) => s9::configure(e).map(Snapshot::Mouse),
+            Self::Mouse(Mouse::Ogm(hw), e) => waizowl::configure(hw, e).map(Snapshot::Mouse),
             Self::Keyboard(e) => g75::configure(e).map(Snapshot::Keyboard),
         }
     }
@@ -50,20 +87,25 @@ pub(super) struct Panel {
 
 fn label(p: Profile, v: u8) -> String {
     match p {
-        Profile::Mouse => format!("{v} {}", tr("ms")),
+        Profile::Mouse(_) => format!("{v} {}", tr("ms")),
         Profile::Keyboard if v == 0 => tr("Never"),
         Profile::Keyboard => auto_sleep_label(u16::from(v) * 30),
     }
 }
 
 impl Dash {
+    /// The settings of these mice have a question mark each.
+    pub(super) fn explained(&self) -> bool {
+        Mouse::of(&self.status).is_some()
+    }
+
     fn tuning_profile(&self) -> Option<Profile> {
         let s = &self.status;
         if !s.has_live_state() {
             return None;
         }
-        if self.mouse_tab_active() && s.kind == DeviceKind::Mouse && s.hw == Some(s9::HW) && s.mouse.as_ref().is_some_and(|c| c.family == "bytech") {
-            Some(Profile::Mouse)
+        if self.mouse_tab_active() && s.kind == DeviceKind::Mouse {
+            Mouse::of(s).map(Profile::Mouse)
         } else if self.keyboard_tab_active() && g75::supported(s) {
             Some(Profile::Keyboard)
         } else {
@@ -88,7 +130,7 @@ impl Dash {
         }
         if (changed || refresh) && self.tuning.pending.is_none() {
             match profile {
-                Some(Profile::Mouse) => self.request_tuning(Request::Mouse(None)),
+                Some(Profile::Mouse(m)) => self.request_tuning(Request::Mouse(m, None)),
                 Some(Profile::Keyboard) => self.request_tuning(Request::Keyboard(None)),
                 None => (),
             }
@@ -130,12 +172,15 @@ impl Dash {
     }
 
     pub(super) fn choose_tuning(&mut self, i: usize) {
-        if self.tuning.failed || self.tuning_profile().is_none() {
+        if self.tuning.failed {
             return;
         }
-        match self.tuning.confirmed {
-            Some(Snapshot::Mouse(s)) if i <= 60 && i != usize::from(s.debounce) => self.request_tuning(Request::Mouse(Some(s9::Edit::Debounce(i as u8)))),
-            Some(Snapshot::Keyboard(s)) if i <= 40 && i != usize::from(s.sleep) => self.request_tuning(Request::Keyboard(Some(g75::Edit::Sleep(i as u8)))),
+        let Some(profile) = self.tuning_profile() else { return };
+        match (profile, self.tuning.confirmed) {
+            (Profile::Mouse(m), Some(Snapshot::Mouse(s))) if i <= usize::from(m.debounce_max()) && i != usize::from(s.debounce) => {
+                self.request_tuning(Request::Mouse(m, Some(s9::Edit::Debounce(i as u8))))
+            }
+            (Profile::Keyboard, Some(Snapshot::Keyboard(s))) if i <= 40 && i != usize::from(s.sleep) => self.request_tuning(Request::Keyboard(Some(g75::Edit::Sleep(i as u8)))),
             _ => (),
         }
     }
@@ -154,18 +199,19 @@ impl Dash {
         }
         let Some(snapshot) = self.tuning.confirmed else { return };
         if id == LIST {
-            let (current, max) = match snapshot {
-                Snapshot::Mouse(s) => (s.debounce, 60),
-                Snapshot::Keyboard(s) => (s.sleep, 40),
+            let (current, max) = match (profile, snapshot) {
+                (Profile::Mouse(m), Snapshot::Mouse(s)) => (s.debounce, m.debounce_max()),
+                (Profile::Keyboard, Snapshot::Keyboard(s)) => (s.sleep, 40),
+                _ => return,
             };
             let items = (0..=max).map(|v| (label(profile, v), None)).collect();
             self.open_choice(choices::Chosen::Tuning, LIST, items, Some(usize::from(current)));
             return;
         }
-        let req = match snapshot {
-            Snapshot::Mouse(s) => Request::Mouse(Some(match id {
+        let req = match (profile, snapshot) {
+            (Profile::Mouse(m), Snapshot::Mouse(s)) => Request::Mouse(m, Some(match id {
                 id if MODES.contains(&id) => {
-                    let mode = s9::WorkMode::ALL[(id - MODES.start()) as usize];
+                    let Some(&mode) = m.modes().get((id - MODES.start()) as usize) else { return };
                     if s.mode == mode {
                         return;
                     }
@@ -176,17 +222,18 @@ impl Dash {
                 THIRD => s9::Edit::Angle(!s.angle),
                 _ => return,
             })),
-            Snapshot::Keyboard(s) => Request::Keyboard(Some(match id {
+            (Profile::Keyboard, Snapshot::Keyboard(s)) => Request::Keyboard(Some(match id {
                 FIRST => g75::Edit::Latency(!s.latency),
                 SECOND if s.win_lock.is_some() => g75::Edit::WinLock(s.win_lock == Some(false)),
                 86..=88 => g75::Edit::Rate((id - RATE + 1) as u8),
                 _ => return,
             })),
+            _ => return,
         };
         self.request_tuning(req);
     }
 
-    fn work_modes(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32, enabled: bool) -> i32 {
+    fn work_modes(&mut self, b: &mut Buffer, (pad, y, w): (i32, i32, i32), mouse: Mouse, enabled: bool) -> i32 {
         let t = self.theme;
         let width = w - 2 * pad;
         let label = self.fonts.get(self.px(13.0), 600, Face::Text);
@@ -197,24 +244,27 @@ impl Dash {
         b.fill(pad, y, width, 1, t.stroke);
         b.text(&title, label, t.text, rect(pad, y, width, heading), DT_LEFT | line);
         let help_x = pad + b.measure(&title, label).cx + self.px(3.0);
-        self.help_mark(b, help_x, y, heading, ID_HELP_MODE);
+        let help = if mouse == Mouse::S9 { ID_HELP_MODE } else { ID_HELP_THREE_MODES };
+        self.help_mark(b, help_x, y, heading, help);
         let selected = match self.tuning.confirmed {
             Some(Snapshot::Mouse(m)) if !self.tuning.failed => Some(m.mode),
             _ => None,
         };
-        let names = [tr("Normal"), tr("High Speed"), tr("Gaming"), tr("Berserk")];
+        let modes = mouse.modes();
+        let names = &[tr("Normal"), tr("High Speed"), tr("Gaming"), tr("Berserk")][..modes.len()];
         let glyphs = ["\u{E962}", "\u{E9D9}", "\u{E7FC}", "\u{E945}"];
         let gap = self.px(8.0);
         let card = self.px(69.0);
         let min = names.iter().map(|name| b.measure(name, label).cx).max().unwrap_or(0) + self.px(24.0);
-        let cols = if width >= 4 * min + 3 * gap { 4 } else { 2 };
+        let count = modes.len() as i32;
+        let cols = if width >= count * min + (count - 1) * gap { count } else { 2 };
         for (i, (name, id)) in names.iter().zip(MODES).enumerate() {
             let at = |n: i32| pad + (width + gap) * n / cols;
             let col = i as i32 % cols;
             let x = at(col);
             let top = y + heading + (i as i32 / cols) * (card + gap);
             let cw = at(col + 1) - x - gap;
-            let on = selected == Some(s9::WorkMode::ALL[i]);
+            let on = selected == Some(modes[i]);
             let live = enabled && selected.is_some();
             let fill = if on {
                 gui::mix(t.card, t.accent, 0.14)
@@ -242,7 +292,7 @@ impl Dash {
                 self.hits.add(rect(x, top, cw, card), id);
             }
         }
-        y + heading + (4 / cols) * (card + gap) + self.px(5.0)
+        y + heading + (count + cols - 1) / cols * (card + gap) + self.px(5.0)
     }
 
     pub(super) fn tuning_rows(&mut self, b: &mut Buffer, pad: i32, mut y: i32, w: i32) -> i32 {
@@ -253,12 +303,13 @@ impl Dash {
         let font = self.fonts.get(self.px(13.0), 600, Face::Text);
         let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
         let enabled = self.tuning.pending.is_none() && !self.tuning.failed;
-        if p == Profile::Mouse {
-            y = self.work_modes(b, pad, y, w, enabled);
+        let is_mouse = matches!(p, Profile::Mouse(_));
+        if let Profile::Mouse(mouse) = p {
+            y = self.work_modes(b, (pad, y, w), mouse, enabled);
         }
         // Keep the four sensor rows in place during the initial read and on failure.
         // Never paint a guessed switch position if the device hasn't answered.
-        if p == Profile::Mouse && (self.tuning.failed || self.tuning.confirmed.is_none()) {
+        if is_mouse && (self.tuning.failed || self.tuning.confirmed.is_none()) {
             for (index, title) in [tr("Click debounce"), tr("Motion Sync"), tr("Smoothing"), tr("Angle snapping")].into_iter().enumerate() {
                 b.fill(pad, y, right - pad, 1, t.stroke);
                 let value = if index == 0 && !self.tuning.failed { tr("Loading...") } else { "—".into() };
@@ -341,7 +392,7 @@ impl Dash {
                 }
             };
             let mut room = left - pad - self.px(10.0);
-            if p == Profile::Mouse {
+            if is_mouse {
                 room = (b.measure(&name, font).cx + 2).min(room - self.px(24.0));
                 self.help_mark(b, pad + room, y, h, ID_HELP_DELAY + index as u32);
             }
@@ -400,6 +451,39 @@ mod tests {
         assert!(d.choice.is_none() && d.tuning.confirmed.is_none());
         assert!(tx.send(Some(data)).is_err());
         assert_eq!(d.tuning_rows(&mut b, 20, 10, 480), 10);
+    }
+
+    #[test]
+    fn the_ogm_has_three_modes_and_its_own_debounce_range() {
+        let ogm = DeviceStatus {
+            key: "waizowl_ogm:1915:0728".into(),
+            hw: Some(waizowl::RECEIVER),
+            mouse: Some(MouseCaps { family: waizowl::FAMILY.into(), ..Default::default() }),
+            ..mouse()
+        };
+        let mut d = Dash::new(HWND::default(), ogm, String::new(), Theme::dark(), 1.0, 3);
+        d.sync_tuning(false);
+        assert!(d.explained());
+        d.tuning.confirmed = Some(Snapshot::Mouse(s9::Settings { mode: s9::WorkMode::HighSpeed, debounce: 0, motion: true, angle: false, smoothing: false }));
+        // Three cards side by side when they fit, else two and one.
+        let mut heights = Vec::new();
+        for width in [900, 260] {
+            let mut b = Buffer::new(width, 700).unwrap();
+            d.hits.clear();
+            heights.push(d.tuning_rows(&mut b, 20, 10, width));
+            let cards: Vec<_> = MODES.map(|id| d.hits.rect_of(id)).collect();
+            assert!(cards[..3].iter().all(Option::is_some) && cards[3].is_none());
+            assert_eq!(cards[2].unwrap().top == cards[0].unwrap().top, width == 900);
+            assert!(d.hits.rect_of(FIRST).unwrap().top >= cards[2].unwrap().bottom);
+        }
+        assert!(heights[1] > heights[0]);
+        assert!(d.hits.rect_of(ID_HELP_THREE_MODES).is_some() && d.hits.rect_of(ID_HELP_MODE).is_none());
+        d.tuning_click(LIST);
+        assert!(d.choice.is_some());
+        // The same receiver with a mouse whose settings are not known.
+        d.status.mouse = None;
+        d.sync_tuning(false);
+        assert!(!d.explained() && d.tuning.confirmed.is_none());
     }
 
     #[test]

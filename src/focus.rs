@@ -26,7 +26,7 @@ pub(super) fn is_button(id: u32) -> bool {
     let only_seen = is_chart(Some(id))
         || (ID_SESSION_ROW..=ID_PREFS_BODY).contains(&id)
         || (motion::KNOB..motion::KNOB + motion::KNOBS).contains(&id)
-        || matches!(id, ID_HELP_CUTOFF..=ID_HELP_MODE | ID_CHOICE_SHIELD | headphones::LEVEL);
+        || matches!(id, ID_HELP_CUTOFF..=ID_HELP_THREE_MODES | ID_CHOICE_SHIELD | headphones::LEVEL);
     !only_seen && !is_slider(id)
 }
 

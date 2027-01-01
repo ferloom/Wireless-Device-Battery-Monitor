@@ -747,6 +747,7 @@ High Speed = Kecepatan tinggi
 Gaming = Bermain game
 Berserk = Berserk
 Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power. = Normal menghemat daya. Kecepatan tinggi menyeimbangkan respons dan daya tahan baterai. Bermain game mengutamakan pelacakan cepat. Berserk mengutamakan latensi rendah dan memakai lebih banyak daya.
+Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power. = Normal menghemat daya. Kecepatan tinggi menyeimbangkan respons dan daya tahan baterai. Bermain game mengutamakan latensi rendah dan memakai lebih banyak daya.
 Tests = Uji
 Gamepad = Gamepad
 Mouse input unavailable = Masukan mouse tidak tersedia

@@ -747,6 +747,7 @@ High Speed = Nagy sebesség
 Gaming = Játék
 Berserk = Berserk
 Normal saves power. High Speed balances response and battery life. Gaming favors fast tracking. Berserk prioritizes low latency and uses more power. = A Normál energiát takarít meg. A Nagy sebesség egyensúlyoz a válaszidő és az üzemidő között. A Játék a gyors követést részesíti előnyben. A Berserk az alacsony késleltetést, és több energiát fogyaszt.
+Normal saves power. High Speed balances response and battery life. Gaming prioritizes low latency and uses more power. = A Normál energiát takarít meg. A Nagy sebesség egyensúlyoz a válaszidő és az üzemidő között. A Játék az alacsony késleltetést részesíti előnyben, és több energiát fogyaszt.
 Tests = Tesztek
 Gamepad = Játékvezérlő
 Mouse input unavailable = Az egér bemenete nem érhető el

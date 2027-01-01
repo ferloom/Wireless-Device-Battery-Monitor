@@ -381,6 +381,7 @@ const ID_HELP_SYNC: u32 = 11_106;
 const ID_HELP_RIPPLE: u32 = 11_107;
 const ID_HELP_ANGLE: u32 = 11_108;
 const ID_HELP_MODE: u32 = 11_109;
+const ID_HELP_THREE_MODES: u32 = 11_110;
 /// An open list: what lies around it, and + row.
 const ID_CHOICE_SHIELD: u32 = 11_900;
 const ID_CHOICE: u32 = 12_000;
@@ -585,6 +586,8 @@ pub fn encode_live_status(s: &DeviceStatus, reported: &str) -> String {
         let _ = write!(line, "{SEP}{}", caps.encode());
     } else if s.sony {
         let _ = write!(line, "{SEP}sony");
+    } else if let Some(hz) = s.polling_rate.filter(|_| s.mouse.is_some()) {
+        let _ = write!(line, "{SEP}{SEP}{hz}"); // no noise control: an empty field before it
     }
     line
 }
@@ -652,6 +655,7 @@ pub fn decode_status(line: &str) -> Option<(DeviceStatus, String)> {
         said_hw: hw.filter(|_| said),
         dpi: f.get(live_start).and_then(|raw| decode_dpi(raw)),
         mouse: f.get(live_start + 1).and_then(|raw| crate::drivers::mouse::decode_caps(raw)),
+        polling_rate: f.get(live_start + 3).and_then(|hz| hz.parse().ok()),
         sony: f.get(live_start + 2).is_some_and(|field| *field == "sony" || field.starts_with("V1,") || field.starts_with("V2,")),
         noise: f.get(live_start + 2).and_then(|raw| crate::drivers::sony_mdr::noise::Caps::decode(raw)),
         ..Default::default()
@@ -1465,6 +1469,16 @@ impl MouseSettingView {
         self.begin(None)
     }
 
+    /// The mouse was changed with its own button. A read or write that is under way tells it anyway.
+    fn follow(&mut self, value: u16) -> bool {
+        let news = self.available && self.pending.is_none() && self.confirmed != Some(value) && self.options.contains(&value);
+        if news {
+            self.confirmed = Some(value);
+            self.failed = false;
+        }
+        news
+    }
+
     fn begin(&mut self, requested: Option<u16>) -> Option<u32> {
         self.begin_request(requested, false)
     }
@@ -1945,6 +1959,7 @@ impl Dash {
                 self.close_dpi_edit();
             }
         }
+        let turned = status.polling_rate.filter(|hz| !changed_connection && self.status.polling_rate != Some(*hz));
         self.known_dpi_connections.extend(dpi_reported_on(&status));
         self.status = status;
         self.reported = reported;
@@ -1953,6 +1968,11 @@ impl Dash {
         }
         self.update_dpi_watch();
         self.sync_device_settings(false);
+        if let Some(hz) = turned
+            && self.polling_rate.follow(hz)
+        {
+            self.sync_tuning(true); // a high rate can change the work mode shown below it
+        }
     }
 
     fn mouse_profile(&self) -> MouseProfile {
@@ -3430,7 +3450,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let cursor = match h {
                         Some(id) if (ID_DPI_VALUE..ID_DPI_REMOVE).contains(&id) => IDC_IBEAM,
                         Some(ID_PREFS_SHIELD | ID_PREFS_BODY | ID_CHOICE_SHIELD) => IDC_ARROW,
-                        Some(ID_HELP_CUTOFF..=ID_HELP_MODE) => IDC_HELP,
+                        Some(ID_HELP_CUTOFF..=ID_HELP_THREE_MODES) => IDC_HELP,
                         Some(id) if !is_chart(Some(id)) && !(ID_SESSION_ROW..ID_PREFS_SHIELD).contains(&id) => IDC_HAND,
                         _ => IDC_ARROW,
                     };
@@ -3620,7 +3640,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         with(|d| d.tour_finish(false));
                     }
                     Some(ID_SLEEP_NEVER) => { with(|d| d.toggle_never()); }
-                    Some(ID_HELP_CUTOFF..=ID_HELP_MODE) => {}
+                    Some(ID_HELP_CUTOFF..=ID_HELP_THREE_MODES) => {}
                     Some(ID_MINIMIZE) => {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
                     }
@@ -4269,6 +4289,10 @@ fn finish_mouse_setting_request(setting: MouseSetting, ticket: u32, reading: Mou
                     d.lift_off.confirmed = None;
                     Some(LiftOffMode::Separate)
                 };
+            }
+            // A high rate can change the work mode shown below it.
+            if is_write && setting == MouseSetting::PollingRate && d.explained() {
+                d.sync_tuning(true);
             }
             d.invalidate();
         }
@@ -5727,6 +5751,41 @@ mod tests {
         let labels: Vec<String> = d.diagnostic_rows(d.mouse_profile()).into_iter().map(|r| r.label).collect();
         assert_eq!(labels, ["Model", "VID/PID", "Connection", "Build version", "DPI", "Polling rate"]);
         assert!(d.diagnostic_summary().contains("800 DPI (800 / 1600)"));
+    }
+
+    #[test]
+    fn the_page_follows_the_buttons_of_the_mouse() {
+        let mut status = logitech_mouse(true, true);
+        let caps = status.mouse.as_mut().unwrap();
+        (caps.dpi_stages_max, caps.polling_rates) = (5, vec![125, 500, 1000]);
+        status.dpi = Some(DpiState { active: 0, stages: vec![(1, 400), (2, 800)] });
+        status.polling_rate = Some(500);
+        let mut d = Dash::new(HWND::default(), status.clone(), String::new(), Theme::dark(), 1.0, MOUSE_TAB as usize);
+        d.sync_device_settings(false);
+        let read = d.polling_rate.pending.unwrap().0;
+        // While the page reads the rate itself, a status does not get in its way.
+        status.polling_rate = Some(1000);
+        d.update_statuses(&encode_live_status(&status, ""));
+        assert_eq!((d.status.polling_rate, d.polling_rate.confirmed), (Some(1000), None));
+        assert!(d.polling_rate.finish(MouseSetting::PollingRate, read, MouseSettingReading::Confirmed(1000)));
+        // Its DPI button, then its rate button.
+        status.dpi.as_mut().unwrap().active = 1;
+        d.update_statuses(&encode_live_status(&status, ""));
+        assert_eq!((d.status.live_mouse_dpi().unwrap().value(), d.polling_rate.confirmed), (Some(800), Some(1000)));
+        status.polling_rate = Some(500);
+        d.update_statuses(&encode_live_status(&status, ""));
+        assert_eq!((d.polling_rate.confirmed, d.polling_rate.pending), (Some(500), None));
+        // Set on the page; a status read before that does not take it back.
+        let write = d.polling_rate.begin(Some(125)).unwrap();
+        assert!(d.polling_rate.finish(MouseSetting::PollingRate, write, MouseSettingReading::Confirmed(125)));
+        d.update_statuses(&encode_live_status(&status, ""));
+        assert_eq!(d.polling_rate.confirmed, Some(125));
+        // A rate the page does not offer, and a sleeping mouse, leave it as it is.
+        for rate in [Some(250), None] {
+            status.polling_rate = rate;
+            d.update_statuses(&encode_live_status(&status, ""));
+            assert_eq!((d.status.polling_rate, d.polling_rate.confirmed), (rate, Some(125)));
+        }
     }
 
     #[test]
