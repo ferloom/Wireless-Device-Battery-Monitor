@@ -723,15 +723,17 @@ fn step_past(me: (i32, i32), n: (i32, i32), step: isize, snap: i32) -> i32 {
 
 /// Where an arrow takes the widget at `me`: past its neighbour, or first to a free end of the
 /// taskbar or a side of the icons when one comes before that. None: it is as far as it goes.
+/// `me` and `others` are (left, width), `icons` (left, right) as `App::icon_spans` has them.
 fn next_place(me: (i32, i32), others: &[(i32, i32)], icons: &[(i32, i32)], end: i32, step: isize, snap: i32, gap: i32) -> Option<i32> {
     let (x, w) = me;
     let ahead = |l: i32| if step < 0 { x - l } else { l - x };
     // The ends of the taskbar keep a small gap: a widget does not touch them.
     let mut stops = vec![gap, end - w - gap];
     for b in icons {
-        stops.extend([b.0 - w, b.0 + b.1]);
+        stops.extend([b.0 - w, b.1]);
     }
-    stops.retain(|&l| l >= gap && l <= end - w - gap && ahead(l) > snap && !others.iter().chain(icons).any(|o| l < o.0 + o.1 && l + w > o.0));
+    let taken = |l: i32| others.iter().map(|o| (o.0, o.0 + o.1)).chain(icons.iter().copied()).any(|(from, to)| l < to && l + w > from);
+    stops.retain(|&l| l >= gap && l <= end - w - gap && ahead(l) > snap && !taken(l));
     let stop = stops.into_iter().min_by_key(|&l| ahead(l));
     let next = others.iter().filter(|o| (o.0 < x) == (step < 0)).min_by_key(|o| (o.0 - x).abs()).map(|&o| step_past(me, o, step, snap));
     match (next, stop) {
@@ -3333,9 +3335,9 @@ mod tests {
     #[test]
     fn an_arrow_takes_a_widget_back_to_the_right() {
         // Moved to the left end, with the icons far on the right: the right arrow goes on.
-        assert_eq!(next_place((0, 100), &[], &[(1000, 200)], 1900, 1, 8, 0), Some(900));
-        assert_eq!(next_place((900, 100), &[], &[(1000, 200)], 1900, 1, 8, 0), Some(1200));
-        assert_eq!(next_place((1200, 100), &[], &[(1000, 200)], 1900, 1, 8, 0), Some(1800));
+        assert_eq!(next_place((0, 100), &[], &[(1000, 1200)], 1900, 1, 8, 0), Some(900));
+        assert_eq!(next_place((900, 100), &[], &[(1000, 1200)], 1900, 1, 8, 0), Some(1200));
+        assert_eq!(next_place((1200, 100), &[], &[(1000, 1200)], 1900, 1, 8, 0), Some(1800));
         // A neighbour on the way is passed.
         assert_eq!(next_place((0, 100), &[(300, 100)], &[], 1900, 1, 8, 0), Some(400));
     }
@@ -3448,7 +3450,7 @@ mod tests {
 
     #[test]
     fn a_lone_widget_goes_to_the_ends_and_beside_the_icons() {
-        let icons = [(800, 300)];
+        let icons = [(800, 1100)];
         let go = |x, step| next_place((x, 100), &[], &icons, 1800, step, 8, 0);
         assert_eq!(go(1700, -1), Some(1100));
         assert_eq!(go(1100, -1), Some(700));
@@ -3458,6 +3460,24 @@ mod tests {
         assert_eq!(go(1100, 1), Some(1700));
         // A free place before the neighbour comes first.
         assert_eq!(next_place((1700, 100), &[(100, 100)], &icons, 1800, -1, 8, 0), Some(1100));
+    }
+
+    /// The taskbar of #1383: 3440 px wide, its icons one by one in the middle.
+    #[test]
+    fn an_arrow_stops_beside_the_icons_and_not_at_the_far_end() {
+        let icons: Vec<(i32, i32)> = (0..15).map(|i| (1390 + 44 * i, 1430 + 44 * i)).collect();
+        let (first, last, end) = (icons[0].0, icons[14].1, 3100);
+        let clock = [(2978, 60), (3038, 60)];
+        let go = |x: i32, others: &[(i32, i32)], step: isize| {
+            let at = next_place((x, 60), others, &icons, end, step, 10, 6)?;
+            Some(arrange(at, 60, &[(x, 60)], others, &with_ends(icons.clone(), end, 6), end, 10, None))
+        };
+        // From the left of the icons to their right, not past the widgets by the clock.
+        assert_eq!(go(first - 60, &clock, 1), Some((last, vec![2978, 3038])));
+        assert_eq!(go(first - 60, &[], 1), Some((last, vec![])));
+        // Back from the clock it stops there too, then on their left.
+        assert_eq!(go(3038, &[], -1), Some((last, vec![])));
+        assert_eq!(go(last, &clock, -1), Some((first - 60, vec![2978, 3038])));
     }
 
     #[test]
