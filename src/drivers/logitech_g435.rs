@@ -578,7 +578,7 @@ impl AcbCache {
 static LAST_ACB: Mutex<Option<AcbCache>> = Mutex::new(None);
 
 pub(crate) fn poll_acb(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID_ACB) || crate::device::is_ignored(VID, PID_ACB) {
+    if ctx.is_claimed(VID, PID_ACB) || crate::device::is_ignored(VID, PID_ACB) || crate::device::is_left_alone((VID, PID_ACB)) {
         return;
     }
     // The lock spans the gate and the session: the dongle must never serve two sessions at once
