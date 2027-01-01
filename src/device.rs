@@ -1184,6 +1184,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::xbox_headset::poll(&mut ctx);
     drivers::xinput::poll(&mut ctx);
     drivers::autodetect::poll(&mut ctx);
+    drivers::openmouse::poll(&mut ctx);
     ctx.out
 }
 
@@ -1297,6 +1298,20 @@ mod missing_tests {
         let ctx = quick_poll_context(&[other], collections, &[], |_| panic!("protected product was not requested"));
         assert_eq!(ctx.colls.len(), 1);
         assert!(ctx.out.is_empty());
+    }
+
+    /// A full read replaces what a quick one found: a driver asked only by the quick read has its
+    /// devices, or the settings it adds to them, come and go (#1391).
+    #[test]
+    fn every_driver_of_the_quick_read_is_in_the_full_one_too() {
+        let source = include_str!("device.rs");
+        let drivers = |start: &str| -> BTreeSet<&str> {
+            let body = source.split_once(start).unwrap().1.split_once("\n}").unwrap().0;
+            body.lines().filter_map(|l| l.trim().strip_prefix("drivers::")?.split_once("::poll").map(|d| d.0)).collect()
+        };
+        let (quick, full) = (drivers("\npub fn poll_hardware("), drivers("\nfn poll_with("));
+        assert!(quick.len() > 100 && full.len() > 100);
+        assert_eq!(quick.difference(&full).collect::<Vec<_>>(), [&""; 0]);
     }
 
     #[test]
