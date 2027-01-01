@@ -28,6 +28,7 @@ Already installed? Use *Check for updates...* in the right-click menu (v1.1 and 
 - Drawn add-on widgets can now opt into the taskbar hover highlight (`"highlight": true`) and a hover card (view 2); Music uses both.
 
 - Fixed **Send feedback** staying disabled when the log ended with a newline ([#1384](../../issues/1384)).
+- Widgets beside the clock keep clear of a music control or another program's widget in the taskbar: the devices' widgets no longer land on it and disappear, and a short change of its width or a short pause no longer moves them ([#1384](../../issues/1384)).
 - Added an experimental battery read for **DAREU A3 MAX** ([#1188](../../issues/1188)), **ROG Delta II KJP** and **Pulsar eS Xlite / eS FS-1** ([#1390](../../pull/1390)). These need testing on hardware.
 - Added a shared taskbar hover delay with per-device overrides ([#1385](../../pull/1385)) and clarified Simplified Chinese labels ([#1386](../../pull/1386)).
 

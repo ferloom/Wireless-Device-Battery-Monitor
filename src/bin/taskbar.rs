@@ -5660,7 +5660,8 @@ impl App {
         let gap = (6.0 * s) as i32;
         // Before the icons needs centred icons: at the left end otherwise.
         let side = if lay.side == SIDE_BEFORE && !taskbar_centred() { SIDE_LEFT } else { lay.side };
-        let exclude = || screen_spans(bar, &foreign_widgets(bar));
+        // Where they are now: task buttons can have taken the room one had a moment ago.
+        let exclude = || screen_spans(bar, &foreign_spans(bar).0);
         use batteryhub::tray_probe as tp;
         Some(match side {
             SIDE_LEFT => to_client(tp::left_content_end(bar, br, self.main, WM_TRAY_PROBED)?) + gap,
@@ -5677,19 +5678,28 @@ impl App {
                 if lay.offset > 0 {
                     left -= (lay.offset as f32 * s) as i32;
                 }
-                // Other programs' widgets in the taskbar, and the taskbar's own items next to the
-                // notification area (the weather button when the icons are on the left): sit left
-                // of them instead of on top, but never over the task buttons.
-                let pad = (4.0 * s) as i32;
-                let mut others = foreign_widgets(bar);
-                let mut floor = 0;
-                if let Some((items, end)) = tp::items_and_buttons_end(bar, br, self.main, WM_TRAY_PROBED, ROOM_AGE, taskbar_centred()) {
-                    others.extend(items.iter().map(|&(a, b)| (to_client(a), to_client(b))));
-                    floor = to_client(end) + pad;
-                }
-                clear_spot(left, w, pad, &others, floor)
+                let (others, floor) = self.clock_walls(bar, br, s);
+                clear_spot(left, w, (4.0 * s) as i32, &others, floor)
             }
         })
+    }
+
+    /// What a widget beside the clock of `bar` keeps off (client x): other programs' widgets, and the
+    /// taskbar's own items next to the notification area (the weather button when the icons are on the
+    /// left). It sits left of them instead of on top, but never over the task buttons: how far left it
+    /// may go comes second.
+    fn clock_walls(&self, bar: HWND, br: RECT, s: f32) -> (Vec<(i32, i32)>, i32) {
+        use batteryhub::tray_probe as tp;
+        let to_client = |x: i32| {
+            let mut p = POINT { x, y: br.top };
+            to_bar(bar, &mut p);
+            p.x
+        };
+        let mut others = foreign_widgets(bar);
+        let Some((items, _)) = tp::items_and_buttons_end(bar, br, self.main, WM_TRAY_PROBED, ROOM_AGE, taskbar_centred()) else { return (others, 0) };
+        let end = tp::task_buttons_end(&without_foreign(&items, &screen_spans(bar, &others)), br.left, br.bottom - br.top, taskbar_centred());
+        others.extend(items.iter().map(|&(a, b)| (to_client(a), to_client(b))));
+        (others, to_client(end) + (4.0 * s) as i32)
     }
 
     /// The notification area's left edge to place every widget of `bar` by. Windows 10's taskbar:
@@ -5959,12 +5969,19 @@ impl App {
         row.sort_by_key(|r| r.0);
         let mut taken: Vec<(i32, i32)> = devices.into_iter().collect();
         taken.extend(hand.iter().filter_map(|&(h, x, w)| x.map(|x| (h, x, w))).filter(|f| self.is_sensor(f.0)).map(|(_, x, w)| (x, x + w)));
+        let walls = row.iter().any(|r| r.3.side == SIDE_RIGHT).then(|| self.clock_walls(bar, br, s));
         for (_, h, w, lay) in row {
             let Some(mut left) = self.widget_left(bar, br, right, w, s, &lay) else { continue };
             if let Some(d) = devices {
                 left = clear_of_devices(left, w, d, gap, &lay, end.x);
             }
-            let spot = free_spot(left, w, &taken, 0, end.x - w, Some(gives_way_leftwards(&lay)));
+            // Making room for those beside it must not put it on another program's widget: it had no room
+            // there and became an icon, with plenty of room further left (#1384).
+            let spot = walls
+                .as_ref()
+                .filter(|_| lay.side == SIDE_RIGHT)
+                .and_then(|(others, floor)| row_spot(left, w, &taken, others, gap, *floor, end.x - w))
+                .or_else(|| free_spot(left, w, &taken, 0, end.x - w, Some(gives_way_leftwards(&lay))));
             if h == strip {
                 // No room left: past the end, where fits_at says so and the widget hides.
                 return Some(spot.unwrap_or(end.x));
@@ -14020,8 +14037,6 @@ fn tray_start(bar: HWND, tray_left: i32) -> i32 {
     tray_left
 }
 
-/// x ranges (client coordinates of `bar`) of other programs' windows embedded in the taskbar,
-/// such as network or CPU meters: direct child windows that are not part of the taskbar.
 /// Spans in `bar`'s client x as screen x.
 fn screen_spans(bar: HWND, spans: &[(i32, i32)]) -> Vec<(i32, i32)> {
     let mut p = POINT::default();
@@ -14029,10 +14044,61 @@ fn screen_spans(bar: HWND, spans: &[(i32, i32)]) -> Vec<(i32, i32)> {
     spans.iter().map(|&(a, b)| (a + p.x, b + p.x)).collect()
 }
 
+/// The taskbar's `items` that are not another program's widget (`foreign`): UI Automation lists those
+/// as well, and with centred icons one left of them was taken for the task buttons.
+fn without_foreign(items: &[(i32, i32)], foreign: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    items.iter().copied().filter(|i| !foreign.iter().any(|f| f.0 <= i.0 && i.1 <= f.1)).collect()
+}
+
+/// How long a widget of another program keeps the room it had after it got narrower or was hidden. The
+/// controls of music players are as wide as the title or the line that is sung, and away while nothing
+/// plays: ours went to and fro with each of them (#1384). Less than NO_ROOM_GRACE: one that shows for a
+/// moment must not hide a widget.
+const FOREIGN_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Where a widget of another program has been, and when it was last seen there.
+struct ForeignSpan {
+    window: isize,
+    span: (i32, i32),
+    at: Instant,
+}
+
+/// The room other programs' widgets take: where those of `found` (window, span) are `now`, and where
+/// each has been within FOREIGN_HOLD (`seen`, updated) unless it went to another place altogether or was
+/// closed (not `there`). Those that touch are one.
+fn hold_foreign(seen: &mut Vec<ForeignSpan>, found: &[(isize, (i32, i32))], now: Instant, there: impl Fn(isize) -> bool) -> Vec<(i32, i32)> {
+    for &(window, span) in found {
+        seen.retain(|s| s.window != window || s.span != span && s.span.0 < span.1 && s.span.1 > span.0);
+        seen.push(ForeignSpan { window, span, at: now });
+    }
+    seen.retain(|s| now.duration_since(s.at) < FOREIGN_HOLD && there(s.window));
+    let mut spans: Vec<(i32, i32)> = seen.iter().map(|s| s.span).collect();
+    spans.sort_unstable();
+    spans.dedup_by(|b, a| {
+        let one = b.0 <= a.1;
+        if one {
+            a.1 = a.1.max(b.1);
+        }
+        one
+    });
+    spans
+}
+
+/// x ranges (client coordinates of `bar`) of other programs' windows embedded in the taskbar,
+/// such as network or CPU meters and music controls, as wide as they have been lately (`hold_foreign`).
 fn foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
+    foreign_spans(bar).1
+}
+
+type Spans = Vec<(i32, i32)>;
+
+/// Where other programs' widgets in `bar` are now, and the room they have (`foreign_widgets`).
+fn foreign_spans(bar: HWND) -> (Spans, Spans) {
+    /// When a taskbar was looked at, the answer, and where the widgets have been.
+    type Known = (Instant, (Spans, Spans), Vec<ForeignSpan>);
     thread_local! {
         /// Every widget that is placed asks, many in the same moment: a tenth of a second old is new.
-        static SEEN: std::cell::RefCell<HashMap<isize, (Instant, Vec<(i32, i32)>)>> = Default::default();
+        static SEEN: std::cell::RefCell<HashMap<isize, Known>> = Default::default();
     }
     let id = bar.0 as isize;
     if let Some(known) = SEEN.with_borrow(|s| s.get(&id).filter(|k| k.0.elapsed().as_millis() < 100).map(|k| k.1.clone())) {
@@ -14041,12 +14107,17 @@ fn foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
     let found = look_for_foreign_widgets(bar);
     SEEN.with_borrow_mut(|s| {
         s.retain(|_, k| k.0.elapsed().as_secs() < 60);
-        s.insert(id, (Instant::now(), found.clone()));
-    });
-    found
+        let mut seen = s.remove(&id).map(|k| k.2).unwrap_or_default();
+        let now = Instant::now();
+        let held = hold_foreign(&mut seen, &found, now, |h| unsafe { IsWindow(Some(HWND(h as *mut c_void))).as_bool() });
+        let spans = (found.iter().map(|f| f.1).collect::<Spans>(), held);
+        s.insert(id, (now, spans.clone(), seen));
+        spans
+    })
 }
 
-fn look_for_foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
+/// Direct child windows of `bar` that are not part of the taskbar, with their x ranges.
+fn look_for_foreign_widgets(bar: HWND) -> Vec<(isize, (i32, i32))> {
     let mut out = Vec::new();
     unsafe {
         let mut br = RECT::default();
@@ -14066,7 +14137,7 @@ fn look_for_foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
             if TASKBAR_PARTS.contains(&name.as_str()) {
                 continue;
             }
-            let r = rect_on(bar, h);
+            let r = flipped(bar, seen_rect(h));
             let mut tl = POINT { x: r.left, y: r.top };
             to_bar(bar, &mut tl);
             let w = r.right - r.left;
@@ -14074,10 +14145,78 @@ fn look_for_foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
             if w <= 0 || r.bottom <= r.top || w * 2 > br.right - br.left {
                 continue;
             }
-            out.push((tl.x, tl.x + w));
+            out.push((h.0 as isize, (tl.x, tl.x + w)));
         }
     }
     out
+}
+
+/// The part of the window `h` that is seen (screen): some widgets are a window over the whole taskbar
+/// with a region around what they draw.
+fn seen_rect(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+        let mut part = RECT::default();
+        if GetWindowRgnBox(h, &mut part) == RGN_ERROR {
+            return r;
+        }
+        // A mirrored window counts x from its right edge.
+        let (a, b) = if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL.0 != 0 { (r.right - part.right, r.right - part.left) } else { (r.left + part.left, r.left + part.right) };
+        RECT { left: r.left.max(a), top: r.top.max(r.top + part.top), right: r.right.min(b), bottom: r.bottom.min(r.top + part.bottom) }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_music_control_keeps_the_widest_room_it_had_lately() {
+    let start = Instant::now();
+    let at = |s: u64| start + std::time::Duration::from_secs(s);
+    let mut seen = Vec::new();
+    let mut look = |s: u64, found: &[(isize, (i32, i32))]| hold_foreign(&mut seen, found, at(s), |h| h != 9);
+    // Beside the clock, as wide as the line that is sung: wider counts at once, narrower not.
+    assert_eq!(look(0, &[(1, (1300, 1600))]), [(1300, 1600)]);
+    assert_eq!(look(4, &[(1, (1450, 1600))]), [(1300, 1600)]);
+    assert_eq!(look(8, &[(1, (1250, 1600))]), [(1250, 1600)]);
+    // A song that stays narrower: only what it was within the hold.
+    assert_eq!(look(12, &[(1, (1400, 1600))]), [(1250, 1600)]);
+    assert_eq!(look(16, &[(1, (1400, 1600))]), [(1400, 1600)]);
+    // Paused, it is hidden: its room is kept for a while, then free.
+    assert_eq!(look(20, &[]), [(1400, 1600)]);
+    assert_eq!(look(24, &[]), []);
+    // Moved to another place: the old one is free at once.
+    assert_eq!(look(50, &[(1, (1300, 1600)), (2, (100, 200))]), [(100, 200), (1300, 1600)]);
+    assert_eq!(look(51, &[(1, (700, 1000)), (2, (150, 250))]), [(100, 250), (700, 1000)]);
+    // Closed: nothing is held.
+    assert_eq!(look(52, &[(9, (1200, 1300))]), [(100, 250), (700, 1000)]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_music_control_left_of_centred_icons_is_not_the_task_buttons() {
+    use batteryhub::tray_probe::task_buttons_end;
+    // The weather button, the music control, the task buttons from 700 to 1448.
+    let mut items = vec![(12, 160), (200, 500)];
+    items.extend((0..17).map(|i| (700 + i * 44, 744 + i * 44)));
+    let end = |foreign: &[(i32, i32)]| task_buttons_end(&without_foreign(&items, foreign), 0, 48, true);
+    assert_eq!(end(&[(200, 500)]), 1448);
+    // What it holds is not either, nor when it was wider a moment ago.
+    items.push((210, 240));
+    let end = |foreign: &[(i32, i32)]| task_buttons_end(&without_foreign(&items, foreign), 0, 48, true);
+    assert_eq!(end(&[(200, 530)]), 1448);
+}
+
+#[cfg(test)]
+#[test]
+fn a_row_beside_the_clock_goes_round_another_programs_widget() {
+    let music = [(500, 740)];
+    // Beside the first one (788) it would stand on the music: on its left, and so the next ones.
+    assert_eq!(row_spot(724, 60, &[(788, 848)], &music, 4, 104, 790), Some(436));
+    assert_eq!(row_spot(724, 60, &[(788, 848), (436, 496)], &music, 4, 104, 790), Some(376));
+    // Not over the task buttons.
+    assert_eq!(row_spot(724, 60, &[(788, 848)], &music, 4, 440, 790), None);
+    // Nothing in the way: where it wants to be.
+    assert_eq!(row_spot(724, 60, &[(788, 848)], &[], 4, 104, 790), Some(724));
 }
 
 /// Compact widget, from the pieces (device, height): the tallest icon (a device's first piece)
@@ -14294,6 +14433,21 @@ fn free_spot(want: i32, w: i32, taken: &[(i32, i32)], gap: i32, max: i32, leftwa
         .chain(taken.iter().flat_map(|&(a, b)| [a - gap - w, b + gap]))
         .filter(|&x| x >= 0 && x <= max && clear(x) && leftwards.is_none_or(|l| if l { x <= want } else { x >= want }))
         .min_by_key(|x| (x - want).abs())
+}
+
+/// `free_spot` to the left of `want` for a widget in the row beside the clock, which keeps clear of
+/// `others` too (`gap` from them, see `shift_left_of`) and is never left of `floor`.
+fn row_spot(want: i32, w: i32, taken: &[(i32, i32)], others: &[(i32, i32)], gap: i32, floor: i32, max: i32) -> Option<i32> {
+    let mut x = want;
+    // Each step passes one of them at least.
+    for _ in 0..=taken.len() + others.len() {
+        let next = free_spot(shift_left_of(x, w, gap, others), w, taken, 0, max, Some(true)).filter(|&x| x >= floor)?;
+        if next == x {
+            return Some(x);
+        }
+        x = next;
+    }
+    None
 }
 
 /// A widget of the taskbar on its way to `to` (client coordinates of the taskbar for a child

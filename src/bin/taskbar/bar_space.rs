@@ -228,6 +228,58 @@ mod tests {
         }
     }
 
+    /// The devices' widgets, one each, by the clock of a taskbar that also holds another program's
+    /// window (a music control) with room for only the first of them on its right (#1384).
+    #[test]
+    fn no_device_stands_on_another_programs_widget() {
+        let (bar, _) = bar(WINDOW_EX_STYLE(0), false);
+        let music = (500, 740);
+        unsafe {
+            let _ = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD | WS_VISIBLE, music.0, 4, music.1 - music.0, 40, Some(bar), None, None, None).unwrap();
+            let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+        }
+        let view = || View { px: vec![0xFFFF_FFFF; 60 * 40], size: SIZE { cx: 60, cy: 40 }, scale: 1.0, ..View::default() };
+        let mut a = App { taskbar: bar, split_devices: true, split_home: Some("t1384:0".into()), ..Default::default() };
+        a.order = (0..4).map(|i| format!("t1384:{i}")).collect();
+        a.strip = create_strip(bar).unwrap();
+        a.mv = view();
+        for key in a.order.clone().into_iter().skip(1) {
+            let strip = create_strip(bar).unwrap();
+            a.sensor_strips.push((bar, strip));
+            a.device_strips.insert(strip.0 as isize, key);
+            a.views.insert(strip.0 as isize, view());
+        }
+        let (br, right) = a.bar_span(bar);
+        let left = |a: &App, h: HWND| a.spot_left(h, bar, br, right, 60, 1.0, &a.layout_of(h)).unwrap();
+        let home = left(&a, a.strip);
+        assert_eq!(home, 788);
+        a.place_strip_at(home, 4, (RECT::default(), RECT::default(), home));
+        let spots: Vec<i32> = a.sensor_strips.clone().into_iter().map(|m| left(&a, m.1)).collect();
+        let clear = |x: &i32| x + 60 <= music.0 || *x >= music.1;
+        assert!(spots.iter().all(clear), "on the music control: {spots:?}");
+        // Side by side on its left, the last one nearest to it.
+        assert_eq!(spots, [316, 376, 436]);
+        let _ = unsafe { DestroyWindow(bar) };
+    }
+
+    /// Some music controls are a window over the whole taskbar with a region around what they draw.
+    #[test]
+    fn a_window_over_the_whole_taskbar_counts_where_it_is_seen() {
+        for (layout, clock_left) in [(WINDOW_EX_STYLE(0), false), (WINDOW_EX_STYLE(0), true), (WS_EX_LAYOUTRTL, true)] {
+            let (bar, _) = bar(layout, clock_left);
+            unsafe {
+                let whole = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_CHILD | WS_VISIBLE, 0, 0, 1000, 48, Some(bar), None, None, None).unwrap();
+                let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+                assert!(look_for_foreign_widgets(bar).is_empty(), "only holds others");
+                SetWindowRgn(whole, Some(CreateRectRgn(600, 4, 840, 44)), false);
+                // A mirrored window counts its region from its right edge.
+                let seen = if clock_left && layout != WS_EX_LAYOUTRTL { (160, 400) } else { (600, 840) };
+                assert_eq!(look_for_foreign_widgets(bar), [(whole.0 as isize, seen)]);
+                let _ = DestroyWindow(bar);
+            }
+        }
+    }
+
     #[test]
     fn our_windows_on_a_mirrored_taskbar_are_not_mirrored() {
         let (bar, _) = bar(WS_EX_LAYOUTRTL, true);
