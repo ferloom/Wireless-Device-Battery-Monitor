@@ -831,6 +831,8 @@ struct App {
     show_bar: bool,
     /// "Captions for devices of the same kind" turned off.
     captions_off: bool,
+    /// The caption of every device whose kind another shown one shares (see `device_captions`).
+    captions: HashMap<String, String>,
     /// Strip percentage text size in logical pixels; 0 = `TEXT_SIZE_DEFAULT`.
     text_size: u32,
     /// Bold strip percentage text.
@@ -2479,21 +2481,22 @@ fn half_mask(m: &Mask, right: bool) -> Mask {
     Mask { w, h: m.h, a }
 }
 
-/// The caption of every item whose kind another item shares (the add-ons' readings have none).
-fn item_captions(items: &[Item]) -> HashMap<usize, String> {
-    let mut kinds: Vec<(DeviceKind, Vec<(usize, &str)>)> = Vec::new();
-    for (i, d) in items.iter().enumerate().filter_map(|(i, it)| it.dev.as_ref().map(|d| (i, d))).filter(|(_, d)| !d.is_system()) {
+/// The caption of every device whose kind another one shares, by its key. `devices` are those of all
+/// widgets: each may have one of its own (#1405). What the add-ons show has none (see `alike`).
+fn device_captions<'a>(devices: impl Iterator<Item = &'a DeviceStatus>) -> HashMap<String, String> {
+    let mut kinds: Vec<(DeviceKind, Vec<&DeviceStatus>)> = Vec::new();
+    for d in devices.filter(|d| !d.is_system() && !addon_host::is_device_key(&d.key)) {
         match kinds.iter_mut().find(|k| k.0 == d.kind) {
-            Some(k) => k.1.push((i, &d.name)),
-            None => kinds.push((d.kind, vec![(i, &d.name)])),
+            Some(k) => k.1.push(d),
+            None => kinds.push((d.kind, vec![d])),
         }
     }
     kinds
         .iter()
         .filter(|k| k.1.len() > 1)
         .flat_map(|k| {
-            let names: Vec<&str> = k.1.iter().map(|n| n.1).collect();
-            k.1.iter().map(|n| n.0).zip(settings::captions(&names)).collect::<Vec<_>>()
+            let names: Vec<&str> = k.1.iter().map(|d| d.name.as_str()).collect();
+            k.1.iter().map(|d| d.key.clone()).zip(settings::captions(&names)).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -3132,6 +3135,10 @@ impl App {
         if self.crowded && !self.fallback {
             self.sync_tray();
         }
+        if self.fallback || self.strip.0.is_null() {
+            // Widgets off the taskbar are still drawn.
+            self.captions = device_captions(self.visible().iter());
+        }
         if self.fallback {
             self.sync_tray();
             // Nothing is drawn: the animation frames stop once their time is up.
@@ -3155,6 +3162,7 @@ impl App {
         self.pool_hidden = hidden.unwrap_or_else(|| self.hidden.clone());
         let devices: Vec<DeviceStatus> = self.connected().into_iter().filter(|s| !self.pool_hidden.contains(&s.key)).collect();
         let items = self.strip_items(&devices);
+        self.captions = device_captions(items.iter().filter_map(|it| it.dev.as_ref()));
         if std::mem::take(&mut self.reordered) {
             self.mv.reordered = true;
             for v in self.views.values_mut() {
@@ -4054,7 +4062,7 @@ impl App {
         let (icons, bolt, text, badge_icon_font, caption_font, speed_font) = self.strip_fonts(s);
         // Two devices of one kind look alike: each gets a few letters of its name (#1026). Not in the
         // ring style, where there is no room inside the ring, nor on a vertical taskbar.
-        let captions = if self.captions_off || self.ring || vertical { HashMap::new() } else { item_captions(items) };
+        let captioning = !(self.captions_off || self.ring || vertical);
         // The drops are drawn for a short while after the menu toggle even when they are being
         // turned off, so they fade out instead of vanishing in one frame. A fade never scales or
         // blurs the tiny mark (which made it disappear in earlier builds).
@@ -4320,7 +4328,7 @@ impl App {
                     Some(p) => p,
                     None => {
                         let mut icon = self.icon_of(d, icons, caption_font, light);
-                        if let Some(c) = captions.get(&i) {
+                        if let Some(c) = self.captions.get(&d.key).filter(|_| captioning) {
                             icon = captioned(&icon, &mask(c, caption_font, light));
                         }
                         match buds_low {
@@ -17991,11 +17999,11 @@ mod tests {
 
     #[test]
     fn only_devices_sharing_a_kind_get_a_caption() {
-        let item = |d: DeviceStatus| Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
-        let named = |name: &str, kind| DeviceStatus { name: name.into(), kind, ..speaker(50) };
-        let items = [item(named("Viper V2", DeviceKind::Mouse)), item(named("Speaker", DeviceKind::Speaker)), item(named("Viper V3", DeviceKind::Mouse))];
-        let c = item_captions(&items);
-        assert_eq!((c.len(), c[&0].as_str(), c[&2].as_str()), (2, "V2", "V3"));
+        let named = |name: &str, kind| DeviceStatus { key: name.into(), name: name.into(), kind, ..speaker(50) };
+        // An add-on's device is numbered, not captioned: the speaker stays alone of its kind.
+        let devices = [named("Viper V2", DeviceKind::Mouse), named("Speaker", DeviceKind::Speaker), named("Viper V3", DeviceKind::Mouse), named("addon:timer", DeviceKind::Speaker)];
+        let c = device_captions(devices.iter());
+        assert_eq!((c.len(), c["Viper V2"].as_str(), c["Viper V3"].as_str()), (2, "V2", "V3"));
         let icon = Mask { w: 4, h: 4, a: vec![255; 16] };
         let m = captioned(&icon, &Mask { w: 2, h: 2, a: vec![9; 4] });
         assert_eq!((m.w, m.h, m.a[0], m.a[15], m.a[5]), (4, 4, 255, 9, 0));
