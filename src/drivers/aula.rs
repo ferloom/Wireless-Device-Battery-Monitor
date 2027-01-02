@@ -318,9 +318,16 @@ fn name(product: &str, id: (u16, u16), model: Option<[u8; 6]>) -> String {
 
 /// With the cable in, the level stays where it was when charging began (an F84 read 17 % for as long
 /// as it was wired: the original C++ BatteryHub 1.1.3), so the one from before is shown next to the
-/// bolt, and the reading again once it says full. (level, when it was read; -1 when none is known).
-fn shown_level(level: i32, charging: bool, before: Option<(i32, u64)>) -> (i32, Option<u64>) {
-    if !charging || level == 100 {
+/// bolt, and the reading again once it says full. The MCHOSE K99 keeps reporting its level while
+/// charging, so its own reading is shown there instead. (level, when it was read; -1 when none is
+/// known).
+fn shown_level(
+    id: (u16, u16),
+    level: i32,
+    charging: bool,
+    before: Option<(i32, u64)>,
+) -> (i32, Option<u64>) {
+    if id == (0x05AC, 0x024F) || !charging || level == 100 {
         return (level, None);
     }
     before.map_or((-1, None), |(level, at)| (level, Some(at)))
@@ -407,7 +414,7 @@ pub fn poll(ctx: &mut PollContext) {
             *s = State { answered: true, identity: s.identity.take(), before: s.before, ..Default::default() };
         });
         let (percent, measured_at) = with((vid, pid), |s| {
-            let shown = shown_level(level, charging, s.before);
+            let shown = shown_level((vid, pid), level, charging, s.before);
             if !charging || level == 100 {
                 s.before = Some((level, crate::history::now_secs()));
             }
@@ -450,10 +457,16 @@ mod tests {
 
     #[test]
     fn level_while_charging() {
-        assert_eq!(shown_level(60, false, None), (60, None));
-        assert_eq!(shown_level(17, true, Some((55, 9))), (55, Some(9)));
-        assert_eq!(shown_level(17, true, None), (-1, None));
-        assert_eq!(shown_level(100, true, Some((55, 9))), (100, None));
+        let id = (0x3554, 0xFA09);
+        assert_eq!(shown_level(id, 60, false, None), (60, None));
+        assert_eq!(shown_level(id, 17, true, Some((55, 9))), (55, Some(9)));
+        assert_eq!(shown_level(id, 17, true, None), (-1, None));
+        assert_eq!(shown_level(id, 100, true, Some((55, 9))), (100, None));
+        // The MCHOSE K99 reports its level while charging: show it next to the bolt.
+        let k99 = (0x05AC, 0x024F);
+        assert_eq!(shown_level(k99, 69, true, None), (69, None));
+        assert_eq!(shown_level(k99, 69, true, Some((76, 9))), (69, None));
+        assert_eq!(shown_level(k99, 69, false, None), (69, None));
     }
 
     #[test]
