@@ -44,6 +44,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("it", include_str!("../lang/it.txt")),
     ("ja", include_str!("../lang/ja.txt")),
     ("ko", include_str!("../lang/ko.txt")),
+	("lt", include_str!("../lang/lt.txt")),
     ("nl", include_str!("../lang/nl.txt")),
     ("pl", include_str!("../lang/pl.txt")),
     ("pt-BR", include_str!("../lang/pt-BR.txt")),
@@ -60,9 +61,9 @@ pub const BUILT_IN: &[(&str, &str)] = &[
 
 /// (language file code, country) for the flag shown in front of a built-in language. A user's own
 /// language is not listed and shows none.
-pub const FLAGS: [(&str, &str); 23] = [
+pub const FLAGS: [(&str, &str); 24] = [
     ("bn", "BD"), ("cs", "CZ"), ("de", "DE"), ("en", "GB"), ("es", "ES"), ("fr", "FR"), ("hu", "HU"), ("id", "ID"),
-    ("it", "IT"), ("ja", "JP"), ("ko", "KR"), ("nl", "NL"), ("pl", "PL"), ("pt-br", "BR"), ("ro", "RO"), ("ru", "RU"),
+    ("it", "IT"), ("ja", "JP"), ("ko", "KR"), ("lt", "LT"), ("nl", "NL"), ("pl", "PL"), ("pt-br", "BR"), ("ro", "RO"), ("ru", "RU"),
     ("sv", "SE"), ("th", "TH"), ("tr", "TR"), ("uk", "UA"), ("vi", "VN"), ("zh-cn", "CN"), ("zh-tw", "TW"),
 ];
 
@@ -545,7 +546,7 @@ mod tests {
         assert_eq!(with_separator("12", ','), "12");
         assert_eq!(with_separator("3.9", '.'), "3.9");
         // Comma where it is the norm, the default dot elsewhere; every file says which.
-        const COMMA: [&str; 16] = ["cs", "de", "es", "fr", "hu", "id", "it", "nl", "pl", "pt-BR", "ro", "ru", "sv", "tr", "uk", "vi"];
+        const COMMA: [&str; 17] = ["cs", "de", "es", "fr", "hu", "id", "it", "lt", "nl", "pl", "pt-BR", "ro", "ru", "sv", "tr", "uk", "vi"];
         for (code, src) in BUILT_IN {
             let want = if COMMA.contains(code) { "," } else { "." };
             assert_eq!(parse(src).decimal, want, "@decimal of lang/{code}.txt");
