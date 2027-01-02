@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: menunggu sinkronisasi
 Phone Link: reading from {minutes} min ago = Phone Link: pembacaan {minutes} menit lalu
 Grey hover card (instead of the taskbar's colour) = Kartu arahkan berwarna abu-abu (bukan warna bilah tugas)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Baterai PlayStation lewat Bluetooth (sebagian game lalu mengabaikan kontroler)
+EcoFlow power stations over Bluetooth (shows all in range) = Power station EcoFlow lewat Bluetooth (menampilkan semua yang terjangkau)
 All devices BatteryHub sees: = Semua perangkat yang terlihat oleh BatteryHub:
 All done = Selesai
 Also remove my settings and battery history = Hapus juga pengaturan dan riwayat baterai saya

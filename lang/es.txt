@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: esperando sincronización
 Phone Link: reading from {minutes} min ago = Phone Link: lectura de hace {minutes} min
 Grey hover card (instead of the taskbar's colour) = Tarjeta emergente gris (en vez del color de la barra de tareas)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Batería de PlayStation por Bluetooth (algunos juegos dejan de ver el mando)
+EcoFlow power stations over Bluetooth (shows all in range) = Estaciones de energía EcoFlow por Bluetooth (muestra todas las que estén al alcance)
 All devices BatteryHub sees: = Todos los dispositivos que ve BatteryHub:
 All done = Todo listo
 Also remove my settings and battery history = Eliminar también mi configuración y el historial de batería

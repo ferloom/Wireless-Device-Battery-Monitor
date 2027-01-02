@@ -354,6 +354,7 @@ Phone Link: waiting for sync = Phone Link: সিঙ্কের অপেক্
 Phone Link: reading from {minutes} min ago = Phone Link: {minutes} মিনিট আগের রিডিং
 Grey hover card (instead of the taskbar's colour) = ধূসর হোভার কার্ড (টাস্কবারের রঙের বদলে)
 PlayStation battery over Bluetooth (some games then ignore the controller) = ব্লুটুথে PlayStation ব্যাটারি (তখন কিছু গেম কন্ট্রোলার উপেক্ষা করে)
+EcoFlow power stations over Bluetooth (shows all in range) = ব্লুটুথে EcoFlow পাওয়ার স্টেশন (সীমার মধ্যে থাকা সবগুলো দেখায়)
 All devices BatteryHub sees: = BatteryHub যে সব ডিভাইস দেখে:
 All done = সব শেষ
 Also remove my settings and battery history = আমার সেটিংস ও ব্যাটারি ইতিহাসও সরান

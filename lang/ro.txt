@@ -359,6 +359,7 @@ Phone Link: waiting for sync = Phone Link: se așteaptă sincronizarea
 Phone Link: reading from {minutes} min ago = Phone Link: citire de acum {minutes} min
 Grey hover card (instead of the taskbar's colour) = Card gri la trecerea cu mouse-ul (în loc de culoarea barei de activități)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Bateria PlayStation prin Bluetooth (unele jocuri ignoră apoi controlerul)
+EcoFlow power stations over Bluetooth (shows all in range) = Stații de alimentare EcoFlow prin Bluetooth (le arată pe toate din raza de acțiune)
 All devices BatteryHub sees: = Toate dispozitivele pe care le vede BatteryHub:
 All done = Gata
 Also remove my settings and battery history = Elimină și setările mele și istoricul bateriei

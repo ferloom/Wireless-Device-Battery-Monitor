@@ -355,6 +355,7 @@ Phone Link: waiting for sync = 手機連結：等待同步
 Phone Link: reading from {minutes} min ago = 手機連結：{minutes} 分鐘前的讀數
 Grey hover card (instead of the taskbar's colour) = 暫留卡片使用灰色（而非工作列色彩）
 PlayStation battery over Bluetooth (some games then ignore the controller) = 透過藍牙讀取 PlayStation 電量（部分遊戲會因此無法辨識控制器）
+EcoFlow power stations over Bluetooth (shows all in range) = 透過藍牙讀取 EcoFlow 行動電源站（顯示範圍內的所有裝置）
 All devices BatteryHub sees: = BatteryHub 看到的所有裝置：
 All done = 全部完成
 Also remove my settings and battery history = 一併刪除我的設定和電量記錄

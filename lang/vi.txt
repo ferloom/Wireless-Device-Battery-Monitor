@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: đang chờ đồng bộ
 Phone Link: reading from {minutes} min ago = Phone Link: số đo từ {minutes} phút trước
 Grey hover card (instead of the taskbar's colour) = Thẻ di chuột màu xám (thay cho màu thanh tác vụ)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Đọc pin PlayStation qua Bluetooth (một số trò chơi sẽ không nhận tay cầm)
+EcoFlow power stations over Bluetooth (shows all in range) = Trạm điện EcoFlow qua Bluetooth (hiện mọi trạm trong phạm vi)
 All devices BatteryHub sees: = Tất cả thiết bị mà BatteryHub thấy:
 All done = Hoàn tất
 Also remove my settings and battery history = Xóa cả cài đặt và lịch sử pin của tôi

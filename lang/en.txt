@@ -356,6 +356,7 @@ Phone Link: waiting for sync = Phone Link: waiting for sync
 Phone Link: reading from {minutes} min ago = Phone Link: reading from {minutes} min ago
 Grey hover card (instead of the taskbar's colour) = Grey hover card (instead of the taskbar's colour)
 PlayStation battery over Bluetooth (some games then ignore the controller) = PlayStation battery over Bluetooth (some games then ignore the controller)
+EcoFlow power stations over Bluetooth (shows all in range) = EcoFlow power stations over Bluetooth (shows all in range)
 All devices BatteryHub sees: = All devices BatteryHub sees:
 All done = All done
 Also remove my settings and battery history = Also remove my settings and battery history

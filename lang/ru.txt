@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: ожидание синхрониза
 Phone Link: reading from {minutes} min ago = Phone Link: показания {minutes} мин назад
 Grey hover card (instead of the taskbar's colour) = Серая всплывающая карточка (вместо цвета панели задач)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Заряд PlayStation по Bluetooth (некоторые игры перестают видеть геймпад)
+EcoFlow power stations over Bluetooth (shows all in range) = Зарядные станции EcoFlow по Bluetooth (показывает все в радиусе действия)
 All devices BatteryHub sees: = Все устройства, которые видит BatteryHub:
 All done = Готово
 Also remove my settings and battery history = Удалить также настройки и историю заряда

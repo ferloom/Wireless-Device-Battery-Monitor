@@ -63,6 +63,7 @@ pub mod dareu_em901x;
 pub mod darmoshark;
 pub mod darmoshark_m3pro;
 pub mod drivercore;
+pub mod ecoflow;
 pub mod eightbitdo;
 pub mod endorfy;
 pub mod endgame_4k;

@@ -1,5 +1,5 @@
 //! One passive BLE advertisement watcher shared by the drivers that read battery levels from
-//! broadcasts (AirPods proximity messages and Google Fast Pair). It only listens; nothing is sent.
+//! broadcasts (AirPods proximity messages, Google Fast Pair and EcoFlow power stations). It only listens; nothing is sent.
 //! Port of ble_adverts.cpp / fastpair.cpp, using the `windows` crate's WinRT projection instead of
 //! hand-written ABI declarations.
 use std::collections::{BTreeSet, HashMap};
@@ -13,7 +13,7 @@ use windows::Devices::Bluetooth::Advertisement::{
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::{DataReader, IBuffer};
 
-use crate::drivers::airpods;
+use crate::drivers::{airpods, ecoflow};
 
 // ---- Fast Pair ---------------------------------------------------------------------------------
 
@@ -114,6 +114,12 @@ fn on_received(args: &BluetoothLEAdvertisementReceivedEventArgs) -> windows::cor
     for i in 0..mdata.Size()? {
         if let Some(bytes) = mdata.GetAt(i).and_then(|m| m.Data()).ok().and_then(|b| buffer_bytes(&b)) {
             airpods::on_advert(addr, rssi, &bytes);
+        }
+    }
+    let mdata = adv.GetManufacturerDataByCompanyId(ecoflow::COMPANY)?;
+    for i in 0..mdata.Size()? {
+        if let Some(bytes) = mdata.GetAt(i).and_then(|m| m.Data()).ok().and_then(|b| buffer_bytes(&b)) {
+            ecoflow::on_advert(addr, &bytes);
         }
     }
     // AD type 0x16 = Service Data, 16-bit UUID; 2C FE (LE) = Google Fast Pair.

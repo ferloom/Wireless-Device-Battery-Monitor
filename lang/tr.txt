@@ -355,6 +355,7 @@ Phone Link: waiting for sync = Phone Link: eşitleme bekleniyor
 Phone Link: reading from {minutes} min ago = Phone Link: {minutes} dk önceki okuma
 Grey hover card (instead of the taskbar's colour) = Gri üzerine gelme kartı (görev çubuğunun rengi yerine)
 PlayStation battery over Bluetooth (some games then ignore the controller) = Bluetooth üzerinden PlayStation pili (bazı oyunlar kolu görmez)
+EcoFlow power stations over Bluetooth (shows all in range) = Bluetooth üzerinden EcoFlow güç istasyonları (menzildekilerin hepsini gösterir)
 All devices BatteryHub sees: = BatteryHub'ın gördüğü tüm aygıtlar:
 All done = Tamamlandı
 Also remove my settings and battery history = Ayarlarımı ve pil geçmişini de kaldır
