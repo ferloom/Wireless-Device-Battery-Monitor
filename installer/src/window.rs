@@ -44,6 +44,8 @@ const ID_LAUNCH: u32 = 12;
 const ID_PURGE: u32 = 13;
 const ID_CONFIRM_UNINSTALL: u32 = 14;
 const ID_FOLDER: u32 = 15;
+const ID_TASKBAR: u32 = 16;
+const ID_JSON: u32 = 17;
 const ID_RELEASE: u32 = 100; // + index
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -68,6 +70,7 @@ struct Ui {
     hwnd: HWND,
     ed: Edition,
     payload: &'static [u8],
+    json_payload: &'static [u8],
     theme: Theme,
     s: f32,
     fonts: Fonts,
@@ -156,7 +159,7 @@ impl Ui {
 
     fn start_install(&mut self, release: Option<Release>) {
         let Some(target) = window_results::target(self.hwnd) else { return };
-        let (ed, payload, st, c) = (self.ed, self.payload, self.st.clone(), self.choices);
+        let (ed, payload, json_payload, st, c) = (self.ed, self.payload, self.json_payload, self.st.clone(), self.choices);
         self.title = match (&release, setup::plan(&st)) {
             (Some(r), _) => trf("Installing BatteryHub {version}", &[("version", &format!("v{}", inst::label_of(&r.version).trim_start_matches('v')))]),
             (None, Plan::Install) => trf("Installing BatteryHub {version}", &[("version", &self.version_label())]),
@@ -178,7 +181,7 @@ impl Ui {
                     Err(e) => Work::Finished(Err(e)),
                 },
                 None => Work::Finished(
-                    setup::install(&ed, payload, &log, &st, &c, &progress)
+                    setup::install(&ed, payload, json_payload, &log, &st, &c, &progress)
                         .map(|_| trf("BatteryHub {version} is installed.", &[("version", &inst::version_label())])),
                 ),
             };
@@ -282,6 +285,8 @@ impl Ui {
                 self.choices.keep_autostart = false;
             }
             (Page::Home, ID_LAUNCH) => self.choices.launch = !self.choices.launch,
+            (Page::Home, ID_TASKBAR) => self.choices.install_taskbar = !self.choices.install_taskbar,
+            (Page::Home, ID_JSON) => self.choices.install_json = !self.choices.install_json,
             (Page::Versions | Page::Uninstall, ID_BACK) => self.go(Page::Home),
             (Page::Versions, id) if id >= ID_RELEASE => {
                 if let Some(Ok(list)) = &self.releases
@@ -440,15 +445,21 @@ impl Ui {
             let note = trf("The original BatteryHub ({path}) is separate and stays as it is.", &[("path", &o.display().to_string())]);
             b.text(&note, lf, t.faint, rect(p + ip, y + ip + self.px(60.0), w - 2 * p - 2 * ip, self.px(18.0)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        y += card_h + self.px(20.0);
-        // Options.
+        y += card_h + self.px(16.0);
+        // Components & options.
         let cw = w - 2 * p - self.px(40.0);
         let c = self.choices;
-        self.checkbox(b, p + self.px(4.0), y, cw, &tr("Desktop shortcut (a Start menu shortcut is always made)"), c.desktop, ID_DESKTOP);
-        y += self.px(32.0);
-        self.checkbox(b, p + self.px(4.0), y, cw, &tr("Start automatically when I sign in to Windows"), c.autostart, ID_AUTOSTART);
-        y += self.px(32.0);
-        self.checkbox(b, p + self.px(4.0), y, cw, &tr("Start BatteryHub when setup is done"), c.launch, ID_LAUNCH);
+        self.checkbox(b, p + self.px(4.0), y, cw, &tr("Install the taskbar app"), c.install_taskbar, ID_TASKBAR);
+        y += self.px(30.0);
+        self.checkbox(b, p + self.px(4.0), y, cw, &tr("Install the JSON CLI tool (batteryhub-json.exe)"), c.install_json, ID_JSON);
+        y += self.px(34.0);
+        if c.install_taskbar {
+            self.checkbox(b, p + self.px(4.0), y, cw, &tr("Desktop shortcut (a Start menu shortcut is always made)"), c.desktop, ID_DESKTOP);
+            y += self.px(30.0);
+            self.checkbox(b, p + self.px(4.0), y, cw, &tr("Start automatically when I sign in to Windows"), c.autostart, ID_AUTOSTART);
+            y += self.px(30.0);
+            self.checkbox(b, p + self.px(4.0), y, cw, &tr("Start BatteryHub when setup is done"), c.launch, ID_LAUNCH);
+        }
         let _ = y;
         let _ = h;
         // Footer: other versions and uninstall on the left, the main action on the right.
@@ -468,7 +479,7 @@ impl Ui {
         };
         let bw = self.px(150.0).max(b.measure(&label, self.fonts.get(self.px(14.0), 400, Face::Text)).cx + self.px(32.0));
         let close_w = self.px(96.0);
-        self.btn(b, rect(w - p - bw, fy, bw, self.px(32.0)), &label, true, ID_PRIMARY, true);
+        self.btn(b, rect(w - p - bw, fy, bw, self.px(32.0)), &label, true, ID_PRIMARY, c.install_taskbar || c.install_json);
         self.btn(b, rect(w - p - bw - self.px(8.0) - close_w, fy, close_w, self.px(32.0)), &tr("Close"), false, ID_CLOSE, true);
     }
 
@@ -841,7 +852,7 @@ fn pick_folder(owner: HWND) -> Option<std::path::PathBuf> {
 }
 
 /// Runs the setup window. Returns the process exit code (0 = done or closed, 1 = failed).
-pub fn run(ed: Edition, payload: &'static [u8], o: &Opts) -> i32 {
+pub fn run(ed: Edition, payload: &'static [u8], json_payload: &'static [u8], o: &Opts) -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -881,6 +892,7 @@ pub fn run(ed: Edition, payload: &'static [u8], o: &Opts) -> i32 {
             hwnd,
             ed,
             payload,
+            json_payload,
             theme,
             s: GetDpiForWindow(hwnd).max(96) as f32 / 96.0,
             fonts: Fonts::default(),
