@@ -4,8 +4,9 @@
 //! removes is logged with its full path (%TEMP%\BatteryHub-Setup.log).
 //!
 //! Command line: /install | /update | /uninstall, /S (silent), /autostart=yes|no,
-//! /desktop=yes|no, /nolaunch, /nonotify (no "Update finished" message from the updated program),
-//! /purge (uninstall: also remove settings and battery history), /versions (open the version list).
+//! /desktop=yes|no, /taskbar=yes|no, /json=yes|no, /nolaunch, /nonotify (no "Update finished"
+//! message from the updated program), /purge (uninstall: also remove settings and battery
+//! history), /versions (open the version list).
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -27,6 +28,8 @@ pub struct Opts {
     pub silent: bool,
     pub autostart: Option<bool>,
     pub desktop: Option<bool>,
+    pub taskbar: Option<bool>,
+    pub json: Option<bool>,
     pub launch: bool,
     pub notify: bool,
     pub purge: bool,
@@ -60,6 +63,10 @@ pub fn parse_opts(args: impl Iterator<Item = String>) -> Opts {
             "/autostart=keep" => o.autostart = None,
             "/desktop=yes" => o.desktop = Some(true),
             "/desktop=no" => o.desktop = Some(false),
+            "/taskbar=yes" | "--taskbar" => o.taskbar = Some(true),
+            "/taskbar=no" | "--no-taskbar" => o.taskbar = Some(false),
+            "/json=yes" | "--json" => o.json = Some(true),
+            "/json=no" | "--no-json" => o.json = Some(false),
             "/nolaunch" | "--no-launch" => o.launch = false,
             "/nonotify" | "--no-notify" => o.notify = false,
             "/purge" => o.purge = true,
@@ -72,12 +79,17 @@ pub fn parse_opts(args: impl Iterator<Item = String>) -> Opts {
 
 // ---- what is installed -------------------------------------------------------------------------
 
+pub const JSON_EXE: &str = "batteryhub-json.exe";
+
 /// What is on this PC for one edition.
 #[derive(Clone, Debug)]
 pub struct State {
     pub dir: PathBuf,
     pub exe: PathBuf,
+    pub json_exe: PathBuf,
     pub installed: bool,
+    pub taskbar_installed: bool,
+    pub json_installed: bool,
     pub version: Option<String>,
     pub desktop: bool,
     pub start_menu: bool,
@@ -100,12 +112,22 @@ pub fn read_state(ed: &Edition) -> State {
     let key = inst::open(HKCU, ed.settings_key, false);
     let dir = key.as_ref().and_then(|k| k.get("InstallLocation")).map(PathBuf::from).unwrap_or_else(|| ed.default_dir());
     let exe = dir.join(ed.exe);
-    let installed = exe.exists();
+    let json_exe = dir.join(JSON_EXE);
+    let taskbar_installed = exe.exists();
+    let json_installed = json_exe.exists();
+    let installed = taskbar_installed || json_installed;
     // The program file's own version resource is the truth (the registry can be stale, e.g. after
     // a file was replaced by hand); the version saved at install time is the fallback.
-    let version = installed.then(|| inst::file_version(&exe).or_else(|| key.as_ref().and_then(|k| k.get("Version")))).flatten();
-    let autostart = ed.run_value.is_some_and(|name| inst::autostart_enabled(name, &exe));
-    let running = installed && !inst::processes_running(&exe).is_empty();
+    let version = installed
+        .then(|| {
+            taskbar_installed
+                .then(|| inst::file_version(&exe))
+                .flatten()
+                .or_else(|| key.as_ref().and_then(|k| k.get("Version")))
+        })
+        .flatten();
+    let autostart = taskbar_installed && ed.run_value.is_some_and(|name| inst::autostart_enabled(name, &exe));
+    let running = taskbar_installed && !inst::processes_running(&exe).is_empty();
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
     let original = [
         PathBuf::from(&pf).join(r"BatteryHub\BatteryHub.exe"),
@@ -113,7 +135,7 @@ pub fn read_state(ed: &Edition) -> State {
     ]
     .into_iter()
     .find(|p| p.exists());
-    State { dir, exe, installed, version, desktop: ed.desktop_shortcut().exists(), start_menu: ed.start_menu_shortcut().exists(), autostart, running, original, target: None }
+    State { dir, exe, json_exe, installed, taskbar_installed, json_installed, version, desktop: ed.desktop_shortcut().exists(), start_menu: ed.start_menu_shortcut().exists(), autostart, running, original, target: None }
 }
 
 /// What installing this setup's version means for what is installed now.
@@ -150,18 +172,25 @@ pub struct Choices {
     pub start_menu: bool,
     pub autostart: bool,
     pub keep_autostart: bool,
+    pub install_taskbar: bool,
+    pub install_json: bool,
     pub launch: bool,
     pub notify: bool,
 }
 
-/// Defaults: an existing installation keeps its shortcuts and autostart as they are; a new one
-/// gets both shortcuts and autostart. Command-line options override.
+/// Defaults: an existing installation keeps its shortcuts, autostart and components as they are;
+/// a new one installs the taskbar app with both shortcuts and autostart (JSON CLI is opt-in).
+/// Command-line options override.
 pub fn default_choices(st: &State, o: &Opts) -> Choices {
+    let install_taskbar = o.taskbar.unwrap_or(if st.installed { st.taskbar_installed } else { true });
+    let install_json = o.json.unwrap_or(if st.installed { st.json_installed } else { false });
     Choices {
         desktop: o.desktop.unwrap_or(if st.installed { st.desktop } else { true }),
         start_menu: true,
         autostart: o.autostart.unwrap_or(if st.installed { st.autostart } else { true }),
         keep_autostart: st.installed && o.autostart.is_none(),
+        install_taskbar,
+        install_json,
         launch: o.launch,
         notify: o.notify,
     }
@@ -247,7 +276,7 @@ fn register_app(ed: &Edition, log: &Log, dir: &Path, exe: &Path, created: &mut V
         }
     }
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let size_kb = ((size(exe) + size(&setup)) / 1024) as u32;
+    let size_kb = ((size(exe) + size(&dir.join(JSON_EXE)) + size(&setup)) / 1024) as u32;
     for (n, v) in [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", size_kb)] {
         k.set_dword(n, v);
         log.detail(format!("set {n:<20} = {v}"));
@@ -332,7 +361,10 @@ pub fn launch(ed: &Edition, log: &Log, exe: &Path) {
 
 /// Installs the program in this setup. Settings, names, warning levels and the battery history
 /// are never touched (they live in the settings key and the data folder, not the program folder).
-pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices, progress: Progress) -> Result<Vec<String>, String> {
+pub fn install(ed: &Edition, payload: &[u8], json_payload: &[u8], log: &Log, st: &State, c: &Choices, progress: Progress) -> Result<Vec<String>, String> {
+    if !c.install_taskbar && !c.install_json {
+        return Err("Select at least one component to install.".into());
+    }
     let mut created = Vec::new();
     let what = match plan(st) {
         Plan::Install => "Installing".to_string(),
@@ -344,7 +376,8 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     progress(0.02, &tr("Closing BatteryHub if it is running"));
     let dir = st.install_dir(ed);
     let exe = dir.join(ed.exe);
-    let was_running = inst::stop_running(ed, &exe, log);
+    let json_exe = dir.join(JSON_EXE);
+    let was_running = if st.taskbar_installed { inst::stop_running(ed, &exe, log) } else { false };
 
     progress(0.12, &tr("Preparing the install folder"));
     if !dir.exists() {
@@ -352,46 +385,55 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
         log.ok(format!("Created {}", dir.display()));
     }
 
-    progress(0.15, &tr("Installing the program file"));
-    log.detail(format!("start menu shortcut before: {}, desktop shortcut before: {}", st.start_menu, st.desktop));
-    if st.installed {
-        log.detail(format!("old: {} (v{})", exe.display(), st.version.as_deref().unwrap_or("?")));
+    progress(0.15, &tr("Installing program files"));
+    log.detail(format!("components: taskbar={}, json={}", c.install_taskbar, c.install_json));
+    if c.install_taskbar {
+        log.detail(format!("start menu shortcut before: {}, desktop shortcut before: {}", st.start_menu, st.desktop));
+        if st.taskbar_installed {
+            log.detail(format!("old: {} (v{})", exe.display(), st.version.as_deref().unwrap_or("?")));
+        }
+        inst::install_file(&exe, payload, log, &|f| progress(0.15 + 0.4 * f, &tr("Installing the program file")))?;
+        created.push(format!("program   {}", exe.display()));
+        // Test versions of 3.0 put an add-on here; they are downloads now.
+        if dir == ed.default_dir() {
+            let _ = std::fs::remove_dir_all(dir.join("addons"));
+        }
     }
-    inst::install_file(&exe, payload, log, &|f| progress(0.15 + 0.5 * f, &tr("Installing the program file")))?;
-    created.push(format!("program   {}", exe.display()));
-    // Test versions of 3.0 put an add-on here; they are downloads now.
-    if dir == ed.default_dir() {
-        let _ = std::fs::remove_dir_all(dir.join("addons"));
+    if c.install_json {
+        inst::install_file(&json_exe, json_payload, log, &|f| progress(0.55 + 0.1 * f, &tr("Installing batteryhub-json.exe")))?;
+        created.push(format!("program   {}", json_exe.display()));
     }
 
     progress(0.68, &tr("Registering BatteryHub in Windows Settings"));
     save_info(ed, log, &dir, &mut created);
-    register_app(ed, log, &dir, &exe, &mut created)?;
+    register_app(ed, log, &dir, if c.install_taskbar || st.taskbar_installed { &exe } else { &json_exe }, &mut created)?;
 
-    progress(0.85, &tr("Creating shortcuts"));
-    shortcut(log, &ed.start_menu_shortcut(), &exe, c.start_menu, ed.description, &mut created);
-    shortcut(log, &ed.desktop_shortcut(), &exe, c.desktop, ed.description, &mut created);
+    if c.install_taskbar {
+        progress(0.85, &tr("Creating shortcuts"));
+        shortcut(log, &ed.start_menu_shortcut(), &exe, c.start_menu, ed.description, &mut created);
+        shortcut(log, &ed.desktop_shortcut(), &exe, c.desktop, ed.description, &mut created);
 
-    progress(0.93, &tr("Setting up autostart"));
-    if !c.keep_autostart {
-        set_autostart(ed, log, &exe, c.autostart, &mut created);
-    }
-
-    // A new installation (not an update): the program says once that it is free.
-    if !st.installed
-        && let Some(k) = inst::create(HKCU, ed.settings_key)
-    {
-        k.set_string("FreeNotice", "1");
-    }
-    if c.launch || was_running {
-        progress(0.97, &tr("Starting BatteryHub"));
-        // The updated program says "Update finished: vOLD -> vNEW" once when it starts.
-        if let (true, Some(old), Some(k)) = (c.notify, &st.version, inst::create(HKCU, ed.settings_key))
-            && old != inst::VERSION
-        {
-            k.set_string("UpdatedFrom", old);
+        progress(0.93, &tr("Setting up autostart"));
+        if !c.keep_autostart {
+            set_autostart(ed, log, &exe, c.autostart, &mut created);
         }
-        launch(ed, log, &exe);
+
+        // A new installation (not an update): the program says once that it is free.
+        if !st.taskbar_installed
+            && let Some(k) = inst::create(HKCU, ed.settings_key)
+        {
+            k.set_string("FreeNotice", "1");
+        }
+        if c.launch || was_running {
+            progress(0.97, &tr("Starting BatteryHub"));
+            // The updated program says "Update finished: vOLD -> vNEW" once when it starts.
+            if let (true, Some(old), Some(k)) = (c.notify, &st.version, inst::create(HKCU, ed.settings_key))
+                && old != inst::VERSION
+            {
+                k.set_string("UpdatedFrom", old);
+            }
+            launch(ed, log, &exe);
+        }
     }
     progress(1.0, &tr("Done"));
     Ok(created)
@@ -426,7 +468,14 @@ fn run_release_setup(installed_setup: &Path, mut cmd: std::process::Command, unl
 
 fn release_args(c: &Choices) -> Vec<String> {
     let yes = |b: bool| if b { "yes" } else { "no" };
-    let mut args = vec!["/install".to_string(), format!("/autostart={}", yes(c.autostart)), format!("/desktop={}", yes(c.desktop)), "/nonotify".into()];
+    let mut args = vec![
+        "/install".to_string(),
+        format!("/autostart={}", yes(c.autostart)),
+        format!("/desktop={}", yes(c.desktop)),
+        format!("/taskbar={}", yes(c.install_taskbar)),
+        format!("/json={}", yes(c.install_json)),
+        "/nonotify".into(),
+    ];
     if c.keep_autostart {
         // Older installers use the effective yes/no above; current installers leave both
         // the Run value and Task Manager's approval untouched.
@@ -668,6 +717,9 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
     if let Err(e) = remove_file(log, &st.exe, &mut removed, "program  ") {
         errors.push(e);
     }
+    if let Err(e) = remove_file(log, &st.json_exe, &mut removed, "program  ") {
+        errors.push(e);
+    }
     if st.dir == ed.default_dir() {
         let _ = std::fs::remove_dir_all(st.dir.join("addons"));
     }
@@ -725,7 +777,7 @@ pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Pro
 // ---- silent mode -------------------------------------------------------------------------------
 
 /// /S: no window; the exit code says whether it worked (details in the log file).
-pub fn run_silent(ed: &Edition, payload: &[u8], o: &Opts) -> i32 {
+pub fn run_silent(ed: &Edition, payload: &[u8], json_payload: &[u8], o: &Opts) -> i32 {
     let log = Log::new(&format!("{} {} - Setup (silent)", ed.name, inst::version_label()), None);
     let st = State { target: o.dir.clone(), ..read_state(ed) };
     let c = default_choices(&st, o);
@@ -734,7 +786,7 @@ pub fn run_silent(ed: &Edition, payload: &[u8], o: &Opts) -> i32 {
         Some(Action::Uninstall) if !st.installed && !o.purge => Ok(Vec::new()),
         Some(Action::Uninstall) => uninstall(ed, &log, &st, o.purge, &none),
         Some(Action::Update) if !st.installed => Err("Nothing to update: not installed.".into()),
-        _ => install(ed, payload, &log, &st, &c, &none),
+        _ => install(ed, payload, json_payload, &log, &st, &c, &none),
     };
     match r {
         Ok(list) => {
@@ -808,8 +860,8 @@ mod tests {
                 } else {
                     assert!(!std::env::args().any(|a| a == "/S"));
                     let st = read_state(&ed);
-                    let c = Choices { start_menu: false, desktop: false, autostart: false, keep_autostart: true, launch: false, notify: false };
-                    install(&ed, b"new program", &Log::new(TEST, None), &st, &c, &|_, _| {}).unwrap();
+                    let c = Choices { start_menu: false, desktop: false, autostart: false, keep_autostart: true, install_taskbar: true, install_json: false, launch: false, notify: false };
+                    install(&ed, b"new program", b"", &Log::new(TEST, None), &st, &c, &|_, _| {}).unwrap();
                     std::fs::write(dir.join("finished"), []).unwrap();
                 }
                 return;
@@ -923,13 +975,13 @@ mod tests {
         assert!(!read_state(&ed).installed);
         use std::os::windows::fs::OpenOptionsExt;
         let locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(data.join("History.bin")).unwrap();
-        assert_eq!(run_silent(&ed, &[], &o), 1);
+        assert_eq!(run_silent(&ed, &[], &[], &o), 1);
         drop(locked);
-        assert_eq!(run_silent(&ed, &[], &o), 0);
+        assert_eq!(run_silent(&ed, &[], &[], &o), 0);
         assert!(!data.exists());
         assert!(inst::open(HKCU, ed.settings_key, false).is_none());
         assert!(inst::open(HKCU, &apps_key(&ed), false).is_none());
-        assert_eq!(run_silent(&ed, &[], &o), 0);
+        assert_eq!(run_silent(&ed, &[], &[], &o), 0);
     }
 
     #[test]
@@ -994,7 +1046,10 @@ mod tests {
         let fresh = State {
             dir: PathBuf::new(),
             exe: PathBuf::new(),
+            json_exe: PathBuf::new(),
             installed: false,
+            taskbar_installed: false,
+            json_installed: false,
             version: None,
             desktop: false,
             start_menu: false,
@@ -1003,11 +1058,19 @@ mod tests {
             target: None, original: None,
         };
         let c = default_choices(&fresh, &o);
-        assert!(!c.autostart && !c.desktop && !c.launch && c.start_menu);
+        assert!(!c.autostart && !c.desktop && !c.launch && c.start_menu && c.install_taskbar && !c.install_json);
+        // JSON-only install and both-component install flags.
+        let jo = parse_opts(["/install", "/taskbar=no", "/json=yes"].iter().map(|s| s.to_string()));
+        let jc = default_choices(&fresh, &jo);
+        assert!(!jc.install_taskbar && jc.install_json);
         // An update keeps what the user had.
-        let had = State { installed: true, desktop: false, autostart: true, ..fresh.clone() };
+        let had = State { installed: true, taskbar_installed: true, json_installed: true, desktop: false, autostart: true, ..fresh.clone() };
         let c = default_choices(&had, &parse_opts(std::iter::empty()));
-        assert!(c.autostart && !c.desktop);
+        assert!(c.autostart && !c.desktop && c.install_taskbar && c.install_json);
+        // A JSON-only update keeps JSON-only.
+        let had_json = State { installed: true, taskbar_installed: false, json_installed: true, ..fresh.clone() };
+        let c = default_choices(&had_json, &parse_opts(std::iter::empty()));
+        assert!(!c.install_taskbar && c.install_json);
         // Uninstall keeps settings and history unless asked.
         assert!(!parse_opts(["/uninstall", "/S"].iter().map(|s| s.to_string())).purge);
     }
@@ -1053,11 +1116,11 @@ mod tests {
         };
         let log = Log::new("test", None);
         let none = |_: f32, _: &str| {};
-        let c = Choices { desktop: false, start_menu: false, autostart: true, keep_autostart: false, launch: false, notify: false };
+        let c = Choices { desktop: false, start_menu: false, autostart: true, keep_autostart: false, install_taskbar: true, install_json: false, launch: false, notify: false };
         let payload_a = b"MZ first build".repeat(1000);
         let st = read_state(&ed);
         assert_eq!(plan(&st), Plan::Install);
-        install(&ed, &payload_a, &log, &st, &c, &none).unwrap();
+        install(&ed, &payload_a, b"json a", &log, &st, &c, &none).unwrap();
         let st = read_state(&ed);
         assert!(st.installed && st.autostart);
         assert_eq!(std::fs::read(&st.exe).unwrap(), payload_a);
@@ -1083,12 +1146,12 @@ mod tests {
         let args = release_args(&update);
         assert!(args.contains(&String::from("/autostart=no"))); // Older versions read this switch.
         assert!(parse_opts(args.into_iter()).autostart.is_none());
-        install(&ed, &payload_b, &log, &st, &Choices { start_menu: false, ..update }, &none).unwrap();
+        install(&ed, &payload_b, b"json b", &log, &st, &Choices { start_menu: false, ..update }, &none).unwrap();
         assert!(inst::open(HKCU, inst::RUN_KEY, false).unwrap().get(run_name).is_some());
         assert_eq!(batteryhub::util::reg_get_binary(inst::STARTUP_APPROVED_KEY, run_name).as_deref(), Some(approval.as_slice()));
         let enable = default_choices(&st, &parse_opts(["/update", "/S", "/autostart=yes", "/nolaunch"].into_iter().map(String::from)));
         assert_eq!(parse_opts(release_args(&enable).into_iter()).autostart, Some(true));
-        install(&ed, &payload_b, &log, &st, &Choices { start_menu: false, ..enable }, &none).unwrap();
+        install(&ed, &payload_b, b"json b", &log, &st, &Choices { start_menu: false, ..enable }, &none).unwrap();
         assert!(read_state(&ed).autostart);
         assert!(batteryhub::util::reg_get_binary(inst::STARTUP_APPROVED_KEY, run_name).is_none());
         assert_eq!(std::fs::read(&st.exe).unwrap(), payload_b);
@@ -1121,7 +1184,7 @@ mod tests {
         assert!(data.join("History.bin").exists());
         assert!(!read_state(&ed).installed);
         // Install again: the kept settings are there; then remove everything.
-        install(&ed, &payload_a, &log, &read_state(&ed), &c, &none).unwrap();
+        install(&ed, &payload_a, b"json a", &log, &read_state(&ed), &c, &none).unwrap();
         uninstall(&ed, &log, &read_state(&ed), true, &none).unwrap();
         assert!(inst::open(HKCU, ed.settings_key, false).is_none());
         assert!(!data.exists());
@@ -1130,7 +1193,7 @@ mod tests {
         let own = own_folder(&Edition::root_dir().with_file_name("Elsewhere")).unwrap();
         let theirs = own.join("addons").join("mine.txt");
         batteryhub::history::write_atomic(&theirs, b"mine").unwrap();
-        install(&ed, &payload_a, &log, &State { target: Some(own.clone()), ..read_state(&ed) }, &c, &none).unwrap();
+        install(&ed, &payload_a, b"json a", &log, &State { target: Some(own.clone()), ..read_state(&ed) }, &c, &none).unwrap();
         let st = read_state(&ed);
         assert!(st.installed && st.dir == own && !ed.default_dir().exists());
         // An update stays there, whatever folder is asked for.

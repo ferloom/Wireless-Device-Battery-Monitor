@@ -10,6 +10,9 @@ fn main() {
     let p = std::path::Path::new(&dir).join("batteryhub-taskbar.exe");
     assert!(p.exists(), "missing payload file {}", p.display());
     println!("cargo:rerun-if-changed={}", p.display());
+    let json_p = std::path::Path::new(&dir).join("batteryhub-json.exe");
+    assert!(json_p.exists(), "missing payload file {}", json_p.display());
+    println!("cargo:rerun-if-changed={}", json_p.display());
     let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest_dir.parent().unwrap();
     let version_path = root.join("VERSION");

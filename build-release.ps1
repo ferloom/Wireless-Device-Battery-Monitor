@@ -54,6 +54,7 @@ foreach ($triple in $kind.Keys) {
     $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
     $env:BH_PAYLOAD_DIR = Join-Path $target "$triple\release"
     Add-Signature (Join-Path $env:BH_PAYLOAD_DIR 'batteryhub-taskbar.exe')
+    Add-Signature (Join-Path $env:BH_PAYLOAD_DIR 'batteryhub-json.exe')
     cargo build --release --locked --manifest-path installer\Cargo.toml --target $triple
     if ($LASTEXITCODE) { throw "setup build failed ($triple)" }
     # The setup is its own cargo project, so it may build into a different target directory.
