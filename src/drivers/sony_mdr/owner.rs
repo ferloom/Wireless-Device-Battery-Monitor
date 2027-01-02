@@ -60,7 +60,7 @@ fn unpack_mode(kind: u32, settings: u32) -> Option<Mode> {
 impl Reply {
     /// Everything in the 32 bits a window message carries on every Windows. From the lowest: mode
     /// 2, its ambient settings 6, confirmed 1, error 3, kept ambient settings 1 + 6, abilities
-    /// 1 + version 1 + type 6 + write 1.
+    /// 1 + version 1 + type 7 + write 1.
     pub fn pack(&self) -> u32 {
         let mut v = match self.result {
             Ok(r) => {
@@ -74,7 +74,7 @@ impl Reply {
             Err(Error::Unsupported) => 4 << 9,
         };
         if let Some(c) = self.caps {
-            v |= (1 | u32::from(c.version == Version::V2) << 1 | u32::from(c.kind & 63) << 2 | u32::from(c.write) << 8) << 19;
+            v |= (1 | u32::from(c.version == Version::V2) << 1 | u32::from(c.kind & 127) << 2 | u32::from(c.write) << 9) << 19;
         }
         v
     }
@@ -94,7 +94,7 @@ impl Reply {
         };
         let c = v >> 19;
         let version = if c >> 1 & 1 == 1 { Version::V2 } else { Version::V1 };
-        let caps = (c & 1 == 1).then_some(Caps { version, kind: (c >> 2 & 63) as u8, write: c >> 8 & 1 == 1 });
+        let caps = (c & 1 == 1).then_some(Caps { version, kind: (c >> 2 & 127) as u8, write: c >> 9 & 1 == 1 });
         Self { result, caps }
     }
 }
@@ -697,6 +697,10 @@ fn reports() -> impl std::ops::DerefMut<Target = HashMap<String, String>> {
 
 /// Cache only. No worker submission, connection, disk lookup or SET command.
 pub fn report(key: &str) -> String {
+    // Routing: the dongle's headset (drivers::inzone) keeps its own report.
+    if crate::drivers::inzone::owns(key) {
+        return crate::drivers::inzone::report();
+    }
     reports().get(key).cloned().unwrap_or_else(|| Diagnostics::default().text("", None, None))
 }
 
@@ -724,6 +728,11 @@ fn submit(key: &str, job: Job) {
 
 /// Reads the mode of the pair `key` (None), or sets it. `done` runs on the pair's worker.
 pub fn request(key: &str, wanted: Option<Mode>, click: Option<Click>, done: impl FnOnce(Reply) + Send + 'static) {
+    // Routing: the dongle's headset reads and sets it in drivers::inzone.
+    if crate::drivers::inzone::owns(key) {
+        crate::drivers::inzone::settings::request_noise(wanted, done);
+        return;
+    }
     submit(key, Job::Noise { wanted, click, asked_us: now_us(), done: Done(Some(Box::new(done))) });
 }
 
@@ -741,12 +750,23 @@ pub fn charge(key: &str) -> Option<(i32, bool)> {
 
 /// What the pair `key` told it can do. None: not a Sony pair, or not asked yet.
 pub fn caps(key: &str) -> Option<Caps> {
+    // Routing: what the dongle's headset told about its noise control.
+    if crate::drivers::inzone::owns(key) {
+        return crate::drivers::inzone::noise_caps();
+    }
     known_caps().get(key).copied()
 }
 
 /// `f` hears every mode read or changed without a request: a battery poll, the button, another app.
 pub fn on_seen(f: impl Fn(&str, &Reading) + Send + Sync + 'static) {
     let _ = SEEN.set(Box::new(f));
+}
+
+/// A pair told its mode without a request of this program: a battery poll, its button, another app.
+pub fn notify(key: &str, reading: &Reading) {
+    if let Some(f) = SEEN.get() {
+        f(key, reading);
+    }
 }
 
 /// Switches are logged here (see `timing`). Without this nothing is written.

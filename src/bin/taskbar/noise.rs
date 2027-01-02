@@ -798,6 +798,29 @@ impl App {
         true
     }
 
+    /// COPY_INZONE: a dashboard asks the dongle (INZONE H9 / H7) for its settings or to change one.
+    /// The answer goes straight back to that dashboard. False: nothing was started.
+    pub(super) fn inzone_for_dashboard(&self, requester: HWND, request: batteryhub::drivers::inzone::settings::Request<'_>) -> bool {
+        let Some(status) = self.devices.get(request.key).map(|t| &t.status) else { return false };
+        if !status.connected
+            || status.asleep
+            || !batteryhub::drivers::inzone::owns(request.key)
+            || !batteryhub::dashboard::shows_device(requester, request.key)
+        {
+            return false;
+        }
+        let (to, ticket, ask) = (requester.0 as usize, request.ticket, request.ask);
+        batteryhub::drivers::inzone::settings::request(ask, move |answer| unsafe {
+            let _ = PostMessageW(
+                Some(HWND(to as *mut std::ffi::c_void)),
+                batteryhub::dashboard::WM_DASH_INZONE_DONE,
+                WPARAM(ticket as usize),
+                LPARAM(answer.pack() as isize),
+            );
+        });
+        true
+    }
+
     /// WM_NOISE_DONE: the card and every dashboard show what the pair confirmed.
     pub(super) fn on_noise_answer(&mut self, a: Answer) {
         if let Some(caps) = a.reply.caps

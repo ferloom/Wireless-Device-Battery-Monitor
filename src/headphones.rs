@@ -16,19 +16,23 @@ const AMBIENT: u32 = 73;
 const CANCEL: u32 = 74;
 pub(super) const LEVEL: u32 = 75;
 const VOICE: u32 = 76;
-pub(super) const REPORT: u32 = 77;
-pub(super) const ACTIONS: std::ops::RangeInclusive<u32> = REFRESH..=VOICE;
+const VOICE_OFF: u32 = 77;
+pub(super) const REPORT: u32 = 78;
+pub(super) const ACTIONS: std::ops::RangeInclusive<u32> = REFRESH..=REPORT;
 
 pub(super) fn supported(status: &DeviceStatus) -> bool {
-    status.key.starts_with("bt:") && (status.sony || status.noise.is_some())
+    (status.key.starts_with("bt:") && (status.sony || status.noise.is_some()))
+        || (crate::drivers::inzone::owns(&status.key) && status.noise.is_some())
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
-    control: Control,
+    pub(super) control: Control,
     pub(super) copied: Option<(String, bool)>,
     /// When the mode on its way was clicked (timing::now_us), 0 for a reading.
     clicked_us: u64,
+    /// The dongle's other settings (volume, game/chat, sidetone, auto power off).
+    pub(super) inzone: super::inzone_panel::Panel,
 }
 
 /// Sends the request `ticket` of the tab to the owner of the pair's channel. Never twice: an owner
@@ -76,7 +80,7 @@ impl Dash {
         self.tab == 3 && supported(&self.status) && self.status.kind != DeviceKind::Mouse && self.status.dpi.is_none()
     }
 
-    fn sound_live(&self) -> bool {
+    pub(super) fn sound_live(&self) -> bool {
         self.status.connected && !self.status.asleep
     }
 
@@ -110,12 +114,16 @@ impl Dash {
             }
             self.begin_sound(None, 0);
         }
+        self.sync_inzone(refresh);
     }
 
     /// The window came to the front: the button or another app may have changed the mode.
     pub(super) fn sound_returned(&mut self) {
         if self.sound.control.ready() {
             self.begin_sound(None, 0);
+        }
+        if crate::drivers::inzone::owns(&self.status.key) && self.sound.inzone.pending.is_none() {
+            self.begin_inzone(crate::drivers::inzone::settings::Ask::All, 0);
         }
     }
 
@@ -170,6 +178,9 @@ impl Dash {
     pub(super) fn sound_click(&mut self, id: u32, x: i32) {
         if id == REFRESH {
             self.begin_sound(None, 0);
+            if crate::drivers::inzone::owns(&self.status.key) {
+                self.begin_inzone(crate::drivers::inzone::settings::Ask::All, 0);
+            }
             return;
         }
         if !has_noise_control(&self.status) || (id == CANCEL && self.status.noise.is_some_and(|c| c.segments() == 2)) {
@@ -182,7 +193,7 @@ impl Dash {
                 let Some(track) = self.hits.rect_of(LEVEL) else { return };
                 Mode::Ambient { level: ambient_level(track, x), voice }
             }
-            (VOICE, Some(Mode::Ambient { level, voice })) => Mode::Ambient { level, voice: !voice },
+            (VOICE | VOICE_OFF, Some(Mode::Ambient { level, .. })) => Mode::Ambient { level, voice: id == VOICE },
             _ => return,
         };
         if self.sound.control.ready() {
@@ -195,120 +206,136 @@ impl Dash {
         }
     }
 
-    fn sound_button(&mut self, b: &mut Buffer, id: u32, r: RECT, label: &str, selected: bool, enabled: bool) {
-        let hover = if enabled && self.hover == Some(id) { 1.0 } else { 0.0 };
-        gui::button(b, &mut self.fonts, &self.theme, self.s, r, label, selected, hover, enabled || selected);
-        if enabled {
-            self.hits.add(r, id);
-        }
-    }
-
-    pub(super) fn draw_sound(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32) {
+    /// The sound page: the noise control of the Sony headphones and, for the dongle (INZONE H9 /
+    /// H7), the settings beside it. The page scrolls: it returns where it ended.
+    ///
+    /// The controls and type sizes are the settings pages' own (see mouse_panel.rs): a heading,
+    /// segment rows for a choice, sliders and a small button.
+    pub(super) fn draw_sound(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32) -> i32 {
         let t = self.theme;
-        let title = self.fonts.get(self.px(17.0), 600, Face::Text);
-        let body = self.fonts.get(self.px(14.0), 400, Face::Text);
-        let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+        let s = self.s;
+        let heading = self.fonts.get(self.px(19.0), 600, Face::Text);
+        let name = self.fonts.get(self.px(13.0), 600, Face::Text);
+        let value_f = self.fonts.get(self.px(14.0), 600, Face::Text);
+        let small = self.fonts.get(self.px(12.0), 600, Face::Text);
+        let body = self.fonts.get(self.px(12.0), 400, Face::Text);
+        let line = DT_VCENTER | DT_SINGLELINE;
+        let left = pad;
+        let right = w - pad;
+        let width = (right - left).max(1);
         let live = self.sound_live();
         let busy = self.sound.control.pending.is_some();
         let current = self.sound.control.current;
         // Clicks are taken while an answer is on its way: they wait for their turn.
         let ready = live && !self.sound.control.failed && current.is_some();
         let asked = self.sound.control.asked();
-        let width = (w - 2 * pad).max(1);
-        let gap = self.px(10.0);
-        let inset = self.px(18.0);
-        let x = pad + inset;
-        let inner = (width - inset * 2).max(1);
-        let radius = self.px(9.0) as f32;
-        let height = self.px(38.0);
         let count = self.status.noise.map_or(0, |c| c.segments());
-        let report_y = y + self.px(if count == 0 {
-            16.0
-        } else if matches!(current, Some(Mode::Ambient { .. })) {
-            370.0
+        let mut top = y;
+        if count == 0 {
+            top += self.px(16.0);
         } else {
-            190.0
-        });
+            // Heading; the refresh button on the right, as the settings pages' small buttons.
+            let head = self.px(30.0);
+            b.text(&tr("Noise control"), heading, t.text, rect(left, top, width, head), DT_LEFT | line);
+            let refresh = tr("Refresh");
+            let bw = b.measure(&refresh, small).cx + self.px(24.0);
+            let r = rect(right - bw, top, bw, head);
+            let usable = live && !busy;
+            let fill = if usable && self.hover == Some(REFRESH) { t.button_hover } else { t.button };
+            b.rrect(r.left as f32, r.top as f32, bw as f32, head as f32, 9.0 * s, fill, 1.0);
+            b.text(&refresh, small, if usable { t.text } else { t.faint }, r, DT_CENTER | line);
+            if usable {
+                self.hits.add(r, REFRESH);
+            }
+            top += head + self.px(13.0);
+
+            // The mode: as many segments as the pair has.
+            let labels: Vec<String> = [tr("Off"), tr("Ambient sound"), tr("Noise cancelling")].into_iter().take(count).map(String::from).collect();
+            let active = current.map(index);
+            let chosen = asked.filter(|a| active != Some(*a)).or(active);
+            top = self.segments(b, (left, right), (top, self.px(6.0)), 0, OFF, &labels, chosen, ready, 0.0);
+
+            if let Some(Mode::Ambient { level, voice }) = current {
+                top += self.px(6.0);
+                // 环境声级别: its value on the right, the slider below.
+                let row_h = self.px(30.0);
+                let bar_h = self.px(28.0);
+                let row = rect(left, top, width, row_h);
+                let track = rect(left, top + row_h, width, bar_h);
+                let hover = self.mouse.filter(|_| ready && self.hover == Some(LEVEL)).map(|pt| ambient_level(track, pt.x));
+                let shown = hover.unwrap_or(level);
+                b.text(&tr("Ambient level"), name, t.text, row, DT_LEFT | line);
+                b.text(&format!("{shown} / 20"), value_f, t.accent, row, DT_RIGHT | line);
+                let cy = (track.top + track.bottom) as f32 / 2.0;
+                let (from, to) = (track.left, track.right);
+                let knob = from as f32 + (to - from) as f32 * f32::from(shown) / 20.0;
+                controls::slider(b, &t, s, (from, to), cy, knob, ready && self.hover == Some(LEVEL), ready);
+                if ready {
+                    self.hits.add(track, LEVEL);
+                }
+                top = track.bottom + self.px(14.0);
+
+                // 专注人声: a radio choice of on and off, the one that holds lit.
+                let lh = self.px(44.0);
+                let vname = tr("Focus on voice");
+                b.text(&vname, name, t.text, rect(left, top, width, lh), DT_LEFT | line);
+                let beside = width - b.measure(&vname, name).cx - self.px(18.0);
+                let labels = vec![tr("On"), tr("Off")];
+                let chosen = Some(usize::from(!voice));
+                top = self.segments(b, (left, right), (top, lh), beside, VOICE, &labels, chosen, ready, 0.0);
+            }
+
+            let message = if !live || self.sound.control.error == Some(Error::Disconnected) {
+                Some((tr("Disconnected"), t.dim))
+            } else if busy && (current.is_none() || asked.is_some()) {
+                Some((tr("Loading..."), t.dim))
+            } else if let Some(err) = self.sound.control.error {
+                let msg = if err == Error::Unconfirmed {
+                    tr("Change not confirmed. Refresh to check.")
+                } else {
+                    tr("No response. Close Sony Sound Connect and refresh.")
+                };
+                Some((msg, t.orange))
+            } else {
+                None
+            };
+            if let Some((label, color)) = message {
+                top += self.px(6.0);
+                b.text(&label, body, color, rect(left, top, width, self.px(22.0)), DT_LEFT | line);
+                top += self.px(22.0);
+            }
+        }
+        if crate::drivers::inzone::owns(&self.status.key) {
+            top += self.px(10.0);
+            b.fill(pad, top, width, 1, t.stroke);
+            top += self.px(14.0);
+            top = self.draw_inzone(b, pad, top, w);
+        }
+        top += self.px(10.0);
+        b.fill(pad, top, width, 1, t.stroke);
+        top += self.px(14.0);
         let label = tr("Copy Sony report");
-        let button_w = (b.measure(&label, body).cx + self.px(44.0)).min(width);
-        self.sound_button(b, REPORT, rect(pad, report_y, button_w, height), &label, false, true);
+        let bw = (b.measure(&label, value_f).cx + self.px(44.0)).min(width);
+        let r = rect(pad, top, bw, self.px(33.0));
+        let hover = self.hover == Some(REPORT);
+        b.rrect(r.left as f32, r.top as f32, bw as f32, (r.bottom - r.top) as f32, 9.0 * s, if hover { t.button_hover } else { t.button }, 1.0);
+        b.text(&label, value_f, t.text, r, DT_CENTER | line);
+        self.hits.add(r, REPORT);
+        top = r.bottom + self.px(10.0);
         if let Some((key, ok)) = &self.sound.copied
             && key == &self.status.key
         {
             let msg = if *ok { tr("Diagnostics copied.") } else { tr("Couldn't copy to the clipboard. Please try again.") };
-            b.text(&msg, body, if *ok { t.text } else { t.orange }, rect(pad, report_y + height, width, height), flags);
+            b.text(&msg, body, if *ok { t.text } else { t.orange }, rect(pad, top, width, self.px(22.0)), DT_LEFT | line);
+            top += self.px(22.0);
         }
-        if count == 0 {
-            return;
-        }
-        let refresh = tr("Refresh");
-        let rw = (b.measure(&refresh, body).cx + self.px(30.0)).min(inner / 2);
-        b.card(pad as f32, y as f32, width as f32, self.px(128.0) as f32, radius, t.card, t.stroke);
-        b.text(&tr("Noise control"), title, t.text, rect(x, y + self.px(14.0), inner - rw - gap, height), flags);
-        self.sound_button(b, REFRESH, rect(x + inner - rw, y + self.px(16.0), rw, self.px(32.0)), &refresh, false, live && !busy);
+        top
+    }
 
-        let active = current.map(index);
-        let bw = (inner - (count as i32 - 1) * gap) / count as i32;
-        for (i, (id, name)) in [(OFF, tr("Off")), (AMBIENT, tr("Ambient sound")), (CANCEL, tr("Noise cancelling"))].into_iter().take(count).enumerate() {
-            let r = rect(x + i as i32 * (bw + gap), y + self.px(68.0), bw, height);
-            if asked == Some(i) && active != Some(i) {
-                // Clicked, and not confirmed yet: lit, but not selected.
-                gui::button(b, &mut self.fonts, &self.theme, self.s, r, &name, false, 1.0, true);
-                self.hits.add(r, id);
-            } else {
-                self.sound_button(b, id, r, &name, active == Some(i), ready && (active != Some(i) || busy));
-            }
-        }
-
-        let mut top = y + self.px(142.0);
-        if let Some(Mode::Ambient { level, voice }) = current {
-            b.card(pad as f32, top as f32, width as f32, self.px(165.0) as f32, radius, t.card, t.stroke);
-            let row = rect(x, top + self.px(12.0), inner, height);
-            b.text(&tr("Ambient level"), title, t.text, row, flags);
-            let track = rect(x, top + self.px(51.0), inner, self.px(34.0));
-            let hover = self.mouse.filter(|_| ready && self.hover == Some(LEVEL)).map(|pt| ambient_level(track, pt.x));
-            let value = hover.unwrap_or(level);
-            b.text(&format!("{value} / 20"), title, t.accent, row, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            let h = self.px(7.0) as f32;
-            let cy = (track.top + track.bottom) as f32 / 2.0;
-            let span = (inner - 1) as f32;
-            let filled = span * f32::from(level) / 20.0;
-            b.rrect(x as f32, cy - h / 2.0, span, h, h / 2.0, t.track, 1.0);
-            if level > 0 {
-                b.rrect(x as f32, cy - h / 2.0, filled, h, h / 2.0, t.accent, 1.0);
-            }
-            let r = self.px(8.0) as f32;
-            b.rrect(x as f32 + filled - r, cy - r, 2.0 * r, 2.0 * r, r, t.accent, 1.0);
-            if let Some(at) = hover {
-                let mid = x as f32 + span * f32::from(at) / 20.0;
-                b.rrect(mid - h / 2.0, cy - h / 2.0, h, h, h / 2.0, t.text, 1.0);
-            }
-            if ready {
-                self.hits.add(track, LEVEL);
-            }
-            b.fill(x, top + self.px(94.0), inner, 1, t.stroke);
-            let row_y = top + self.px(110.0);
-            let toggle = if voice { tr("On") } else { tr("Off") };
-            let tw = (b.measure(&toggle, body).cx + self.px(38.0)).max(self.px(98.0));
-            b.text(&tr("Focus on voice"), body, t.text, rect(x, row_y, inner - tw - gap, height), flags);
-            self.sound_button(b, VOICE, rect(x + inner - tw, row_y, tw, height), &toggle, voice, ready);
-            top += self.px(179.0);
-        }
-        let (label, color) = if !live || self.sound.control.error == Some(Error::Disconnected) {
-            (tr("Disconnected"), t.dim)
-        } else if busy && (current.is_none() || asked.is_some()) {
-            (tr("Loading..."), t.dim)
-        } else if let Some(err) = self.sound.control.error {
-            let msg = if err == Error::Unconfirmed {
-                tr("Change not confirmed. Refresh to check.")
-            } else {
-                tr("No response. Close Sony Sound Connect and refresh.")
-            };
-            (msg, t.orange)
-        } else {
-            return; // DrawTextW must not receive an empty slice with DT_END_ELLIPSIS.
-        };
-        b.text(&label, body, color, rect(pad, top, width, height), flags);
+    /// The sound page as a section that scrolls (the dongle has more settings than the panel is
+    /// tall).
+    pub(super) fn sound_tab(&mut self, b: &mut Buffer, pad: i32, y: i32, w: i32) -> i32 {
+        self.draw_sound(b, pad, y, w)
     }
 }
 
@@ -393,8 +420,8 @@ mod tests {
         let mut b = Buffer::new(900, 600).unwrap();
         d.sound.control.request(None).unwrap();
         d.draw_sound(&mut b, 28, 30, 900);
-        let rects = [OFF, AMBIENT, CANCEL].map(|id| d.hits.rect_of(id).expect("clicks are taken while busy"));
-        assert!(rects[0].right < rects[1].left && rects[1].right < rects[2].left);
+        let rects = [OFF, AMBIENT].map(|id| d.hits.rect_of(id).expect("clicks are taken while busy"));
+        assert!(rects[0].right < rects[1].left);
         let inside = |b: &mut Buffer, r: RECT| b.px()[((r.top + r.bottom) / 2 * 900 + r.left + (r.right - r.left) / 8) as usize];
         let before = inside(&mut b, rects[0]);
         d.sound_click(OFF, 0);

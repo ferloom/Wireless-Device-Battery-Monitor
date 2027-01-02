@@ -31,6 +31,8 @@ mod device_tiles;
 mod focus;
 #[path = "headphones.rs"]
 mod headphones;
+#[path = "inzone_panel.rs"]
+mod inzone_panel;
 #[path = "history_panel.rs"]
 mod history_panel;
 #[path = "keyboard.rs"]
@@ -117,6 +119,11 @@ const WM_DASH_SOUND_CHARGE: u32 = WM_APP + 47;
 /// From a thread of this window's: what it fetched is there. InvalidateRect alone would only put the
 /// last picture on screen again.
 const WM_DASH_REDRAW: u32 = WM_APP + 48;
+/// The sound page of the dongle (INZONE H9 / H7): its settings are asked for.
+const WM_DASH_INZONE_SEND: u32 = WM_APP + 55;
+pub const WM_DASH_INZONE_DONE: u32 = WM_APP + 56;
+/// The dongle's microphone switch (its mute flag) flipped: wparam the key, lparam muted.
+const WM_DASH_INZONE_MIC: u32 = WM_APP + 57;
 const COPY_STATUSES: usize = 1;
 /// To the taskbar program: delete the measurements of the device whose key is the data.
 pub const COPY_RESET: usize = 2;
@@ -166,6 +173,9 @@ pub const COPY_SOUND_STARTED: usize = 2;
 /// To the taskbar: what can the Sony pair whose key is the data do (a packed Reply, 0: not known).
 pub const COPY_SOUND_ABILITY: usize = 14;
 pub const COPY_SONY_REPORT: usize = 15;
+/// A dashboard's ask for the dongle's settings (headphone volume, game/chat balance, sidetone,
+/// auto power off): inzone::settings::Request, answered with WM_DASH_INZONE_DONE.
+pub const COPY_INZONE: usize = 16;
 
 /// Called only after checking the requesting dashboard and the selected pair.
 pub fn copy_sony_report(hwnd: HWND, key: &str) -> bool {
@@ -414,6 +424,15 @@ pub fn noise_ability(key: &str) -> Option<crate::drivers::sony_mdr::noise::Caps>
         let _ = tx.send(reply);
     });
     rx.recv_timeout(std::time::Duration::from_secs(15)).ok()?.caps
+}
+
+/// Tells open dashboards that the dongle's microphone switch (its mute flag) flipped.
+pub fn send_inzone_mic(key: &str, muted: bool) {
+    for h in dashboards() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_DASH_INZONE_MIC, WPARAM(crate::util::fnv1a(key) as usize | 1), LPARAM(isize::from(muted)));
+        }
+    }
 }
 
 /// Tells open dashboards the mode the pair `key` is in now.
@@ -2928,7 +2947,7 @@ impl Dash {
         let window_mouse = self.mouse;
         self.mouse = window_mouse.map(|m| POINT { x: m.x - area.left, y: m.y - area.top });
 
-        let (pad, y) = (self.px(PANEL_PAD), self.px(22.0));
+        let pad = self.px(PANEL_PAD);
         match self.tab {
             _ if self.devices.is_empty() => self.draw_no_devices(&mut body, w, h),
             BATTERY_TAB => {
@@ -2940,7 +2959,10 @@ impl Dash {
                 let top = self.px(PANEL_INSET);
                 self.render_scrolled(&mut body, pad, top, self.px(10.0), Self::keyboard_tab);
             }
-            _ if self.sound_tab_active() => self.draw_sound(&mut body, pad, y, w),
+            _ if self.sound_tab_active() => {
+                let top = self.px(PANEL_INSET);
+                self.render_scrolled(&mut body, pad, top, self.px(10.0), |d, b, pad, y, w| d.sound_tab(b, pad, y + d.px(22.0 - PANEL_INSET), w));
+            }
             _ => self.render_mouse_body(&mut body, pad, self.px(PANEL_INSET)),
         }
 
@@ -2975,7 +2997,11 @@ impl Dash {
         self.hover = hit;
         self.mouse = mouse;
         let chart_entry_or_exit = (hit.is_none() && is_chart(previous_hover)) || (previous_hover.is_none() && is_chart(hit));
-        if hit == Some(headphones::LEVEL) && mouse.map(|p| p.x) != previous_mouse.map(|p| p.x) { return true; }
+        if matches!(hit, Some(headphones::LEVEL | inzone_panel::VOLUME | inzone_panel::BALANCE | inzone_panel::SIDETONE))
+            && mouse.map(|p| p.x) != previous_mouse.map(|p| p.x)
+        {
+            return true;
+        }
         if hit != previous_hover && (mouse.is_none() || !chart_entry_or_exit) {
             return true;
         }
@@ -3392,6 +3418,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(|d| d.lose_sound());
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == inzone_panel::TIMER => {
+                with(|d| d.lose_inzone());
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_COPIED => {
                 let _ = KillTimer(Some(hwnd), TIMER_COPIED);
                 with(|d| {
@@ -3678,6 +3708,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     Some(id) if headphones::ACTIONS.contains(&id) => {
                         with(|d| d.sound_click(id, x));
                     }
+                    Some(id) if inzone_panel::ACTIONS.contains(&id) => {
+                        with(|d| d.inzone_click(id, x));
+                    }
                     Some(ID_DPI_ADD) => {
                         if let Some(change) = with(|d| d.added_stage()).flatten() {
                             submit_dpi_write(hwnd, change, None);
@@ -3948,6 +3981,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DASH_SOUND_SEND => {
                 headphones::send_request(hwnd, wp.0 as u32);
+                LRESULT(0)
+            }
+            WM_DASH_INZONE_SEND => {
+                inzone_panel::send_inzone_request(hwnd, wp.0 as u32);
+                LRESULT(0)
+            }
+            WM_DASH_INZONE_MIC => {
+                with(|d| d.inzone_mic_seen(wp.0, lp.0 == 1));
+                LRESULT(0)
+            }
+            WM_DASH_INZONE_DONE => {
+                with(|d| d.finish_inzone(wp.0 as u32, crate::drivers::inzone::settings::Answer::unpack(lp.0 as u64)));
                 LRESULT(0)
             }
             WM_DASH_SOUND_DONE => {
@@ -4536,10 +4581,26 @@ mod tests {
     fn no_two_requests_to_the_taskbar_share_a_number() {
         let mut all = vec![
             COPY_RESET, COPY_HELLO, COPY_DELETE, COPY_RESET_ICON, COPY_DPI_STAGE, COPY_DPI_VALUE, COPY_DPI_WRITE, COPY_MOUSE_SETTING, COPY_MOVE_DEVICE, COPY_ADDON_SET,
-            COPY_SOUND, COPY_SOUND_ABILITY, COPY_SONY_REPORT, widget_overview::COPY_WIDGETS,
+            COPY_SOUND, COPY_SOUND_ABILITY, COPY_SONY_REPORT, COPY_INZONE, widget_overview::COPY_WIDGETS,
         ];
         all.sort_unstable();
         assert!(all.windows(2).all(|w| w[0] != w[1]), "{all:?}");
+    }
+
+    /// The INZONE page's controls must not fall where another control's ids are taken: the
+    /// preferences' (11_000 up to the keyboard's 20_000) sent these clicks to `settings_click`.
+    #[test]
+    fn the_inzone_controls_keep_out_of_the_other_ids() {
+        let ids = inzone_panel::ACTIONS;
+        for id in [*ids.start(), *ids.end()] {
+            assert!(!(ID_PREFS_SHIELD..keyboard::FIRST_ID).contains(&id), "{id}");
+            assert!(!keyboard::ACTIONS.contains(&id), "{id}");
+            assert!(!tuning::ACTIONS.contains(&id) && !tuning::MODES.contains(&id), "{id}");
+            assert!(!(ID_DEVICE..ID_SESSION_ROW).contains(&id), "{id}");
+            assert!(!addons_page::owns(id) && !widget_overview::owns(id), "{id}");
+        }
+        // Every control of the page fits in the range.
+        assert!(ids.start() <= &inzone_panel::VOLUME && ids.end() >= &inzone_panel::AUTO_OFF);
     }
 
     use super::*;
