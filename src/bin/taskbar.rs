@@ -20,6 +20,8 @@ mod panel_settings;
 mod cards;
 #[path = "taskbar/float.rs"]
 mod float;
+#[path = "taskbar/rustyfiles.rs"]
+mod rustyfiles;
 #[path = "taskbar/addon_devices.rs"]
 mod addon_devices;
 #[path = "taskbar/addon_host.rs"]
@@ -165,6 +167,8 @@ const TIMER_NOISE: usize = 34;
 const TIMER_EXIT: usize = 36;
 /// The first read of the batteries: once the widget is on screen, not in the same moment.
 const TIMER_FIRST_POLL: usize = 37;
+const TIMER_RUSTY_MENU: usize = 38;
+const TIMER_RUSTY_HOVER: usize = 39;
 /// Private memory the widget may always keep resident.
 const KEEP_RESIDENT: usize = 1280 * 1024;
 const CHARGE_FRAME_MS: u32 = 40;
@@ -369,10 +373,15 @@ static MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// even if opening the menu returns early.
 /// A window right-clicked while a menu was open: that menu closes and this one's opens after it.
 static MENU_WANTED: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(test)]
+static MENU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MENU_REOPEN_POSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn menu_later(from: HWND) {
-    MENU_WANTED.store(from.0 as isize, std::sync::atomic::Ordering::SeqCst);
+    let old = MENU_WANTED.swap(from.0 as isize, std::sync::atomic::Ordering::SeqCst);
+    if old != 0 && old != from.0 as isize {
+        rustyfiles::take_press(HWND(old as *mut _));
+    }
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::EndMenu();
     }
@@ -384,6 +393,7 @@ fn menu_wanted_now() {
     if h != 0 {
         MENU_REOPEN_POSTED.store(true, std::sync::atomic::Ordering::SeqCst);
         if unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_OPEN_QUEUED_MENU, WPARAM(0), LPARAM(0)) }.is_err() {
+            rustyfiles::take_press(HWND(h as *mut _));
             MENU_REOPEN_POSTED.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -393,7 +403,9 @@ struct MenuGuard;
 
 impl MenuGuard {
     fn enter() -> Option<Self> {
-        (!MENU_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst)).then_some(Self)
+        // then_some would construct and drop a second guard on re-entry,
+        // accidentally clearing the first menu's flag.
+        (!MENU_OPEN.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| Self)
     }
 }
 
@@ -860,6 +872,10 @@ struct App {
     /// Main strip uses a topmost popup owned by `Shell_TrayWnd` (e.g. when Start11's SDTaskbar
     /// sits inside `Shell_TrayWnd` and fights child-window Z-order).
     strip_popup: bool,
+    // A RustyFiles strip uses our own hidden main window as its owner.
+    rusty: Option<rustyfiles::Dock>,
+    rusty_layout: Layout,
+    rusty_others: Vec<rustyfiles::Display>,
     /// Main taskbar's notification area, to notice when it changes (see tray_probe).
     main_tray: RECT,
     /// Every copy on another monitor knows its place: the strips appear on all taskbars together.
@@ -1299,17 +1315,6 @@ fn save_look(key: &str, look: &Look, also: &HashSet<String>) {
     for device in look.hidden.union(also) {
         settings::set_hidden_override(key, device, look.hidden.contains(device));
     }
-}
-
-/// Registry key of the widget on the monitor of taskbar `bar` (its own layout).
-fn widget_key(bar: HWND) -> String {
-    format!("{SETTINGS_KEY}\\Widgets\\{}", monitor_id(bar).replace(['\\', '/'], "#"))
-}
-
-/// The own layout saved for the widget on `bar`'s monitor, if there is one; `base` is the main
-/// widget's look.
-fn load_layout(bar: HWND, base: &Look) -> Option<Layout> {
-    load_layout_at(&widget_key(bar), base)
 }
 
 /// The add-on whose widget is saved under `key`, and the
@@ -3162,11 +3167,11 @@ impl App {
             }
         }
         // The main taskbar's widget.
-        let target = self.bar_target(self.taskbar);
+        let target = self.rusty.map_or_else(|| self.bar_target(self.taskbar), |d| d.target(&self.rusty_layout));
         let mut mv = std::mem::take(&mut self.mv);
         let before = mv.size;
         let list = self.widget_items(&items, &float::hidden_on(self, self.taskbar, &self.hidden));
-        self.render(&mut mv, list, target, self.strip);
+        self.render_devices(&mut mv, list, target, self.strip);
         let resized = before != mv.size;
         self.mv = mv;
         if !self.popping(self.strip) {
@@ -3183,23 +3188,26 @@ impl App {
             let own = self.own_layout(strip);
             let mut v = self.views.remove(&key).unwrap_or_default();
             let before = v.size;
-            let mut target = self.bar_target(bar);
+            let dock = self.dock_on(bar);
+            let mut target = dock.map_or_else(|| self.bar_target(bar), |d| d.target(self.dock_layout(strip)));
             if own {
                 // Its own place and order ("Mirror other widgets" off).
                 if v.lay.is_none() {
-                    v.lay = Some(load_layout(bar, &self.main_look()).unwrap_or_else(|| self.main_layout()));
+                    v.lay = Some(self.copy_layout(bar));
                 }
                 let lay = v.lay.clone().unwrap_or_default();
-                target.shift_y = lay.offset_y as f32;
+                if dock.is_none() {
+                    target.shift_y = lay.offset_y as f32;
+                }
                 let mut order = self.order.clone();
                 settings::apply_order(&mut order, &lay.order);
                 let mut list = self.widget_items(&items, &float::hidden_on(self, bar, &lay.look.hidden));
                 list.sort_by_key(|it| order.iter().position(|k| *k == it.key).unwrap_or(usize::MAX));
-                self.with_look(&lay.look, |a| a.render(&mut v, list, target, strip));
+                self.with_look(&lay.look, |a| a.render_devices(&mut v, list, target, strip));
             } else {
                 v.lay = None;
                 let list = self.widget_items(&items, &float::hidden_on(self, bar, &self.hidden));
-                self.render(&mut v, list, target, strip);
+                self.render_devices(&mut v, list, target, strip);
             }
             let resized = before != v.size;
             self.views.insert(key, v);
@@ -3236,6 +3244,15 @@ impl App {
         if (resized || !grown.is_empty()) && self.drag.is_none() && !self.home_leaving() {
             self.place_sensors();
         }
+    }
+
+    // Suppress the plate only on Dock battery strips. Each monitor keeps its
+    // own look for Explorer and for add-ons.
+    fn render_devices(&mut self, view: &mut View, items: Vec<Item>, target: Target, strip: HWND) {
+        let background = self.background;
+        self.background &= !self.on_dock(strip);
+        self.render(view, items, target, strip);
+        self.background = background;
     }
 
     /// The items of one widget: all but its hidden devices, and the "no devices found" glyph
@@ -3545,7 +3562,10 @@ impl App {
             if !self.primary_hidden {
                 bars.push(self.taskbar);
             }
-            bars.extend(self.mirrors.iter().map(|m| m.0));
+            // A RustyFiles island is never an Explorer parent for an add-on.
+            if self.rusty.is_none() {
+                bars.extend(self.mirrors.iter().map(|m| m.0));
+            }
             // One turned off stays until its sensors have popped out.
             bars.retain(|&b| {
                 self.split_devices || !drawn::readings().is_empty() || addon_host::reading().is_some() || !addon_host::devices_on_their_own().is_empty() || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
@@ -3555,7 +3575,8 @@ impl App {
         // the taskbar and comes back with it. As a window of its own it flashed over the game and
         // stayed away when the taskbar came up. A segmented taskbar would cut a child off. On the
         // others only while they hide themselves, like the devices' copies there.
-        let (taskbar, popup, hides) = (self.taskbar, self.strip_popup, taskbar_autohides());
+        let hides = (self.rusty.is_none() || bars.iter().any(|&b| b != self.taskbar)) && taskbar_autohides();
+        let (taskbar, popup) = (self.taskbar, self.strip_popup);
         let child = |bar: HWND| (if bar == taskbar { !popup } else { hides }) && !segmented(bar);
         let split = self.split_docked();
         let monitors = sections::Monitors::now();
@@ -3640,6 +3661,10 @@ impl App {
     /// clock is held by the clock too from now on, and so goes along with it. The places of earlier
     /// versions are gone through once, together with those of the widgets that are away.
     fn dock_rows(&mut self) {
+        // Explorer's saved places must not be migrated against a Dock island.
+        if self.rusty.is_some() {
+            return;
+        }
         let left = |lay: &Layout| lay.side == SIDE_FREE && lay.dock == 0 && lay.free_x >= 0;
         let once = !self.docked && batteryhub::util::reg_get_dword(SETTINGS_KEY, DOCKED).is_none();
         self.docked |= !once;
@@ -3738,7 +3763,7 @@ impl App {
         }
         let widgets = std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied());
         let new: Vec<(HWND, i32)> = widgets
-            .filter(|&(bar, h)| !h.0.is_null() && !self.follows_main(bar) && !self.stands_with_main(h))
+            .filter(|&(bar, h)| !h.0.is_null() && !self.on_dock(h) && !self.follows_main(bar) && !self.stands_with_main(h))
             .filter(|&(_, h)| {
                 let lay = self.saved_layout_of(h);
                 lay.side == SIDE_FREE && lay.width == 0
@@ -4946,6 +4971,16 @@ impl App {
         !self.mirroring && bar != self.taskbar
     }
 
+    // A hidden Dock can lie outside the virtual desktop. Use its saved
+    // identity there too, so a look never gets written to the Widgets root.
+    fn widget_key(&self, bar: HWND) -> String {
+        format!("{SETTINGS_KEY}\\Widgets\\{}", self.monitor_for(bar).replace(['\\', '/'], "#"))
+    }
+
+    fn copy_layout(&self, bar: HWND) -> Layout {
+        load_layout_at(&self.widget_key(bar), &self.main_look()).unwrap_or_else(|| self.main_layout())
+    }
+
     /// The device widget (a copy) on the taskbar `bar` of another monitor.
     fn widget_strip(&self, bar: HWND) -> Option<HWND> {
         self.mirrors.iter().chain(self.parked.iter()).find(|m| m.0 == bar).map(|m| m.1)
@@ -4972,9 +5007,10 @@ impl App {
             Some(w) if self.own_bar(bar) => {
                 let mut lay = self.saved_layout_of(w);
                 f(&mut lay.look);
-                save_layout(&widget_key(bar), &lay);
-                settings::set_order(&widget_key(bar), &lay.order);
-                save_look(&widget_key(bar), &lay.look, &also);
+                let key = self.widget_key(bar);
+                save_layout(&key, &lay);
+                settings::set_order(&key, &lay.order);
+                save_look(&key, &lay.look, &also);
                 if let Some(v) = self.view_mut(w) {
                     v.lay = Some(lay);
                 }
@@ -4985,9 +5021,10 @@ impl App {
                     let copies: Vec<(HWND, HWND)> = self.mirrors.iter().chain(self.parked.iter()).copied().collect();
                     for (bar, w) in copies {
                         let lay = self.saved_layout_of(w);
-                        save_layout(&widget_key(bar), &lay);
-                        settings::set_order(&widget_key(bar), &lay.order);
-                        save_look(&widget_key(bar), &lay.look, &also);
+                        let key = self.widget_key(bar);
+                        save_layout(&key, &lay);
+                        settings::set_order(&key, &lay.order);
+                        save_look(&key, &lay.look, &also);
                         if let Some(v) = self.view_mut(w) {
                             v.lay = Some(lay);
                         }
@@ -5068,7 +5105,7 @@ impl App {
 
     /// Registry key of the place of the sensors' widget on `bar`.
     fn sensor_key(&self, bar: HWND) -> String {
-        if self.own_bar(bar) { format!("{}\\Sensors", widget_key(bar)) } else { format!("{SETTINGS_KEY}\\Sensors") }
+        if self.own_bar(bar) { format!("{}\\Sensors", self.widget_key(bar)) } else { format!("{SETTINGS_KEY}\\Sensors") }
     }
 
     /// Place and order of the sensors' widget on `bar` (next to the clock until moved).
@@ -5106,6 +5143,7 @@ impl App {
     fn spots_on(&self, bar: HWND, me: Option<HWND>) -> Vec<(HWND, Spot)> {
         let widgets = std::iter::once((self.taskbar, self.strip)).chain(self.mirrors.iter().chain(&self.sensor_strips).copied()).filter(|m| m.0 == bar).map(|m| m.1);
         widgets
+            .filter(|&h| !self.on_dock(h))
             .filter_map(|h| {
                 let (v, lay) = (self.view(h)?, self.saved_layout_of(h));
                 let there = Some(h) == me || !v.gone && !float::is_out(self, h);
@@ -5271,7 +5309,7 @@ impl App {
             return lay;
         }
         if self.own_layout(strip) {
-            return load_layout(self.bar_of(strip), &self.main_look()).unwrap_or_else(|| self.main_layout());
+            return self.copy_layout(self.bar_of(strip));
         }
         self.main_layout()
     }
@@ -5293,6 +5331,10 @@ impl App {
 
     /// change_layout without showing it yet.
     fn note_layout(&mut self, strip: HWND, save: bool, f: impl FnOnce(&mut Layout)) {
+        if self.on_dock(strip) {
+            self.note_dock_layout(strip, save, f);
+            return;
+        }
         // One that stands elsewhere for lack of room: what the user set is changed, not that.
         self.fell_right.borrow_mut().remove(&(strip.0 as isize));
         // (Its saved place, not where it has slid to while a device is away.)
@@ -5318,8 +5360,9 @@ impl App {
         } else if self.own_layout(strip) {
             let bar = self.bar_of(strip);
             if save {
-                save_layout(&widget_key(bar), &lay);
-                settings::set_order(&widget_key(bar), &lay.order);
+                let key = self.widget_key(bar);
+                save_layout(&key, &lay);
+                settings::set_order(&key, &lay.order);
             }
             let reorder = lay.order != before.order;
             if let Some(v) = self.view_mut(strip) {
@@ -5395,6 +5438,10 @@ impl App {
     fn move_ticked(&mut self, strip: HWND, side: Option<u32>) {
         let list = self.ticked_widgets(self.bar_of(strip));
         let Some(side) = side else {
+            // A Dock strip cannot join a block dragged along Explorer's taskbar.
+            if list.len() > 1 && list.iter().any(|&h| self.on_dock(h)) {
+                return;
+            }
             let Some(&first) = list.first() else { return };
             let mut at = 0;
             let mates: Vec<(HWND, i32)> = list
@@ -5426,11 +5473,15 @@ impl App {
         if strip.0.is_null() || self.strip_vertical(strip) {
             return;
         }
-        let before = self.layout_of(strip);
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        if self.on_dock(strip) {
+            self.begin_dock_move(strip, pt);
+            return;
+        }
+        let before = self.layout_of(strip);
         let bar = self.bar_of(strip);
         let (rc, pt) = (rect_on(bar, strip), point_on(bar, pt));
         // Held where the mouse is on it, or by its middle (the menu was elsewhere).
@@ -5441,6 +5492,7 @@ impl App {
         self.moving_on = Some(bar);
         self.moving_from = std::iter::once((self.taskbar, self.strip))
             .chain(self.mirrors.iter().chain(&self.sensor_strips).copied())
+            .filter(|&(_, h)| !self.on_dock(h))
             // A widget hidden for lack of room (its size stays) takes none, so it is not counted.
             .filter(|&(b, h)| b == bar && !float::is_out(self, h) && (h == strip || unsafe { IsWindowVisible(h).as_bool() }) && self.view(h).is_some_and(|v| v.size.cx > 0))
             .filter_map(|(_, h)| self.widget_rect(bar, h).map(|r| (h, r.0, r.2 - r.0, self.layout_of(h))))
@@ -5497,6 +5549,10 @@ impl App {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
+        }
+        if self.on_dock(strip) {
+            self.move_dock_strip(strip, pt.x - grab, false);
+            return;
         }
         if float::detach(self, strip, pt) {
             return;
@@ -5567,9 +5623,13 @@ impl App {
     }
 
     fn end_move(&mut self, keep: bool) {
-        let Some((strip, _, _)) = self.moving.take() else { return };
+        let Some((strip, _, before)) = self.moving.take() else { return };
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        if self.on_dock(strip) {
+            self.end_dock_move(strip, before, keep);
+            return;
         }
         let bar = self.bar_of(strip);
         let all = std::mem::take(&mut self.moving_from);
@@ -6129,6 +6189,9 @@ impl App {
     /// when the taskbar cannot host it right now: no taskbar / notification area (Explorer is
     /// restarting or uses an unknown layout), or a vertical taskbar.
     fn ensure_strip(&mut self) -> bool {
+        if let Some(dock) = self.rusty {
+            return self.ensure_rusty_strip(dock);
+        }
         unsafe {
             // The strip is only valid while it still is a window and a child of a live taskbar; a
             // handle that outlived Explorer can be reused by an unrelated window.
@@ -6239,7 +6302,8 @@ impl App {
     fn tick(&mut self) {
         batteryhub::addons::journal::tidy();
         self.bedtime_step();
-        if !self.use_tray_space || self.icons_mode || self.primary_hidden || self.vertical {
+        self.sync_rustyfiles();
+        if self.rusty.is_some() || !self.use_tray_space || self.icons_mode || self.primary_hidden || self.vertical {
             self.tray_space.clear(self.main);
         }
         if std::env::var_os("BH_FORCE_FALLBACK").is_some() {
@@ -6288,9 +6352,12 @@ impl App {
 
     /// Every widget leaves an auto-hiding taskbar's screen edge to the taskbar.
     fn keep_reveal_edges(&self) {
+        if self.rusty.is_some() && self.sensor_strips.is_empty() {
+            return;
+        }
         let hides = taskbar_autohides();
         for &(bar, strip) in std::iter::once(&(self.taskbar, self.strip)).chain(&self.mirrors).chain(&self.parked).chain(&self.sensor_strips) {
-            if !strip.0.is_null() {
+            if !strip.0.is_null() && !self.on_dock(strip) {
                 keep_reveal_edge(bar, strip, hides);
             }
         }
@@ -6364,8 +6431,7 @@ impl App {
     // ---- other monitors ("Show widget on") -----------------------------------------------------
 
     /// Keeps one copy of the strip on the taskbar of each extra monitor the user chose (left to
-    /// right), next to that taskbar's clock. Taskbars of other monitors exist only when Windows
-    /// shows the taskbar on all displays.
+    /// right). RustyFiles supplies its own list when Explorer's taskbars are hidden.
     fn sync_mirrors(&mut self) {
         // A menu opened on a copy owns that strip too: keep the copies as they are until it closes.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -6376,11 +6442,15 @@ impl App {
             self.mirrors_ready = true;
             return;
         }
-        let (bars, hide_primary) = self.chosen_bars();
+        let all_bars = self.other_bars();
+        let (bars, hide_primary) = self.select_bars(&all_bars);
+        // The set of devices rendered on each screen depends on all the
+        // active copies, including when the last secondary Dock goes away.
+        let selection_changed = self.rusty.is_some() && (self.primary_hidden != hide_primary || self.mirrors.len() != bars.len());
         self.set_primary_hidden(hide_primary);
         // The notification bell or a longer date moves every taskbar's clock: check the Windows 11
         // secondary taskbars again when the main taskbar's notification area changes.
-        if !bars.is_empty() {
+        if self.rusty.is_none() && !bars.is_empty() {
             unsafe {
                 if let Ok(tray) = FindWindowExW(Some(self.taskbar), None, w!("TrayNotifyWnd"), None) {
                     let mut tr = RECT::default();
@@ -6394,24 +6464,37 @@ impl App {
         }
         // Drop copies whose taskbar is gone or no longer wanted.
         let sensors = self.sensor_strips.clone();
-        let all_bars = secondary_taskbars();
         // A taskbar that hides itself moves its children with its animation; a popup over it came up
         // late and lingered (#901, PR #902).
-        let hides = taskbar_autohides();
+        let dock_owner = self.rusty.map(|_| self.main);
+        let hides = dock_owner.is_none() && taskbar_autohides();
         let child = |bar: HWND| hides && !segmented(bar);
-        let usable = |bar: HWND, strip: HWND| strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar));
-        let create = |bar: HWND| if child(bar) { create_strip(bar) } else { create_copy(bar) };
+        let usable = |bar: HWND, strip: HWND| match dock_owner {
+            Some(main) => strip_on(main, strip, false),
+            None => strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar)),
+        };
+        let create = |bar: HWND| if child(bar) { create_strip(bar) } else { create_copy(dock_owner.unwrap_or(bar)) };
         let mut keep = Vec::new();
         for (bar, strip) in std::mem::take(&mut self.mirrors) {
             if bars.contains(&bar) && usable(bar, strip) {
                 keep.push((bar, strip));
             } else if all_bars.contains(&bar) && usable(bar, strip) {
                 // No longer wanted on that monitor: pops out, then waits hidden for its return.
-                if unsafe { IsWindowVisible(strip).as_bool() } {
+                if dock_owner.is_some() {
+                    self.retire_dock_copy(strip);
+                    unsafe {
+                        let _ = ShowWindow(strip, SW_HIDE);
+                    }
+                } else if unsafe { IsWindowVisible(strip).as_bool() } {
                     self.start_pop(strip, true);
                 }
                 self.parked.push((bar, strip));
             } else if is_our_strip(strip) {
+                if dock_owner.is_some() {
+                    self.retire_dock_copy(strip);
+                    self.views.remove(&(strip.0 as isize));
+                    self.forget_room(bar);
+                }
                 unsafe {
                     let _ = DestroyWindow(strip);
                 }
@@ -6423,6 +6506,10 @@ impl App {
             if all_bars.contains(&bar) && usable(bar, strip) {
                 self.parked.push((bar, strip));
             } else if is_our_strip(strip) {
+                if dock_owner.is_some() {
+                    self.views.remove(&(strip.0 as isize));
+                    self.forget_room(bar);
+                }
                 self.mirror_in.retain(|(h, _, _)| *h != strip);
                 unsafe {
                     let _ = DestroyWindow(strip);
@@ -6457,7 +6544,7 @@ impl App {
                 added = true;
             }
         }
-        if added {
+        if added || selection_changed {
             self.paint(); // their own render, for their own taskbars
         }
         // Stray copies (e.g. left by an Explorer restart): our popups not in either list.
@@ -6499,13 +6586,16 @@ impl App {
     /// Taskbars of other monitors that show a copy of the widget, and whether the main taskbar's
     /// strip is hidden (the widget is shown only on one other monitor that is connected).
     fn chosen_bars(&self) -> (Vec<HWND>, bool) {
-        let others = secondary_taskbars();
+        self.select_bars(&self.other_bars())
+    }
+
+    fn select_bars(&self, others: &[HWND]) -> (Vec<HWND>, bool) {
         match self.choice.as_str() {
-            "all" => (others, false),
+            "all" => (others.to_vec(), false),
             "main" => (Vec::new(), false),
             id => {
-                let ids: Vec<String> = others.iter().map(|b| monitor_id(*b)).collect();
-                match find_monitor(&monitor_id(self.taskbar), &ids, id) {
+                let ids: Vec<String> = others.iter().map(|b| self.monitor_for(*b)).collect();
+                match find_monitor(&self.monitor_for(self.taskbar), &ids, id) {
                     Some(SelectedMonitor::Other(i)) => (vec![others[i]], true),
                     Some(SelectedMonitor::Main) | None => (Vec::new(), false),
                 }
@@ -6515,6 +6605,14 @@ impl App {
 
     /// Hides the main taskbar's strip while the widget is shown only on another monitor.
     fn set_primary_hidden(&mut self, hide: bool) {
+        if self.rusty.is_some() {
+            if self.primary_hidden != hide {
+                self.primary_hidden = hide;
+                self.hide_tip();
+                self.place();
+            }
+            return;
+        }
         if self.strip.0.is_null() {
             self.primary_hidden = hide;
             return;
@@ -6578,6 +6676,14 @@ impl App {
     /// Places copy `i`; when that shows it (new, or hidden until now) it pops in with fresh content.
     fn place_mirror_at(&mut self, i: usize) -> bool {
         let (bar, strip) = self.mirrors[i];
+        if self.rusty.is_some() {
+            if !MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(dock) = self.dock_on(bar)
+            {
+                self.place_rusty_strip(strip, dock);
+            }
+            return false;
+        }
         self.place_widget(bar, strip)
     }
 
@@ -7228,6 +7334,7 @@ impl App {
         // The strip owns the open menu; hiding, popping or moving it now dismisses the menu and
         // leaves the widget apparently off until the next placement tick brings it back.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            self.keep_dock_visible();
             return;
         }
         float::sync(self);
@@ -7241,6 +7348,10 @@ impl App {
                     let _ = ShowWindow(self.strip, SW_HIDE);
                 }
             }
+            return;
+        }
+        if let Some(dock) = self.rusty {
+            self.place_rusty_strip(self.strip, dock);
             return;
         }
         // Behind a full-screen program it stays as it is, like the other widgets (place_widget).
@@ -8620,6 +8731,9 @@ impl App {
 
     /// `settled`: Windows' hover time ran out with the mouse still on the strip.
     fn hover_at(&mut self, on: HWND, x: i32, y: i32, settled: bool) {
+        if self.on_dock(on) && rustyfiles::waiting_for_menu(on) {
+            return;
+        }
         // While a widget is dragged another one passing under the mouse makes Windows report that
         // the mouse left: its card opened then and the drag lagged behind the mouse.
         if MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || self.moving.is_some() {
@@ -9367,6 +9481,7 @@ impl App {
     fn widgets_on(&self, bar: HWND) -> Vec<(HWND, i32, i32)> {
         let mut list: Vec<(HWND, i32, i32)> = std::iter::once((self.taskbar, self.strip))
             .chain(self.mirrors.iter().chain(&self.sensor_strips).copied())
+            .filter(|&(_, h)| !self.on_dock(h))
             .filter(|&(b, h)| b == bar && unsafe { IsWindowVisible(h).as_bool() } && self.view(h).is_some_and(|v| v.size.cx > 1 && !v.vertical))
             .filter_map(|(_, h)| self.widget_rect(bar, h).map(|r| (h, r.0, r.2 - r.0)))
             .collect();
@@ -10554,7 +10669,7 @@ impl App {
         settings::ORDER_LOCKED.store(self.lock_order, std::sync::atomic::Ordering::Relaxed);
         self.hide_empty = batteryhub::util::reg_get_dword(SETTINGS_KEY, "HideWhenEmpty").unwrap_or(0) != 0;
         // Each device is a widget of its own on the taskbar (but one, which keeps the devices' widget).
-        self.split_devices = batteryhub::util::reg_get_dword(SETTINGS_KEY, "SplitDevices").unwrap_or(1) != 0;
+        self.split_devices = self.rusty.is_none() && batteryhub::util::reg_get_dword(SETTINGS_KEY, "SplitDevices").unwrap_or(1) != 0;
         self.split_home = batteryhub::util::reg_get_string(SETTINGS_KEY, "SplitHome").filter(|k| !k.is_empty());
         self.offset_y = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffsetY").unwrap_or(0) as i32;
         self.background = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetBackground").unwrap_or(0) != 0;
@@ -10765,9 +10880,14 @@ fn recent_releases() -> Vec<(String, String)> {
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if asked.is_none_or(|at| at.elapsed() > again) {
         *asked = Some(Instant::now());
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg("--releases").spawn();
-        }
+        // Even creating the helper can block the UI thread on first launch.
+        drop(asked);
+        #[cfg(not(test))]
+        let _ = std::thread::Builder::new().spawn(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--releases").spawn();
+            }
+        });
     }
     list
 }
@@ -11529,7 +11649,11 @@ fn monitor_id(bar: HWND) -> String {
 
 /// "Display 2 (left)": the number Windows gives the display and where it is next to the main one.
 fn monitor_label(bar: HWND) -> String {
-    let Some(mi) = monitor_info(bar) else { return tr("Other monitor") };
+    label_for(monitor_info(bar))
+}
+
+fn label_for(info: Option<MONITORINFOEXW>) -> String {
+    let Some(mi) = info else { return tr("Other monitor") };
     let device = batteryhub::util::from_wide(&mi.szDevice);
     let mut label = match device.find("DISPLAY") {
         Some(i) => trf("Display {number}", &[("number", &device[i + 7..])]),
@@ -12042,8 +12166,12 @@ unsafe fn show_menu(from: Option<HWND>) {
     };
     let mut guard = Some(guard);
     let mut bookmark = None;
-    let mut origin = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut origin) };
+    let press = if float::has_menu_target() { None } else { from.and_then(rustyfiles::take_press) };
+    let origin = press.map(|p| p.origin).unwrap_or_else(|| {
+        let mut pos = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pos) };
+        pos
+    });
     loop {
         bookmark = unsafe { show_menu_once(from, &mut guard, origin, bookmark, None) };
         if bookmark.is_none() {
@@ -12064,6 +12192,11 @@ unsafe fn show_menu_once(
     unsafe {
         use std::rc::Rc;
 
+        let dock_target = if panel.is_none() && !float::has_menu_target() {
+            from.and_then(|h| with_app(|a| a.dock_for(h).map(|d| (h, d))).flatten())
+        } else {
+            None
+        };
         let (main, taskbar, devices) = with_app(|a| {
             if panel.is_none() {
                 batteryhub::dpi_inline::close();
@@ -12071,6 +12204,9 @@ unsafe fn show_menu_once(
                 if a.card_anim.visible { a.finish_card(); }
             }
             a.menu_on = from.filter(|h| a.view(*h).is_some()).unwrap_or(a.strip);
+            if panel.is_some() {
+                a.menu_on = a.settings_strip(a.menu_on);
+            }
             // The devices, then the add-ons' readings.
             let bar = a.bar_of(a.menu_on);
             // An add-on's own device has its add-on submenu below, not one here.
@@ -12080,16 +12216,20 @@ unsafe fn show_menu_once(
             let drawn_only: Vec<DeviceStatus> = a.readings().into_iter().filter(|d| d.kind == DeviceKind::Speaker && !readings.iter().any(|r| r.key == d.key)).collect();
             readings.extend(drawn_only.into_iter().map(|d| DeviceStatus { kind: DeviceKind::Reading, level_text: "\u{2014}".into(), ..d }));
             devices.extend(sensor_rows(readings, &a.sensor_layout(bar).order));
-            let movable: Vec<_> = devices.iter().map(|d| (d.key.clone(), a.can_move(d))).map(|(k, (b, o))| (k, b, o)).collect();
-            *settings::MOVABLE.lock().unwrap_or_else(|e| e.into_inner()) = movable;
+            if dock_target.is_none() {
+                let movable: Vec<_> = devices.iter().map(|d| (d.key.clone(), a.can_move(d))).map(|(k, (b, o))| (k, b, o)).collect();
+                *settings::MOVABLE.lock().unwrap_or_else(|e| e.into_inner()) = movable;
+            }
             (a.main, a.taskbar, devices)
         })
         .unwrap_or_default();
         // Known connections that are off now: they can be joined too (#818).
-        let off: Vec<DeviceStatus> = with_app(|a| {
-            a.dashboard_devices().into_iter().map(|d| d.0).filter(|d| !d.connected && !a.devices.contains_key(&d.key)).collect()
-        })
-        .unwrap_or_default();
+        let off: Vec<DeviceStatus> = if dock_target.is_some() {
+            Vec::new()
+        } else {
+            with_app(|a| a.dashboard_devices().into_iter().map(|d| d.0).filter(|d| !d.connected && !a.devices.contains_key(&d.key)).collect())
+                .unwrap_or_default()
+        };
         let devices = Rc::new(devices);
         let off = Rc::new(off);
         // The clicked taskbar widget's add-on rows and lock share the ordinary menu.
@@ -12155,11 +12295,16 @@ unsafe fn show_menu_once(
             // One submenu per device: dashboard, history, statistics, rename and its warnings. A single device needs no
             // section.
             let (device_menu, widget_menu) = (section(devices.iter().filter(|d| !d.is_system()).count() > 1), section(true));
-            let default_previews = settings::append_device_menus(device_menu, widget_menu, devices, off, SETTINGS_KEY, &renamed, &hidden, vertical, icons);
-            if short {
-                panel_settings::quick_actions(device_menu, icons);
-                panel_settings::quick_actions(widget_menu, icons);
-            }
+            let default_previews = if dock_target.is_some() {
+                settings::append_quick_device_menus(device_menu, widget_menu, devices, SETTINGS_KEY, &hidden, icons, panel_settings::DEVICE_LINKS)
+            } else {
+                let previews = settings::append_device_menus(device_menu, widget_menu, devices, off, SETTINGS_KEY, &renamed, &hidden, vertical, icons);
+                if short {
+                    panel_settings::quick_actions(device_menu, icons);
+                    panel_settings::quick_actions(widget_menu, icons);
+                }
+                previews
+            };
             attach(device_menu, "Devices", ui::glyph::USB, icons);
             attach(widget_menu, "Widgets", ui::glyph::VIEW, icons);
             if !short && !devices.is_empty() {
@@ -12222,12 +12367,15 @@ unsafe fn show_menu_once(
             let (background, compact) = (look.background, look.compact);
             let (hide_sign, small_sign) = with_app(|a| (a.hide_sign, a.small_sign)).unwrap_or_default();
             // The settings of the widget the menu was opened on (its own with "Mirror other widgets" off).
-            let (target, lay, mirroring, lock_order) =
-                with_app(|a| (a.menu_on, a.layout_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
+            let (target, lay, mirroring, lock_order) = with_app(|a| (a.menu_on, a.position_of(a.menu_on), a.mirroring, a.lock_order)).unwrap_or_default();
             let (offset, offset_y, align_left) = (lay.offset, lay.offset_y, lay.side != SIDE_RIGHT);
-            let others: Vec<(String, String)> =
-                secondary_taskbars().into_iter().take(ID_MONITOR_GONE - ID_MONITOR_FIRST).map(|b| (monitor_id(b), monitor_label(b))).collect();
-            let languages = batteryhub::i18n::available();
+            // Only the Settings panel uses the monitor and language pickers.
+            let others: Vec<(String, String)> = if short {
+                Vec::new()
+            } else {
+                with_app(|a| a.other_monitors()).unwrap_or_default()
+            };
+            let languages = if short { Vec::new() } else { batteryhub::i18n::available() };
             // Widget: how and where the strip looks (#520).
             if panel.is_some() && let Ok(widget) = CreatePopupMenu() {
                 ui::MenuIcons::check_or_icon(widget);
@@ -12259,6 +12407,8 @@ unsafe fn show_menu_once(
                     &windows::core::HSTRING::from(batteryhub::i18n::trf("Animation speed without focus: {n} FPS (click to change)", &[("n", &BACKGROUND_FPS.load(std::sync::atomic::Ordering::Relaxed).to_string())])),
                 );
                 icons.set(widget, ID_BACKGROUND_FPS as u32, false, ui::glyph::SETTINGS);
+                let dock_active = with_app(|a| a.on_dock(target)).unwrap_or(false);
+                let native_only = if dock_active { MF_GRAYED } else { MF_ENABLED };
                 let _ = AppendMenuW(
                     widget,
                     MF_STRING | check(icons_mode),
@@ -12268,7 +12418,7 @@ unsafe fn show_menu_once(
                 icons.set(widget, ID_ICONS_MODE as u32, false, ui::glyph::TRAY);
                 let _ = AppendMenuW(
                     widget,
-                    MF_STRING | check(background),
+                    MF_STRING | native_only | check(background && !dock_active),
                     ID_BACKGROUND,
                     &windows::core::HSTRING::from(tr("Background behind taskbar text (for translucent taskbars)")),
                 );
@@ -12288,8 +12438,8 @@ unsafe fn show_menu_once(
                     let left_ok = if vertical_bar { MF_GRAYED } else { MF_ENABLED };
                     let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_ICONS, &windows::core::HSTRING::from(tr("Next to the icons")));
                     let _ = AppendMenuW(sub, MF_STRING | left_ok, ID_SIDE_LEFT, &windows::core::HSTRING::from(side_name("Left")));
-                    // Right before the taskbar icons: only when they are centred.
-                    let before_ok = if vertical_bar || !taskbar_centred() { MF_GRAYED } else { MF_ENABLED };
+                    // The Dock's app group is independent of Explorer's alignment.
+                    let before_ok = if vertical_bar || (!dock_active && !taskbar_centred()) { MF_GRAYED } else { MF_ENABLED };
                     let _ = AppendMenuW(sub, MF_STRING | before_ok, ID_SIDE_BEFORE, &windows::core::HSTRING::from(tr("Before the icons")));
                     let on = match side_of(&lay) {
                         _ if vertical_bar => Some(ID_SIDE_RIGHT),
@@ -12346,7 +12496,7 @@ unsafe fn show_menu_once(
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                     let _ = AppendMenuW(
                         sub,
-                        MF_STRING | if vertical_bar { MF_GRAYED } else { MF_ENABLED },
+                        MF_STRING | if vertical_bar || (dock_active && lock_order) { MF_GRAYED } else { MF_ENABLED },
                         ID_POSITION_MOVE,
                         &windows::core::HSTRING::from(tr("Change position (move it, then click)")),
                     );
@@ -12397,7 +12547,7 @@ unsafe fn show_menu_once(
                     let checked = match choice.as_str() {
                         "all" => ID_MONITOR_ALL,
                         "main" => ID_MONITOR_MAIN,
-                        id => match find_monitor(&monitor_id(taskbar), &ids, id) {
+                        id => match find_monitor(&with_app(|a| a.monitor_for(taskbar)).unwrap_or_default(), &ids, id) {
                             Some(SelectedMonitor::Main) => ID_MONITOR_MAIN,
                             Some(SelectedMonitor::Other(i)) => ID_MONITOR_FIRST + i,
                             None => ID_MONITOR_GONE,
@@ -12438,9 +12588,12 @@ unsafe fn show_menu_once(
                     let _ = AppendMenuW(sub, MF_STRING | grey, ID_UNLINK_ALL, &windows::core::HSTRING::from(tr("Untick all")));
                     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                     let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &windows::core::HSTRING::from(tr("Move the ticked ones to:")));
+                    let dock_devices = dock_active && ticked.iter().any(|t| t == DEVICES);
                     for (n, (side, label)) in MOVE_TICKED.iter().enumerate() {
-                        // As in "Position": only on a horizontal taskbar, "before" with centred icons.
-                        let ok = !ticked.is_empty() && !vertical_bar && (*side != Some(SIDE_BEFORE) || taskbar_centred());
+                        let ok = !ticked.is_empty()
+                            && !vertical_bar
+                            && (*side != Some(SIDE_BEFORE) || dock_devices || taskbar_centred())
+                            && (side.is_some() || !dock_devices || (ticked.len() == 1 && !lock_order));
                         let _ = AppendMenuW(sub, MF_STRING | if ok { MF_ENABLED } else { MF_GRAYED }, ID_MOVE_TICKED_FIRST + n, &windows::core::HSTRING::from(side_name(label)));
                     }
                     let n = GetMenuItemCount(Some(widget));
@@ -12920,11 +13073,12 @@ unsafe fn show_menu_once(
                     with_app(|a| {
                         // Turning it off: every copy starts from the main widget's place and order.
                         if !on {
+                            a.unmirror_docks();
                             let lay = a.main_layout();
                             let bars: Vec<HWND> = a.mirrors.iter().chain(a.parked.iter()).map(|m| m.0).collect();
                             for bar in bars {
-                                if load_layout(bar, &lay.look).is_none() {
-                                    let key = widget_key(bar);
+                                let key = a.widget_key(bar);
+                                if load_layout_at(&key, &lay.look).is_none() {
                                     save_layout(&key, &lay);
                                     settings::set_order(&key, &lay.order);
                                 }
@@ -13279,14 +13433,16 @@ unsafe fn show_menu_once(
             return None;
         }
         let theme = menu_surface(menu_theme());
-        let mut icons = ui::MenuIcons::new(main, theme.dark);
+        let mut icons = if dock_target.is_some() { ui::MenuIcons::owner_drawn() } else { ui::MenuIcons::new(main, theme.dark) };
         if let Ok(menu) = CreatePopupMenu() {
             let entries = Rc::new(RefCell::new(populate(menu, &mut icons)));
             // With an auto-hiding taskbar the menu belongs to the strip under the cursor (a child of
             // the taskbar): the taskbar then stays the active window and stays shown while the menu
             // is open. Owned by our own window instead, the taskbar hid as soon as the mouse left it
             // for the menu, and took the menu with it.
-            let mut owner = menu_owner(main, from);
+            // A RustyFiles strip is a popup owned by main. Its menu has no
+            // dependency on Explorer, AppBar state or a game's taskbar.
+            let mut owner = if let Some((strip, _)) = dock_target { strip } else { menu_owner(main, from) };
             // The window to activate: the taskbar itself for the strip inside it (a child window can't
             // be the foreground window). With nothing active, StartAllBack's auto-hide hid the
             // taskbar as soon as the mouse left it for the menu and activated its own edge window,
@@ -13297,7 +13453,7 @@ unsafe fn show_menu_once(
             // as the game is active, and the menu went with it (the click only refreshed the card).
             // Our own window owns the menu then, and takes the focus from the game's thread.
             let bar = with_app(|a| a.bar_of(from.unwrap_or(a.strip))).unwrap_or(taskbar);
-            let over_game = menu_over_game(full_screen_app_running(), menu_covering_window(bar));
+            let over_game = dock_target.is_none() && menu_over_game(full_screen_app_running(), menu_covering_window(bar));
             let mut foreground = false;
             if over_game {
                 owner = main;
@@ -13331,15 +13487,27 @@ unsafe fn show_menu_once(
                     Some(refreshed)
                 }
             });
-            let bounds = taskbar_target.and_then(|_| {
-                let mut rect = RECT::default();
-                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                (GetWindowRect(bar, &mut rect).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info).as_bool())
-                    .then_some((rect, info.rcMonitor))
+            let bounds = dock_target.map(|(strip, dock)| dock.menu_bounds(strip)).or_else(|| {
+                taskbar_target.and_then(|_| {
+                    let mut rect = RECT::default();
+                    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    (GetWindowRect(bar, &mut rect).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info).as_bool())
+                        .then_some((rect, info.rcMonitor))
+                })
             });
+            let watch = dock_target.map(|(strip, dock)| rustyfiles::MenuWatch::start(main, strip, dock));
+            let initial = bookmark.is_none();
             let started = Instant::now();
-            let (mut cmd, mut reopen, input) = menu_session::track(menu, owner, origin, bounds, bookmark, update.clone());
+            let (mut cmd, mut reopen, input) = menu_session::track(menu, owner, origin, bounds, bookmark, update.clone(), dock_target.is_some());
             let elapsed = started.elapsed();
+            // A foreground change can cancel the first tracking loop before
+            // Windows paints any rows. Never reopen a menu the user dismissed.
+            if initial && reopen.is_none() && watch.as_ref().is_some_and(|w| w.retry(cmd, input, elapsed)) {
+                let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = SetForegroundWindow(owner);
+                (cmd, reopen, _) = menu_session::track(menu, owner, origin, bounds, None, update.clone(), true);
+            }
+            drop(watch);
             let retry = reopen.is_none() && retry_game_menu(over_game, false, cmd, elapsed, input);
             if over_game {
                 batteryhub::applog::info("menu", &format!("game path=main foreground={foreground} duration_ms={} reopened={retry}", elapsed.as_millis()));
@@ -13348,7 +13516,7 @@ unsafe fn show_menu_once(
                 // Do not call after_menu between attempts: it would reopen the hover card.
                 foreground = take_foreground(main);
                 let started = Instant::now();
-                (cmd, reopen, _) = menu_session::track(menu, owner, origin, bounds, None, update);
+                (cmd, reopen, _) = menu_session::track(menu, owner, origin, bounds, None, update, false);
                 batteryhub::applog::info("menu", &format!("game path=retry foreground={foreground} duration_ms={} reopened=false", started.elapsed().as_millis()));
             }
             let bookmark = reopen.or_else(|| {
@@ -13356,13 +13524,19 @@ unsafe fn show_menu_once(
                     .then(|| menu_session::Bookmark::for_submenu(menu, cmd)).flatten()
             });
             drop(modern);
-            let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(if dock_target.is_some() { owner } else { main }), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             if bookmark.is_none() {
                 drop(guard.take());
                 with_app(|a| {
                     a.hide_tip();
-                    if resume_hover_after_menu(over_game, MENU_WANTED.load(std::sync::atomic::Ordering::SeqCst) != 0) { a.after_menu(); }
+                    if resume_hover_after_menu(over_game, MENU_WANTED.load(std::sync::atomic::Ordering::SeqCst) != 0) {
+                        if dock_target.is_some() {
+                            rustyfiles::pause_card(main);
+                        } else {
+                            a.after_menu();
+                        }
+                    }
                 });
             }
             // The widgets do not move under an open menu (see `place`). Between this menu and the
@@ -15197,7 +15371,11 @@ unsafe fn handle_menu_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> b
             }
             let item = unsafe { &*ptr };
             let opacity = menu_session::check_opacity(hwnd, HMENU(item.hwndItem.0), item.itemID);
-            ui::draw_menu_item(hwnd, item, opacity)
+            let drawn = ui::draw_menu_item(hwnd, item, opacity);
+            if drawn {
+                rustyfiles::menu_drawn();
+            }
+            drawn
         }
         _ => false,
     }
@@ -15212,6 +15390,7 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_INITMENUPOPUP => {
+                with_app(|a| a.keep_dock_visible());
                 menu_session::popup_opened(hwnd, wp);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -15263,13 +15442,40 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 });
                 LRESULT(0)
             }
+            // Only the standalone Dock strip opens on the press. Returning
+            // from the button handler before tracking also avoids nested
+            // synchronous messages during owner drawing.
+            WM_RBUTTONDOWN if with_app(|a| a.on_dock(hwnd)).unwrap_or(false) => {
+                if with_app(|a| a.moving.is_some()).unwrap_or(false) {
+                    with_app(|a| a.end_move(false));
+                    return LRESULT(0);
+                }
+                rustyfiles::request_menu(hwnd, lp);
+                LRESULT(0)
+            }
+            rustyfiles::OPEN_MENU => {
+                if rustyfiles::pending_for(hwnd) {
+                    if with_app(|a| a.on_dock(hwnd)).unwrap_or(false) && IsWindowVisible(hwnd).as_bool() {
+                        with_app(|a| a.end_drag());
+                        show_menu(Some(hwnd));
+                    } else {
+                        rustyfiles::take_press(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_OPEN_QUEUED_MENU => {
                 MENU_REOPEN_POSTED.store(false, std::sync::atomic::Ordering::SeqCst);
                 show_menu(Some(hwnd));
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                if MENU_REOPEN_POSTED.load(std::sync::atomic::Ordering::SeqCst) { return LRESULT(0); }
+                if with_app(|a| a.on_dock(hwnd)).unwrap_or(false) {
+                    return LRESULT(0);
+                }
+                if MENU_REOPEN_POSTED.load(std::sync::atomic::Ordering::SeqCst) {
+                    return LRESULT(0);
+                }
                 // Right-click while moving: back to where it was.
                 if with_app(|a| a.moving.is_some()).unwrap_or(false) {
                     with_app(|a| a.end_move(false));
@@ -15282,8 +15488,11 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_LBUTTONDOWN => {
                 with_app(|a| {
                     if a.moving.is_some() {
+                        a.finish_dock_step(hwnd, lp);
                         a.end_move(true);
                         a.drag_moved = true; // placing the widget is not a click on a device
+                    } else if a.on_dock(hwnd) {
+                        a.press_dock_strip(hwnd, lp);
                     } else {
                         a.start_drag(hwnd, (lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
                     }
@@ -15293,9 +15502,10 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_LBUTTONUP => {
                 let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
                 with_app(|a| {
-                    let moved = a.drag_moved;
+                    let moved = a.drag_moved || (a.on_dock(hwnd) && a.pull.is_some());
                     if a.pull.take().is_some() {
                         if a.moving.is_some() {
+                            a.finish_dock_step(hwnd, lp);
                             a.end_move(true);
                         } else {
                             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -15313,7 +15523,7 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     a.drag = None;
                     a.pull = None;
                     a.drag_moved = true;
-                    a.end_move(true);
+                    a.end_move(!a.on_dock(hwnd));
                 });
                 LRESULT(0)
             }
@@ -15477,6 +15687,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     one_version::watch(hwnd);
                 }
                 with_app(|a| match wp.0 {
+                    TIMER_RUSTY_MENU => a.keep_dock_visible(),
+                    TIMER_RUSTY_HOVER => rustyfiles::resume_card(a),
+                    TIMER_PLACE if a.rusty.is_some() && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) => a.keep_dock_visible(),
                     TIMER_POLL => {
                         if !a.game_pause(paused_for_game()) {
                             a.start_poll();
@@ -15653,6 +15866,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_FOREGROUND => {
                 float::front_changed();
                 with_app(|a| {
+                    if a.rusty.is_some() && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                        a.keep_dock_visible();
+                        return;
+                    }
                     a.check_tray_overflow();
                     if a.poll_skipped {
                         a.game_pause(paused_for_game());
@@ -15745,6 +15962,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_INITMENUPOPUP => {
+                with_app(|a| a.keep_dock_visible());
                 menu_session::popup_opened(hwnd, wp);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -16104,6 +16322,7 @@ fn main() {
             // BH_FORCE_FALLBACK (diagnostics): start with notification-area icons. Otherwise the
             // fallback is decided by tick() after FALLBACK_AFTER_TICKS, so a taskbar that is not
             // ready yet at sign-in does not make icons flash up for a second.
+            a.sync_rustyfiles();
             if std::env::var_os("BH_FORCE_FALLBACK").is_some() || a.icons_mode {
                 a.set_fallback(true);
             } else if a.ensure_strip() {
@@ -17021,6 +17240,7 @@ mod tests {
 
     #[test]
     fn queued_right_clicks_coalesce_into_one_non_mouse_message() {
+        let _serial = MENU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let first = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
             let second = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();

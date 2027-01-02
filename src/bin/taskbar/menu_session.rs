@@ -291,7 +291,15 @@ fn taskbar_anchor(origin: POINT, bar: RECT, monitor: RECT) -> (POINT, TRACK_POPU
 
 /// The first display follows the mouse. A restored popup opens without a second fade and
 /// uses WM_MENUCHAR's documented MNC_SELECT reply to follow its saved path.
-pub fn track(menu: HMENU, owner: HWND, origin: POINT, bounds: Option<(RECT, RECT)>, bookmark: Option<Bookmark>, update: Rc<UpdateMenu>) -> (usize, Option<Bookmark>, bool) {
+pub fn track(
+    menu: HMENU,
+    owner: HWND,
+    origin: POINT,
+    bounds: Option<(RECT, RECT)>,
+    bookmark: Option<Bookmark>,
+    update: Rc<UpdateMenu>,
+    instant: bool,
+) -> (usize, Option<Bookmark>, bool) {
     PRESSED.set(false);
     let restoring = bookmark.is_some();
     RESTORE.with(|slot| {
@@ -304,7 +312,7 @@ pub fn track(menu: HMENU, owner: HWND, origin: POINT, bounds: Option<(RECT, RECT
     });
     let (anchor, align) = bounds.map_or((origin, TPM_BOTTOMALIGN), |(bar, monitor)| taskbar_anchor(origin, bar, monitor));
     let mut flags = TPM_RETURNCMD | TPM_LEFTBUTTON | align;
-    if restoring {
+    if restoring || instant {
         flags |= TPM_NOANIMATION;
     }
     let hook = unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(filter_menu_input), None, GetCurrentThreadId()) }.ok();

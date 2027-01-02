@@ -34,6 +34,7 @@ pub(super) fn respond(hwnd: HWND, target: HWND) {
     }
     // Placing the widget waits while a menu is open: a new style changed its size, so place it now.
     drop(guard);
+    menu_wanted_now();
     if token != 0 {
         with_app(|a| a.tick());
     }

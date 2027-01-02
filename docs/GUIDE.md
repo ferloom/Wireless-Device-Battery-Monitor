@@ -226,10 +226,23 @@ The strip is a small layered window placed inside the taskbar, left of the notif
 | Situation | What BatteryHub does |
 |---|---|
 | Windows 11, Windows 10, ExplorerPatcher (also the small Windows 10 taskbar) | Strip next to the clock; on the Windows 10 layout the task buttons are narrowed so they never slide under it |
+| RustyFiles Dock at the bottom of a monitor | A transparent battery strip in a gap beside Start or the app buttons on each selected display. Each strip hides with its Dock. Turning off the Dock restores the Windows taskbar layout. |
 | Explorer restarts | Recreates exactly one strip on the new taskbar (stray strip windows are removed every second) |
 | Taskbar height, DPI or theme changes (e.g. after leaving full screen) | Re-renders the strip |
 | Vertical taskbar (left or right, Windows 11) | Strip as a column above the notification area; the hover card opens beside the taskbar |
 | Unknown Explorer layout, or the strip cannot be placed for 3 s | **One notification-area icon per device** (level drawn in the icon, a short tooltip and the same menu), back to the strip when possible |
+
+### RustyFiles Dock
+
+Leave **Settings → Taskbar → Show as notification-area icons (Windows arranges them)** off. BatteryHub groups the devices on the bottom Dock and remembers their previous desktop positions.
+
+For a second screen, enable the Dock on all displays in RustyFiles. Under **Settings → Taskbar → Show widget on**, choose the main display, a particular display or all displays with a Dock. If you disconnect the selected display, the strip returns to the main screen until you reconnect it. A full-screen game hides only the strip on that screen.
+
+With **Mirror other widgets** on, the strips share a position and fit it to each screen's scale and available space. Turn it off and open **Settings** from the strip on a particular monitor to give that Dock its own position and height.
+
+Under **Settings → Taskbar → Widget position**, choose **Left** for the gap after Start and search, **Before the icons** for the left of the first app, **Next to the icons** for the right of the last app, or **Right** for the gap beside the notification area. If the chosen gap becomes too narrow, the strip uses the other gap until the original one has room again.
+
+**Position on the taskbar** adjusts the gap from the right edge when **Right** is selected. **Height on the taskbar** shifts the readings up or down within the strip at any position. To choose a spot by hand, unlock device positions and hold **Ctrl** while dragging, or use **Change position** and click to place the strip. Right-click to cancel a move. BatteryHub saves the Dock position separately from the Windows taskbar.
 
 ### Place the interactive widget inside the notification area (Windows 11)
 

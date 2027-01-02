@@ -1725,6 +1725,25 @@ pub fn append_device_profiles(menu: HMENU, settings_key: &str, icons: &mut MenuI
     }
 }
 
+/// Build the right-click shortcuts directly. The settings panel alone needs
+/// the per-device controls, saved profiles and merge candidates.
+pub fn append_quick_device_menus(
+    menu: HMENU,
+    widgets: HMENU,
+    devices: &[DeviceStatus],
+    settings_key: &str,
+    hidden: &HashSet<String>,
+    icons: &mut MenuIcons,
+    links: std::ops::Range<usize>,
+) -> Vec<Option<NewDeviceDefaults>> {
+    device_menus(menu, widgets, devices, settings_key, hidden, icons, DeviceMenu::Quick(links))
+}
+
+enum DeviceMenu<'a> {
+    Quick(std::ops::Range<usize>),
+    Full { off: &'a [DeviceStatus], renamed: &'a HashSet<String>, vertical: bool },
+}
+
 /// Appends one submenu per device ("Name (32%, on battery)") with device actions and the settings that can be inherited.
 /// `widgets`: the menu for the add-ons' readings; the same one has them under a heading of their own.
 /// `renamed` holds the keys that have a name of the user's. Returns the values shown in each save preview.
@@ -1738,6 +1757,18 @@ pub fn append_device_menus(
     hidden: &HashSet<String>,
     vertical: bool,
     icons: &mut MenuIcons,
+) -> Vec<Option<NewDeviceDefaults>> {
+    device_menus(menu, widgets, devices, settings_key, hidden, icons, DeviceMenu::Full { off, renamed, vertical })
+}
+
+fn device_menus(
+    menu: HMENU,
+    widgets: HMENU,
+    devices: &[DeviceStatus],
+    settings_key: &str,
+    hidden: &HashSet<String>,
+    icons: &mut MenuIcons,
+    mode: DeviceMenu<'_>,
 ) -> Vec<Option<NewDeviceDefaults>> {
     let mut previews = vec![None; devices.len()];
     unsafe {
@@ -1756,30 +1787,48 @@ pub fn append_device_menus(
             }
             let menu = if sys { widgets } else { menu };
             let state = if sys { d.level() } else { d.charge_text() };
-            let mut reading = crate::ui::MenuReading::new(d, if sys { 0 } else { threshold(settings_key, &d.key) });
-            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &hs(&format!("{} - {state}", d.name)));
-            icons.reading(sub, 0, reading.clone());
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
-            let only = battery_only(settings_key, &d.key);
+            let reading = crate::ui::MenuReading::new(d, if sys { 0 } else { threshold(settings_key, &d.key) });
+            let quick = matches!(&mode, DeviceMenu::Quick(_));
+            if !quick {
+                let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &hs(&format!("{} - {state}", d.name)));
+                icons.reading(sub, 0, reading.clone());
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            }
+            let only = (!quick || !sys) && battery_only(settings_key, &d.key);
             for (item, label, g) in [
                 (ITEM_DASHBOARD, n_("Dashboard..."), glyph::DASHBOARD),
                 (ITEM_HISTORY, n_("Battery history"), glyph::HISTORY),
                 (ITEM_STATS, n_("Statistics"), glyph::STATISTICS),
             ]
             .into_iter()
-            .filter(|_| !sys)
+            .filter(|(item, ..)| !sys && (!quick || id(*item) < MERGE_ID_BASE))
             {
                 let grey = if only && item != ITEM_DASHBOARD { MF_GRAYED } else { MF_ENABLED };
                 let _ = AppendMenuW(sub, MF_STRING | grey, id(item), &hs(&tr(label)));
                 icons.set(sub, id(item) as u32, false, g);
             }
-            if d.live_mouse_dpi().is_some()
-                || (d.has_live_state() && d.kind == DeviceKind::Mouse && crate::drivers::mouse::mouse_profile(d, false).dpi.is_some())
-                || crate::dashboard::keyboard_configurable(d)
+            if (!quick || id(ITEM_CONFIGURE) < MERGE_ID_BASE)
+                && (d.live_mouse_dpi().is_some()
+                    || (d.has_live_state() && d.kind == DeviceKind::Mouse && crate::drivers::mouse::mouse_profile(d, false).dpi.is_some())
+                    || crate::dashboard::keyboard_configurable(d))
             {
                 let _ = AppendMenuW(sub, MF_STRING, id(ITEM_CONFIGURE), &hs(&tr("Configure")));
                 icons.set(sub, id(ITEM_CONFIGURE) as u32, false, glyph::SETTINGS);
             }
+            let (off, renamed, vertical) = match &mode {
+                DeviceMenu::Quick(links) => {
+                    // The index includes system readings, even those with no dashboard action.
+                    if id(ITEM_DASHBOARD) < MERGE_ID_BASE
+                        && let Some(link) = links.start.checked_add(i).filter(|n| links.contains(n))
+                    {
+                        let _ = AppendMenuW(sub, MF_STRING, link, &hs(&tr("Settings")));
+                        icons.set(sub, link as u32, false, glyph::SETTINGS);
+                    }
+                    attach_device_menu(menu, sub, d, &state, reading, hidden.contains(&d.key), icons);
+                    continue;
+                }
+                DeviceMenu::Full { off, renamed, vertical } => (*off, *renamed, *vertical),
+            };
             if !sys {
                 let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
@@ -1983,27 +2032,31 @@ pub fn append_device_menus(
                 icons.set(sub, id(ITEM_DONT_READ) as u32, false, glyph::NO_BATTERY);
             }
 
-            let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(menu));
-            let label = if hidden.contains(&d.key) {
-                format!("{}  ({state}, {})", d.name, tr("hidden"))
-            } else {
-                format!("{}  ({state})", d.name)
-            };
-            if AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, &hs(&label)).is_ok() {
-                if hidden.contains(&d.key) {
-                    reading.value = format!("{} · {}", tr("hidden"), reading.value);
-                }
-                icons.reading(menu, n as u32, reading);
-            }
-            let glyph = match d.kind {
-                DeviceKind::Earbuds => crate::ui::glyph::EARBUDS,
-                _ if sys => glyph::STATISTICS,
-                k => k.glyph(),
-            };
-            icons.set(menu, n as u32, true, glyph);
+            attach_device_menu(menu, sub, d, &state, reading, hidden.contains(&d.key), icons);
         }
     }
     previews
+}
+
+fn attach_device_menu(menu: HMENU, sub: HMENU, d: &DeviceStatus, state: &str, mut reading: crate::ui::MenuReading, hidden: bool, icons: &mut MenuIcons) {
+    let label = if hidden {
+        reading.value = format!("{} · {}", tr("hidden"), reading.value);
+        format!("{}  ({state}, {})", d.name, tr("hidden"))
+    } else {
+        format!("{}  ({state})", d.name)
+    };
+    let glyph = match d.kind {
+        DeviceKind::Earbuds => glyph::EARBUDS,
+        _ if d.is_system() => glyph::STATISTICS,
+        k => k.glyph(),
+    };
+    unsafe {
+        let n = GetMenuItemCount(Some(menu)) as u32;
+        if AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, &hs(&label)).is_ok() {
+            icons.reading(menu, n, reading);
+            icons.set(menu, n, true, glyph);
+        }
+    }
 }
 
 /// How a row of the dashboard's Settings tab is operated: a switch, one of several choices or a button.
