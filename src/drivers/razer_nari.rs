@@ -5,7 +5,8 @@
 //!
 //!   request  set feature  FF 0A 00 FD 04 12 F1 02 05 00 ...
 //!   answer   get feature  FF 0F 05 FE 12 04 1F 08 05 .. .. SS VV VV LL ...
-//!            SS = power state (01 / 02 / 03 on battery, 09 charging, 06 charged), VV VV = battery
+//!            SS = power state (Nari: 01 / 02 / 03 on battery, 09 charging, 06 charged; Ultimate:
+//!            01 on battery, 05 charging), VV VV = battery
 //!            voltage in mV (big endian; 0 with the headset off), LL = level in coarse steps
 //!            (100, 80, 50, 30, 10)
 //!   stale    get feature  FF 01 00 FE 12 04 1F 08 05 ...   the dongle's old copy: no new answer
@@ -16,8 +17,8 @@
 //! github.com/HeyOkay/HaloBattery, providers/blackshark2020.py, measured on the BlackShark V2 Pro 2020,
 //! which uses the same request and layout) and BrimDeck (Apache-2.0, github.com/MoFeng2223/BrimDeck,
 //! src/BrimDeck.Core/Brands/RazerHeadsets.cs, which reads the Nari 051C the same way); implemented
-//! here from those facts. While charging the level byte is not the battery's, so only charging is
-//! shown then. Only the status request is sent.
+//! here from those facts. On the regular Nari the level byte is not the battery's while charging;
+//! the Ultimate continues to report its level in that byte. Only the status request is sent.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::sleep_ms;
@@ -44,6 +45,8 @@ const ANSWER: [u8; 9] = [0xFF, 0x0F, 0x05, 0xFE, 0x12, 0x04, 0x1F, 0x08, 0x05];
 const STALE: [u8; 9] = [0xFF, 0x01, 0x00, 0xFE, 0x12, 0x04, 0x1F, 0x08, 0x05];
 const CHARGING: u8 = 0x09;
 const CHARGED: u8 = 0x06;
+/// The Ultimate's captured reply uses 05 while charging; its battery state is 01.
+const ULTIMATE_CHARGING: u8 = 0x05;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -57,6 +60,10 @@ pub enum Answer {
 
 /// Decodes the feature report (report ID FF first).
 pub fn decode(r: &[u8]) -> Option<Answer> {
+    decode_for_model(r, None)
+}
+
+fn decode_for_model(r: &[u8], pid: Option<u16>) -> Option<Answer> {
     if r.len() >= 15 && r[..9] == STALE {
         return Some(Answer::Stale);
     }
@@ -67,12 +74,13 @@ pub fn decode(r: &[u8]) -> Option<Answer> {
     if mv == 0 {
         return Some(Answer::Off);
     }
-    let charging = state == CHARGING;
-    let level = (!charging && level <= 100).then_some(level as i32);
+    let charging = state == CHARGING || (pid == Some(ULTIMATE) && state == ULTIMATE_CHARGING);
+    let level_is_valid = !charging || pid == Some(ULTIMATE);
+    let level = (level_is_valid && level <= 100).then_some(level as i32);
     Some(Answer::Battery { level, charging, full: state == CHARGED, mv })
 }
 
-fn query(c: &HidColl) -> Option<Answer> {
+fn query(c: &HidColl, pid: u16) -> Option<Answer> {
     let d = HidDev::open_feature_only(c).or_else(|| HidDev::open(c))?;
     let mut req = [0u8; LEN];
     req[..REQUEST.len()].copy_from_slice(&REQUEST);
@@ -82,10 +90,12 @@ fn query(c: &HidColl) -> Option<Answer> {
     let mut last = None;
     for _ in 0..5 {
         sleep_ms(100); // Synapse waits about 100 ms
-        match d.get_feature(REPORT).and_then(|r| decode(&r)) {
-            Some(Answer::Stale) => last = Some(Answer::Stale),
-            Some(a) => return Some(a),
-            None => {}
+        if let Some(r) = d.get_feature(REPORT) {
+            match decode_for_model(&r, Some(pid)) {
+                Some(Answer::Stale) => last = Some(Answer::Stale),
+                Some(a) => return Some(a),
+                None => {}
+            }
         }
     }
     last.map(|_| Answer::Off)
@@ -114,7 +124,7 @@ fn poll_model(ctx: &mut PollContext, pid: u16, key: &str, name: &str) {
         grace_sec: 120,
         ..Default::default()
     };
-    let s = match colls.iter().find_map(query) {
+    let s = match colls.iter().find_map(|c| query(c, pid)) {
         Some(Answer::Battery { level, charging, full, mv }) => DeviceStatus { percent: level.unwrap_or(-1), charging, full, millivolts: mv, ..base },
         _ if matches!(pid, ESSENTIAL | ULTIMATE) => return,
         _ => DeviceStatus { connected: false, ..base },
