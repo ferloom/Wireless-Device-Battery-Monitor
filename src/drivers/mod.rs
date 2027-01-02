@@ -8,6 +8,7 @@ pub mod ajazz_aj200p;
 pub mod ajazz_aj139;
 pub mod ajazz_aj179;
 pub mod akko;
+pub mod akko_keyboard;
 pub mod areson;
 pub mod havit_houyi;
 pub mod armorx;

@@ -45,6 +45,7 @@ const MODELS: [Model; 39] = [
     model((0x258A, 0x0193), "Royal Kludge S85", DeviceKind::Keyboard, CABLE, |c| c.page() >= 0xFF00 && c.feat_len() == 520, bytech916),
     model((0x258A, 0x0218), "Royal Kludge F99", DeviceKind::Keyboard, CABLE, |c| c.page() >= 0xFF00 && c.feat_len() == 520, bytech916),
     model((0x258A, 0x010C), "Gaming keyboard", DeviceKind::Keyboard, RECEIVER, |c| c.page() >= 0xFF00 && c.feat_len() == 520, bytech916),
+    model((0x258A, 0x027D), "KZZI K98 V2", DeviceKind::Keyboard, CABLE, |c| c.page() >= 0xFF00 && c.feat_len() == 520, bytech916),
     model((0x25A7, 0x2420), "Wireless keyboard", DeviceKind::Keyboard, RECEIVER, |c| c.iface == 0 && c.page() == 0x0001 && c.usage() == 0x0006 && c.feat_len() == 65, akko_yzw),
     model((0x413D, 0x2131), "ATK Battle Axe", DeviceKind::Gamepad, RECEIVER, |c| shape(c, 0xFF10, 0x0001, 64, 64), battle_axe),
     model((0x413D, 0x2204), "ZD Ultimate Legend", DeviceKind::Gamepad, RECEIVER, |c| shape(c, 0xFF7A, 0x0001, 65, 65), |c| HidDev::open(c)?.ask(&mojhon::REQUEST, 800, mojhon::parse)),
@@ -178,7 +179,7 @@ fn bytech916_level(r: &[u8]) -> Option<Level> {
 }
 
 fn bytech916(c: &HidColl) -> Option<Level> {
-    let report = if c.pid == 0x010C { 0x06 } else { 0x09 };
+    let report = if matches!(c.pid, 0x010C | 0x027D) { 0x06 } else { 0x09 };
     feature_ask(&HidDev::open_feature_only(c)?, &[report, 0x87, 0x00, 0x00, 0x01, 0x00, 0x02], 3, 40, bytech916_level)
 }
 
@@ -534,6 +535,7 @@ mod tests {
         assert_eq!(uni_level(&[0x08, 0x02, 0, 0, 0x04, 0x01, 0x01, 0x1F, 0, 0xD0]), Some((31, false)));
         assert_eq!(feature09_level(&[0x09, 0x0C, 0x09, 0x01, 0x01, 0, 0x01, 0, 0x64]), Some((100, false)));
         assert_eq!(bytech916_level(&[0x09, 0x87, 0, 0, 1, 0, 2, 0, 0x64, 0x11]), Some((100, true)));
+        assert_eq!(bytech916_level(&[0x06, 0x87, 0, 0, 1, 0, 2, 0, 0x64, 0x11]), Some((100, true)));
         assert_eq!(icefall_level(&[0x06, 0x1F, 0, 0, 0x0A, 0xE3, 0, 0x55, 0x64, 0x01]), Some((100, false)));
         let axe = [0x81, 0xF9, 0x41, 0, 0x0F, 0xC5, 3, 0xAF, 0x98, 0x37, 0x9A, 0x30, 0xD4, 0x17, 0x18, 0xA2, 0x5F, 0xF7, 0x10, 0x39];
         assert_eq!(axe_level(&axe), Some((67, false)));

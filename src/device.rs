@@ -782,6 +782,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::alienware::poll(&mut ctx);
     drivers::aw610m::poll(&mut ctx);
     drivers::xiaomi_mouse::poll(&mut ctx);
+    drivers::akko_keyboard::poll(&mut ctx);
     drivers::requested::poll(&mut ctx);
     drivers::turtle_beach::poll(&mut ctx);
     drivers::crociris::poll(&mut ctx);
@@ -1064,6 +1065,7 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::alienware::poll(&mut ctx);
     drivers::aw610m::poll(&mut ctx);
     drivers::xiaomi_mouse::poll(&mut ctx);
+    drivers::akko_keyboard::poll(&mut ctx);
     drivers::requested::poll(&mut ctx);
     drivers::turtle_beach::poll(&mut ctx);
     drivers::crociris::poll(&mut ctx);
